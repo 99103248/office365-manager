@@ -15,22 +15,36 @@ export function ResetPasswordDialog({
 }: {
   open: boolean
   orgId: string
-  user: { id: string; display_name: string; user_principal_name: string } | null
+  user: {
+    id: string
+    display_name: string
+    user_principal_name: string
+    roles?: { id: string; display_name: string }[]
+  } | null
   onClose: () => void
   onDone?: () => void
 }) {
   const { showToast } = useToast()
   const [password, setPassword] = useState('')
   const [forceChange, setForceChange] = useState(true)
+  const [revokeSessions, setRevokeSessions] = useState(true)
+  const [allowPrivileged, setAllowPrivileged] = useState(false)
+  const [needsPrivilegedConfirm, setNeedsPrivilegedConfirm] = useState(false)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [result, setResult] = useState<{ upn: string; password: string } | null>(null)
   const [reveal, setReveal] = useState(false)
 
+  const hasKnownAdminRoles = Boolean(user?.roles && user.roles.length > 0)
+  const showPrivilegedConfirm = hasKnownAdminRoles || needsPrivilegedConfirm
+
   useEffect(() => {
     if (open) {
       setPassword(generateRandomPassword(14))
       setForceChange(true)
+      setRevokeSessions(true)
+      setAllowPrivileged(false)
+      setNeedsPrivilegedConfirm(false)
       setError('')
       setResult(null)
       setReveal(false)
@@ -50,18 +64,28 @@ export function ResetPasswordDialog({
       setError('请输入新密码')
       return
     }
+    if (showPrivilegedConfirm && !allowPrivileged) {
+      setError('该账号拥有目录管理员角色，请先勾选下方确认项')
+      return
+    }
     setError('')
     setSaving(true)
     try {
       await api.updateUser(orgId, user.id, {
         new_password: password,
         force_change_password: forceChange,
+        revoke_sessions: revokeSessions,
+        allow_privileged: allowPrivileged,
       })
       setResult({ upn: user.user_principal_name, password })
-      showToast('密码已重置', 'success')
+      showToast(revokeSessions ? '密码已重置并撤销登录会话' : '密码已重置', 'success')
       onDone?.()
     } catch (err: any) {
-      setError(err.message || '重置失败')
+      const msg = err.message || '重置失败'
+      if (msg.includes('特权角色') || msg.includes('管理员')) {
+        setNeedsPrivilegedConfirm(true)
+      }
+      setError(msg)
     } finally {
       setSaving(false)
     }
@@ -86,7 +110,13 @@ export function ResetPasswordDialog({
             <Button variant="secondary" onClick={onClose} disabled={saving}>
               取消
             </Button>
-            <Button variant="primary" loading={saving} type="submit" form="reset-pw-form">
+            <Button
+              variant="primary"
+              loading={saving}
+              disabled={showPrivilegedConfirm && !allowPrivileged}
+              type="submit"
+              form="reset-pw-form"
+            >
               确认重置
             </Button>
           </>
@@ -95,7 +125,9 @@ export function ResetPasswordDialog({
     >
       {result ? (
         <div className="space-y-3">
-          <Notice tone="success">密码已重置，请及时保存。</Notice>
+          <Notice tone="success">
+            密码已重置{revokeSessions ? '（已同时撤销现有登录会话）' : ''}，请及时保存。
+          </Notice>
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2 text-xs font-mono">
             <div className="text-slate-700 break-all">{result.upn}</div>
             <div className="flex items-center justify-between gap-2">
@@ -123,7 +155,14 @@ export function ResetPasswordDialog({
           </Button>
         </div>
       ) : (
-        <form id="reset-pw-form" onSubmit={handleSubmit} className="space-y-4">
+        <form id="reset-pw-form" onSubmit={handleSubmit} className="space-y-3.5">
+          {showPrivilegedConfirm && (
+            <Notice tone="warning">
+              该用户拥有管理员角色
+              {user?.roles?.length ? `（${user.roles.map((r) => r.display_name).join('、')}）` : ''}
+              ，重置密码可能导致管理访问中断，请谨慎操作。
+            </Notice>
+          )}
           <PasswordGeneratorInput
             label="新密码"
             required
@@ -134,11 +173,28 @@ export function ResetPasswordDialog({
               if (error) setError('')
             }}
           />
-          <Checkbox
-            checked={forceChange}
-            onChange={(e) => setForceChange(e.target.checked)}
-            label="下次登录须修改密码"
-          />
+          <div className="space-y-2 pt-0.5">
+            <Checkbox
+              checked={forceChange}
+              onChange={(e) => setForceChange(e.target.checked)}
+              label="下次登录须修改密码"
+            />
+            <Checkbox
+              checked={revokeSessions}
+              onChange={(e) => setRevokeSessions(e.target.checked)}
+              label="同时撤销该用户所有已登录会话"
+            />
+            {showPrivilegedConfirm && (
+              <Checkbox
+                checked={allowPrivileged}
+                onChange={(e) => {
+                  setAllowPrivileged(e.target.checked)
+                  if (error) setError('')
+                }}
+                label="我确认重置该管理员账号的密码"
+              />
+            )}
+          </div>
         </form>
       )}
     </Modal>

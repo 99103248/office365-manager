@@ -9,6 +9,7 @@ import type {
   DashboardData,
   DeletedUser,
   DomainInfo,
+  GlobalUserSearchHit,
   Organization,
   OrgMeta,
   OrgPermissionCheckResult,
@@ -18,6 +19,7 @@ import type {
   SkuMappingItem,
   TenantSummary,
   TestCredentialsResult,
+  TotpSetupData,
   UserDetail,
   UserRow,
 } from './types'
@@ -40,9 +42,11 @@ function trackInflight(delta: 1 | -1) {
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  totpRequired: boolean
+  constructor(status: number, message: string, totpRequired = false) {
     super(message)
     this.status = status
+    this.totpRequired = totpRequired
   }
 }
 
@@ -51,8 +55,11 @@ export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn
 }
 
+const enc = (segment: string) => encodeURIComponent(segment)
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
     ...(options.headers as Record<string, string> | undefined),
   }
   if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
@@ -81,27 +88,43 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   if (!resp.ok) {
     let msg = resp.status >= 500 ? '服务暂时无法响应，请稍后重试' : '请求未完成，请检查输入'
+    let totpRequired = false
     const raw = await resp.text()
     try {
       const data = JSON.parse(raw)
-      const detail = data.detail ?? data.message
+      if (data?.totp_required === true) totpRequired = true
+      const detail = data?.detail ?? data?.message
       if (typeof detail === 'string') msg = detail
       if (Array.isArray(detail)) msg = '部分字段格式不正确，请检查后重新提交'
     } catch {
       if (raw && !raw.includes('<') && raw.length < 100 && resp.status < 500) msg = raw
     }
-    throw new ApiError(resp.status, friendlyError(msg))
+    throw new ApiError(resp.status, friendlyError(msg), totpRequired)
   }
 
   if (resp.status === 204) return {} as T
   return resp.json() as Promise<T>
 }
 
-export async function downloadFile(path: string, fallbackName: string, extra: RequestInit = {}) {
+export async function downloadFile(
+  path: string,
+  fallbackName: string,
+  extra: RequestInit = {},
+): Promise<{ totalCount?: number; exportedCount?: number }> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+    ...(extra.headers as Record<string, string> | undefined),
+  }
+  if (extra.body && !(extra.body instanceof FormData) && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json'
+  }
   trackInflight(1)
   let resp: Response
   try {
-    resp = await fetch(path, { credentials: 'include', ...extra })
+    resp = await fetch(path, { credentials: 'include', ...extra, headers })
+  } catch (err: any) {
+    if (err?.name === 'AbortError') throw err
+    throw new ApiError(0, friendlyError(err?.message || 'NetworkError'))
   } finally {
     trackInflight(-1)
   }
@@ -111,11 +134,13 @@ export async function downloadFile(path: string, fallbackName: string, extra: Re
   }
   if (!resp.ok) {
     let msg = '下载失败'
+    const raw = await resp.text()
     try {
-      const data = await resp.json()
-      msg = data.detail || msg
+      const data = JSON.parse(raw)
+      const detail = data?.detail ?? data?.message
+      if (typeof detail === 'string') msg = detail
     } catch {
-      // ignore
+      if (raw && !raw.includes('<') && raw.length < 100 && resp.status < 500) msg = raw
     }
     throw new ApiError(resp.status, friendlyError(msg))
   }
@@ -134,6 +159,11 @@ export async function downloadFile(path: string, fallbackName: string, extra: Re
     if (match && match[1]) filename = match[1]
   }
 
+  const totalRaw = resp.headers.get('X-Total-Count')
+  const exportedRaw = resp.headers.get('X-Exported-Count')
+  const totalCount = totalRaw ? Number(totalRaw) : undefined
+  const exportedCount = exportedRaw ? Number(exportedRaw) : undefined
+
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -142,21 +172,44 @@ export async function downloadFile(path: string, fallbackName: string, extra: Re
   a.click()
   a.remove()
   URL.revokeObjectURL(url)
+  return { totalCount, exportedCount }
 }
 
 export const api = {
   // Auth
-  login: (username: string, password: string) =>
+  login: (username: string, password: string, totp_code?: string) =>
     request<AuthUser>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, ...(totp_code ? { totp_code } : {}) }),
     }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   me: () => request<AuthUser>('/api/auth/me'),
-  changePassword: (current_password: string, new_password: string, confirm_password: string) =>
-    request<{ ok: boolean; is_default_password: boolean }>('/api/auth/change-password', {
+  changePassword: (
+    current_password: string,
+    new_password: string,
+    confirm_password: string,
+    keep_session = true,
+  ) =>
+    request<{ ok: boolean; is_default_password: boolean; session_rotated?: boolean }>('/api/auth/change-password', {
       method: 'POST',
-      body: JSON.stringify({ current_password, new_password, confirm_password }),
+      body: JSON.stringify({ current_password, new_password, confirm_password, keep_session }),
+    }),
+  revokeOtherSessions: () =>
+    request<{ ok: boolean; revoked: number }>('/api/auth/revoke-other-sessions', { method: 'POST' }),
+  totpSetup: (password: string) =>
+    request<TotpSetupData>('/api/auth/totp/setup', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  totpEnable: (password: string, secret: string, code: string) =>
+    request<{ ok: boolean; totp_enabled: boolean }>('/api/auth/totp/enable', {
+      method: 'POST',
+      body: JSON.stringify({ password, secret, code }),
+    }),
+  totpDisable: (password: string, code: string) =>
+    request<{ ok: boolean; totp_enabled: boolean }>('/api/auth/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify({ password, code }),
     }),
 
   // Dashboard
@@ -171,6 +224,7 @@ export const api = {
     client_id: string
     client_secret: string
     notes?: string
+    secret_expires_at?: string | null
   }) => request<Organization>('/api/orgs', { method: 'POST', body: JSON.stringify(body) }),
   updateOrg: (
     orgId: string,
@@ -181,16 +235,17 @@ export const api = {
       client_id?: string
       client_secret?: string
       notes?: string
+      secret_expires_at?: string | null
     },
-  ) => request<Organization>(`/api/orgs/${orgId}`, { method: 'PUT', body: JSON.stringify(body) }),
-  deleteOrg: (orgId: string) => request<{ ok: boolean }>(`/api/orgs/${orgId}`, { method: 'DELETE' }),
-  testOrg: (orgId: string) => request<Organization>(`/api/orgs/${orgId}/test`, { method: 'POST' }),
+  ) => request<Organization>(`/api/orgs/${enc(orgId)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteOrg: (orgId: string) => request<{ ok: boolean }>(`/api/orgs/${enc(orgId)}`, { method: 'DELETE' }),
+  testOrg: (orgId: string) => request<Organization>(`/api/orgs/${enc(orgId)}/test`, { method: 'POST' }),
   testAllOrgs: () =>
     request<{ total: number; ok: number; error: number; results: Organization[] }>('/api/orgs/test-all', {
       method: 'POST',
     }),
   checkOrgPermissions: (orgId: string) =>
-    request<OrgPermissionCheckResult>(`/api/orgs/${orgId}/check-permissions`, {
+    request<OrgPermissionCheckResult>(`/api/orgs/${enc(orgId)}/check-permissions`, {
       method: 'POST',
     }),
   checkAllOrgsPermissions: () =>
@@ -202,22 +257,38 @@ export const api = {
     fd.append('file', file)
     return request<{ added: number; errors: string[] }>('/api/orgs/import', { method: 'POST', body: fd })
   },
+  exportOrgs: (body: {
+    fmt: 'csv' | 'json'
+    include_secrets: boolean
+    password?: string
+    totp_code?: string
+  }) =>
+    downloadFile(
+      '/api/orgs/export',
+      `organizations_${body.include_secrets ? 'backup' : 'sanitized'}.${body.fmt}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  globalSearchUsers: (q: string, signal?: AbortSignal) =>
+    request<GlobalUserSearchHit[]>(`/api/orgs/search-users?q=${encodeURIComponent(q)}`, { signal }),
   getOrgSummary: (orgId: string, refresh = false) =>
-    request<TenantSummary>(`/api/orgs/${orgId}/summary${refresh ? '?refresh=true' : ''}`),
+    request<TenantSummary>(`/api/orgs/${enc(orgId)}/summary${refresh ? '?refresh=true' : ''}`),
   getOrgDomains: (orgId: string, refresh = false) =>
     request<{ domains: DomainInfo[]; default_domain: string | null }>(
-      `/api/orgs/${orgId}/domains${refresh ? '?refresh=true' : ''}`,
+      `/api/orgs/${enc(orgId)}/domains${refresh ? '?refresh=true' : ''}`,
     ),
   getOrgSkus: (orgId: string, refresh = false) =>
-    request<SkuInfo[]>(`/api/orgs/${orgId}/skus${refresh ? '?refresh=true' : ''}`),
+    request<SkuInfo[]>(`/api/orgs/${enc(orgId)}/skus${refresh ? '?refresh=true' : ''}`),
   getOrgRoles: (orgId: string, activatedOnly = false, refresh = false) => {
     const qs = new URLSearchParams({ activated_only: String(activatedOnly) })
     if (refresh) qs.set('refresh', 'true')
-    return request<RoleSummary[]>(`/api/orgs/${orgId}/roles?${qs.toString()}`)
+    return request<RoleSummary[]>(`/api/orgs/${enc(orgId)}/roles?${qs.toString()}`)
   },
   getOrgMeta: async (orgId: string, refresh = false): Promise<OrgMeta> => {
     try {
-      return await request<OrgMeta>(`/api/orgs/${orgId}/meta${refresh ? '?refresh=true' : ''}`)
+      return await request<OrgMeta>(`/api/orgs/${enc(orgId)}/meta${refresh ? '?refresh=true' : ''}`)
     } catch (err: any) {
       if (err instanceof ApiError && err.status === 404) {
         // Fallback for older backends during local proxy debugging
@@ -277,52 +348,53 @@ export const api = {
     if (params.refresh) qs.set('refresh', 'true')
     qs.set('page', String(params.page || 1))
     qs.set('page_size', String(params.page_size || 50))
-    return request<PaginatedResponse<UserRow>>(`/api/orgs/${orgId}/users?${qs.toString()}`, { signal })
+    return request<PaginatedResponse<UserRow>>(`/api/orgs/${enc(orgId)}/users?${qs.toString()}`, { signal })
   },
   createUser: (orgId: string, body: Record<string, any>) =>
     request<{ id: string; user_principal_name: string; password: string; warnings: string[] }>(
-      `/api/orgs/${orgId}/users`,
+      `/api/orgs/${enc(orgId)}/users`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
-  getUserDetail: (orgId: string, userId: string) => request<UserDetail>(`/api/orgs/${orgId}/users/${userId}`),
+  getUserDetail: (orgId: string, userId: string) =>
+    request<UserDetail>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}`),
   updateUser: (orgId: string, userId: string, body: Record<string, any>) =>
-    request<{ updated: boolean }>(`/api/orgs/${orgId}/users/${userId}`, {
+    request<{ updated: boolean }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
   updateUserLicenses: (orgId: string, userId: string, target_sku_ids: string[]) =>
-    request<{ added: string[]; removed: string[] }>(`/api/orgs/${orgId}/users/${userId}/licenses`, {
+    request<{ added: string[]; removed: string[] }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/licenses`, {
       method: 'PUT',
       body: JSON.stringify({ target_sku_ids }),
     }),
   updateUserRoles: (orgId: string, userId: string, role_definition_ids: string[]) =>
-    request<{ added: string[]; removed: string[] }>(`/api/orgs/${orgId}/users/${userId}/roles`, {
+    request<{ added: string[]; removed: string[] }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/roles`, {
       method: 'PUT',
       body: JSON.stringify({ role_definition_ids }),
     }),
   revokeUserSessions: (orgId: string, userId: string) =>
-    request<{ revoked: boolean }>(`/api/orgs/${orgId}/users/${userId}/revoke-sessions`, { method: 'POST' }),
+    request<{ revoked: boolean }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/revoke-sessions`, { method: 'POST' }),
   deleteUser: (orgId: string, userId: string) =>
-    request<{ deleted: boolean }>(`/api/orgs/${orgId}/users/${userId}`, { method: 'DELETE' }),
+    request<{ deleted: boolean }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}`, { method: 'DELETE' }),
   quickBatchUsers: (
     orgId: string,
     body: { user_ids: string[]; action: string; sku_ids?: string[]; revoke_sessions?: boolean },
   ) =>
     request<{ total: number; success: number; fail: number; results: any[] }>(
-      `/api/orgs/${orgId}/users/quick-batch`,
+      `/api/orgs/${enc(orgId)}/users/quick-batch`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
 
   // Recycle Bin
   listDeletedUsers: (orgId: string, signal?: AbortSignal, refresh = false) =>
-    request<DeletedUser[]>(`/api/orgs/${orgId}/deleted-users${refresh ? '?refresh=true' : ''}`, { signal }),
+    request<DeletedUser[]>(`/api/orgs/${enc(orgId)}/deleted-users${refresh ? '?refresh=true' : ''}`, { signal }),
   restoreDeletedUser: (orgId: string, userId: string) =>
-    request<{ restored: boolean }>(`/api/orgs/${orgId}/deleted-users/${userId}/restore`, { method: 'POST' }),
+    request<{ restored: boolean }>(`/api/orgs/${enc(orgId)}/deleted-users/${enc(userId)}/restore`, { method: 'POST' }),
   permanentDeleteUser: (orgId: string, userId: string) =>
-    request<{ deleted: boolean }>(`/api/orgs/${orgId}/deleted-users/${userId}`, { method: 'DELETE' }),
+    request<{ deleted: boolean }>(`/api/orgs/${enc(orgId)}/deleted-users/${enc(userId)}`, { method: 'DELETE' }),
   batchDeletedUsers: (orgId: string, user_ids: string[], action: 'restore' | 'permanent_delete') =>
     request<{ total: number; success: number; fail: number; results?: { id: string; success: boolean; message?: string }[] }>(
-      `/api/orgs/${orgId}/deleted-users/batch`,
+      `/api/orgs/${enc(orgId)}/deleted-users/batch`,
       {
         method: 'POST',
         body: JSON.stringify({ user_ids, action }),
@@ -350,6 +422,7 @@ export const api = {
     taskId: number,
     signal?: AbortSignal,
     filter: boolean | 'all' | 'success' | 'failed' = false,
+    extra?: { item_page?: number; item_search?: string; item_limit?: number },
   ) => {
     const qs = new URLSearchParams()
     if (filter === true || filter === 'failed') {
@@ -361,6 +434,9 @@ export const api = {
     } else {
       qs.set('failed_only', 'false')
     }
+    if (extra?.item_page && extra.item_page > 1) qs.set('item_page', String(extra.item_page))
+    if (extra?.item_search?.trim()) qs.set('item_search', extra.item_search.trim())
+    if (extra?.item_limit) qs.set('item_limit', String(extra.item_limit))
     return request<BatchTaskDetail>(`/api/tasks/${taskId}?${qs.toString()}`, { signal })
   },
   createTask: (body: Record<string, any>) =>
@@ -374,6 +450,22 @@ export const api = {
   retryFailedTask: (taskId: number) =>
     request<{ ok: boolean; retried: number }>(`/api/tasks/${taskId}/retry-failed`, { method: 'POST' }),
   deleteTask: (taskId: number) => request<{ ok: boolean }>(`/api/tasks/${taskId}`, { method: 'DELETE' }),
+  claimTaskCredentials: (
+    taskId: number,
+    body: {
+      password: string
+      totp_code?: string
+      fmt: string
+      separator: string
+      burn_after_reading?: boolean
+    },
+  ) =>
+    downloadFile(`/api/tasks/${taskId}/credentials`, `task_${taskId}_credentials.${body.fmt}`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  shredTaskCredentials: (taskId: number) =>
+    request<{ ok: boolean; shredded: number }>(`/api/tasks/${taskId}/credentials`, { method: 'DELETE' }),
   previewCsv: (file: File, defaultDomain: string, defaultSkuIds: string[]) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -419,7 +511,15 @@ export const api = {
     })
   },
   listAuditLogs: (
-    params: { category?: string; org_id?: string; status?: string; search?: string; page?: number },
+    params: {
+      category?: string
+      org_id?: string
+      status?: string
+      search?: string
+      start_date?: string
+      end_date?: string
+      page?: number
+    },
     signal?: AbortSignal,
   ) => {
     const qs = new URLSearchParams()
@@ -427,6 +527,8 @@ export const api = {
     if (params.org_id) qs.set('org_id', params.org_id)
     if (params.status) qs.set('status', params.status)
     if (params.search) qs.set('search', params.search)
+    if (params.start_date) qs.set('start_date', params.start_date)
+    if (params.end_date) qs.set('end_date', params.end_date)
     qs.set('page', String(params.page || 1))
     qs.set('page_size', '50')
     return request<PaginatedResponse<AuditLogItem>>(`/api/audit-logs?${qs.toString()}`, { signal })

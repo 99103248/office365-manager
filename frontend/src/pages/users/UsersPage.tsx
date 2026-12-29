@@ -39,15 +39,29 @@ function TenantUsers() {
   const [drawerUserId, setDrawerUserId] = useState<string | null>(null)
   const [drawerSeed, setDrawerSeed] = useState<UserRow | null>(null)
   const [recycleEnabled, setRecycleEnabled] = useState(false)
-  const [resetTarget, setResetTarget] = useState<{ id: string; display_name: string; user_principal_name: string } | null>(
-    null,
-  )
+  const [resetTarget, setResetTarget] = useState<{
+    id: string
+    display_name: string
+    user_principal_name: string
+    roles?: { id: string; display_name: string }[]
+  } | null>(null)
 
   const { data: meta, error: metaError, loading: metaLoading, refetch: refetchMeta } = useQuery<OrgMeta>(
     activeOrgId ? `meta:${activeOrgId}` : null,
     (_, refresh) => api.getOrgMeta(activeOrgId, refresh),
     { staleTime: 120_000, keepPrevious: false },
   )
+
+  // Deep-link from Cross-Tenant User Search (?org=...&user=...)
+  useEffect(() => {
+    const deepUser = searchParams.get('user')
+    const deepOrg = searchParams.get('org')
+    if (!deepUser || !activeOrgId) return
+    if (deepOrg && deepOrg !== activeOrgId) return
+    setDrawerSeed(null)
+    setDrawerUserId(deepUser)
+    setSearchParams({}, { replace: true })
+  }, [searchParams, activeOrgId, setSearchParams])
 
   // Delay recycle bin count fetch so active users & meta load without Graph contention
   useEffect(() => {

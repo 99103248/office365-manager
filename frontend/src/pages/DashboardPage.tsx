@@ -305,24 +305,41 @@ export function DashboardPage() {
     }
   }
 
-  const visibleOrgs = orgs.slice(0, 9)
-  const results = visibleOrgs.map((o) => summaries[o.id])
-  const loaded = results.filter((s): s is TenantSummary => !!s)
-  const complete = loaded.length === data?.org_stats.total
-  const counted = loaded.filter((s) => s.total_users !== null)
-  const users = counted.reduce((n, s) => n + (s.total_users || 0), 0)
-  const admins = loaded.reduce((n, s) => n + (s.global_admin_count || 0), 0)
-  const alerts = loaded.reduce((n, s) => n + s.alerts_count, 0)
-  const affected = loaded.filter((s) => s.alerts_count > 0).length
-  const pending = results.includes(undefined) || !results.length
-  const partial = pending ? '读取中' : '部分数据'
+  const [showAllOrgs, setShowAllOrgs] = useState(false)
+
+  // Merge live summaries with SQLite cached snapshots across ALL organizations so KPIs are never limited to 9 cards
+  const allOrgMetrics = orgs.map((org) => {
+    const s = summaries[org.id]
+    const totalUsers = s ? s.total_users : (org.cached_total_users ?? null)
+    const alertsCount = s ? s.alerts_count : (org.cached_alerts_count ?? null)
+    const globalAdmins = s ? s.global_admin_count : null
+    return { org, s, totalUsers, alertsCount, globalAdmins }
+  })
+
+  const counted = allOrgMetrics.filter((m) => m.totalUsers !== null && m.totalUsers !== undefined)
+  const alertCounted = allOrgMetrics.filter((m) => m.alertsCount !== null && m.alertsCount !== undefined)
+  const users = counted.reduce((n, m) => n + (m.totalUsers || 0), 0)
+  const alerts = alertCounted.reduce((n, m) => n + (m.alertsCount || 0), 0)
+  const affected = allOrgMetrics.filter((m) => (m.alertsCount || 0) > 0).length
+  const complete = orgs.length > 0 && counted.length === orgs.length
+  const allLoaded = orgs.length > 0 && allOrgMetrics.every((m) => m.s && m.globalAdmins !== null)
+  const admins = allOrgMetrics.reduce((n, m) => n + (m.globalAdmins || 0), 0)
+
   const filtering = alertsOnly && affected > 0
+  const baseOrgs = filtering
+    ? orgs.filter((o) => ((summaries[o.id]?.alerts_count ?? o.cached_alerts_count) || 0) > 0)
+    : orgs
+  const visibleOrgs = showAllOrgs || filtering ? baseOrgs : baseOrgs.slice(0, 9)
+  const anyVisiblePending = visibleOrgs.some((o) => summaries[o.id] === undefined)
+  const partial = anyVisiblePending ? '同步中' : '已统计'
+
   const currentStatus = orgs.map(org => {
     const latest = summaries[org.id]?.organization
     return latest && (latest.api_checked_at || '') > (org.api_checked_at || '') ? latest : org
   })
   const problemOrgs = currentStatus.filter(o => o.api_status === 'error')
   const healthyCount = currentStatus.filter(o => o.api_status === 'ok').length
+  const expiringSecretOrgs = currentStatus.filter((o) => o.secret_expired || o.secret_expiring_soon)
 
   const timeline = useMemo(() => {
     if (!data?.recent_logs) return []
@@ -453,11 +470,11 @@ export function DashboardPage() {
             <Metric label="托管组织" value={data.org_stats.total}
               detail={problemOrgs.length ? <span className="text-rose-600">{problemOrgs.length} 个异常</span> : <span className="text-emerald-700">{healthyCount} 个正常</span>}
               icon={<Building2 className="metric-icon bg-blue-50 text-blue-600" />} onClick={() => navigate('/orgs')} />
-            <Metric label={complete && counted.length === loaded.length ? '目录用户' : '已统计用户'}
-              value={counted.length ? users.toLocaleString('zh-CN') : '—'}
-              detail={complete && loaded.every(s => s.global_admin_count !== null && s.total_users !== null) ? `全局管理员 ${admins}` : `${partial} · ${counted.length}/${data.org_stats.total}`}
+            <Metric label={complete ? '目录用户' : '已统计用户'}
+              value={counted.length ? users.toLocaleString('zh-CN') : (data.org_stats.known_users_total ?? '—')}
+              detail={allLoaded ? `全局管理员 ${admins}` : `${partial} · ${counted.length}/${data.org_stats.total} 个组织`}
               icon={<UsersRound className="metric-icon metric-violet" />} />
-            <Metric label="许可预警" value={loaded.length ? alerts : '—'}
+            <Metric label="许可预警" value={alertCounted.length ? alerts : (data.org_stats.license_alerts_total ?? '—')}
               detail={affected ? <span className="text-amber-700">{filtering ? '显示全部' : `涉及 ${affected} 个组织`}</span> : complete ? '无预警' : partial}
               icon={<AlertTriangle className="metric-icon bg-amber-50 text-amber-600" />}
               onClick={affected ? () => setAlertsOnly(!filtering) : undefined} />
@@ -479,24 +496,64 @@ export function DashboardPage() {
             </Notice>
           )}
 
+          {expiringSecretOrgs.length > 0 && (
+            <Notice
+              tone={expiringSecretOrgs.some((o) => o.secret_expired) ? 'danger' : 'warning'}
+              action={
+                <Button size="xs" variant="secondary" onClick={() => navigate('/orgs')}>
+                  前往轮换密钥
+                </Button>
+              }
+            >
+              应用密钥预警：
+              {expiringSecretOrgs
+                .slice(0, 4)
+                .map((o) => `${o.name}（${o.secret_expired ? '已过期' : `剩 ${o.secret_days_remaining} 天`}）`)
+                .join('、')}
+              {expiringSecretOrgs.length > 4 ? ` 等 ${expiringSecretOrgs.length} 个组织` : ''}
+            </Notice>
+          )}
+
           <section className="space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-lg font-semibold">{filtering ? '有预警的组织' : '组织概况'}</h2>
-              <div className="flex gap-3">
-                {affected > 0 && <button type="button" className="text-sm text-blue-600 hover:underline" aria-pressed={filtering} onClick={() => setAlertsOnly(!filtering)}>
-                  {filtering ? '显示全部' : '只看预警'}
-                </button>}
-                <button type="button" className="inline-flex gap-1 items-center text-sm text-slate-600 hover:text-blue-600" onClick={() => navigate('/orgs')}>
+              <div className="flex items-center gap-3">
+                {affected > 0 && (
+                  <button
+                    type="button"
+                    className="text-sm text-blue-600 hover:underline cursor-pointer"
+                    aria-pressed={filtering}
+                    onClick={() => setAlertsOnly(!filtering)}
+                  >
+                    {filtering ? '显示全部' : '只看预警'}
+                  </button>
+                )}
+                {!filtering && orgs.length > 9 && (
+                  <button
+                    type="button"
+                    className="text-sm text-blue-600 hover:underline cursor-pointer"
+                    onClick={() => setShowAllOrgs((v) => !v)}
+                  >
+                    {showAllOrgs ? '收起部分卡片' : `展开全部 (${orgs.length})`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="inline-flex gap-1 items-center text-sm text-slate-600 hover:text-blue-600 cursor-pointer"
+                  onClick={() => navigate('/orgs')}
+                >
                   管理组织 <ChevronRight className="w-4 h-4" />
                 </button>
               </div>
             </div>
-            {orgs.length > 9 && <p className="text-xs text-slate-500">用户和预警仅统计前 9 个组织。其余组织可在组织管理中查看。</p>}
+            {!filtering && !showAllOrgs && orgs.length > 9 && (
+              <p className="text-xs text-slate-500">
+                当前展示前 9 / {orgs.length} 个组织概况卡片（顶部指标已自动汇总全部已统计租户）。
+              </p>
+            )}
             <div className="org-grid">
               {visibleOrgs.map((org) => (
-                <div className={filtering && summaries[org.id]?.alerts_count === 0 ? 'hidden' : 'contents'} key={org.id}>
-                  <OrgSummaryCard org={org} onSummary={handleSummary} />
-                </div>
+                <OrgSummaryCard key={org.id} org={org} onSummary={handleSummary} />
               ))}
             </div>
           </section>

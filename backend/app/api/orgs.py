@@ -3,13 +3,20 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.security import get_client_ip, get_current_admin
+from app.core.security import (
+    cipher,
+    get_client_ip,
+    get_current_admin,
+    login_rate_limiter,
+    verify_password,
+    verify_totp_code,
+)
 from app.db.database import get_db
-from app.db.models import Organization
+from app.db.models import AdminUser, Organization
 from app.services.audit_service import record_audit
 from app.services.graph_client import GraphAPIError
 from app.services.org_service import (
@@ -19,8 +26,10 @@ from app.services.org_service import (
     delete_organization,
     export_orgs_csv,
     export_orgs_json,
+    get_org_credentials,
     get_org_domains,
     get_org_skus,
+    get_secret_warning_days,
     get_tenant_summary,
     import_orgs_file,
     org_csv_template,
@@ -30,7 +39,6 @@ from app.services.org_service import (
     test_organization,
     update_organization,
 )
-from app.services.org_service import get_org_credentials
 from app.services.user_service import list_activated_roles, list_directory_roles
 
 router = APIRouter(prefix="/api/orgs", tags=["组织管理"])
@@ -43,6 +51,7 @@ class OrgCreateRequest(BaseModel):
     client_id: str
     client_secret: str
     notes: str = ""
+    secret_expires_at: Optional[str] = None
 
 
 class OrgUpdateRequest(BaseModel):
@@ -52,6 +61,14 @@ class OrgUpdateRequest(BaseModel):
     client_id: Optional[str] = None
     client_secret: Optional[str] = None
     notes: Optional[str] = None
+    secret_expires_at: Optional[str] = None
+
+
+class OrgExportRequest(BaseModel):
+    fmt: str = "csv"
+    include_secrets: bool = False
+    password: Optional[str] = Field(default=None, max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
 
 
 class TestCredentialsRequest(BaseModel):
@@ -64,8 +81,9 @@ class TestCredentialsRequest(BaseModel):
 
 @router.get("")
 def list_orgs(admin: str = Depends(get_current_admin), db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
+    warn_days = get_secret_warning_days(db)
     orgs = db.scalars(select(Organization).order_by(Organization.name.asc())).all()
-    return [serialize_org(o) for o in orgs]
+    return [serialize_org(o, secret_warn_days=warn_days) for o in orgs]
 
 
 @router.post("")
@@ -84,6 +102,7 @@ def create_org(
             client_id=payload.client_id,
             client_secret=payload.client_secret,
             notes=payload.notes,
+            secret_expires_at=payload.secret_expires_at,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -98,7 +117,17 @@ def create_org(
         ip_address=get_client_ip(request),
         db=db,
     )
-    return serialize_org(org)
+    return serialize_org(org, secret_warn_days=get_secret_warning_days(db))
+
+
+@router.get("/search-users")
+async def search_users_across_orgs(
+    q: str = "",
+    admin: str = Depends(get_current_admin),
+) -> List[Dict[str, Any]]:
+    from app.services.user_service import global_search_users
+
+    return await global_search_users(q, limit_per_org=5)
 
 
 @router.get("/template")
@@ -110,36 +139,70 @@ def download_template(admin: str = Depends(get_current_admin)) -> Response:
     )
 
 
-@router.get("/export")
+@router.post("/export")
 def export_orgs(
+    payload: OrgExportRequest,
     request: Request,
-    fmt: str = "csv",
     admin: str = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> Response:
-    fmt_clean = (fmt or "csv").strip().lower()
+    fmt_clean = (payload.fmt or "csv").strip().lower()
     if fmt_clean not in ("csv", "json"):
         raise HTTPException(status_code=400, detail="导出格式仅支持 csv 或 json")
+
+    ip = get_client_ip(request)
+    if payload.include_secrets:
+        rate_key = f"org_export:{ip}:{admin}"
+        login_rate_limiter.check(rate_key)
+        account = db.scalar(select(AdminUser).where(AdminUser.username == admin))
+        if not payload.password or not account or not verify_password(payload.password, account.password_hash):
+            login_rate_limiter.record_failure(rate_key)
+            record_audit(
+                "organization",
+                "导出组织密钥备份验证失败",
+                status="failed",
+                actor=admin,
+                ip_address=ip,
+                db=db,
+            )
+            raise HTTPException(status_code=400, detail="需要输入正确的当前管理员密码以导出应用密钥")
+        if account.totp_enabled and account.totp_secret_enc:
+            secret = cipher.decrypt(account.totp_secret_enc)
+            if not verify_totp_code(secret, payload.totp_code):
+                login_rate_limiter.record_failure(rate_key)
+                record_audit(
+                    "organization",
+                    "导出组织密钥备份两步验证失败",
+                    status="failed",
+                    actor=admin,
+                    ip_address=ip,
+                    db=db,
+                )
+                raise HTTPException(status_code=400, detail="请输入有效的 6 位两步验证动态口令")
+        login_rate_limiter.reset(rate_key)
+
     record_audit(
         "organization",
-        "导出组织迁移备份",
+        "导出组织迁移备份（含密钥）" if payload.include_secrets else "导出组织脱敏清单",
+        status="warning" if payload.include_secrets else "success",
         actor=admin,
-        detail=f"格式 {fmt_clean.upper()}",
-        ip_address=get_client_ip(request),
+        detail=f"格式 {fmt_clean.upper()} · {'包含密钥' if payload.include_secrets else '已脱敏'}",
+        ip_address=ip,
         db=db,
     )
+    suffix = "backup" if payload.include_secrets else "sanitized"
     if fmt_clean == "json":
-        json_text = export_orgs_json(db)
+        json_text = export_orgs_json(db, include_secrets=payload.include_secrets)
         return Response(
             content=json_text.encode("utf-8"),
             media_type="application/json; charset=utf-8",
-            headers={"Content-Disposition": "attachment; filename=organizations_backup.json"},
+            headers={"Content-Disposition": f"attachment; filename=organizations_{suffix}.json"},
         )
-    csv_text = export_orgs_csv(db)
+    csv_text = export_orgs_csv(db, include_secrets=payload.include_secrets)
     return Response(
         content=csv_text.encode("utf-8"),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": "attachment; filename=organizations_backup.csv"},
+        headers={"Content-Disposition": f"attachment; filename=organizations_{suffix}.csv"},
     )
 
 
@@ -235,6 +298,7 @@ def edit_org(
             client_id=payload.client_id,
             client_secret=payload.client_secret,
             notes=payload.notes,
+            secret_expires_at=payload.secret_expires_at,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -248,7 +312,7 @@ def edit_org(
         ip_address=get_client_ip(request),
         db=db,
     )
-    return serialize_org(org)
+    return serialize_org(org, secret_warn_days=get_secret_warning_days(db))
 
 
 @router.delete("/{org_id}")

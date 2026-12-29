@@ -43,7 +43,7 @@ function parseUpnLines(text: string): { valid: string[]; duplicates: number; inv
     const line = raw.trim()
     if (!line || line.startsWith('#')) continue
     const token = line.split(/----|[,\s]/)[0].trim().toLowerCase()
-    if (token.length > 254 || !/^[a-z0-9_!#^~.'-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(token)) {
+    if (token.length > 254 || !/^[a-z0-9_!#%^+~.'-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(token)) {
       invalidLines.push(line)
       continue
     }
@@ -108,6 +108,7 @@ export function TaskWizard({
   const [passwordRule, setPasswordRule] = useState<'random' | 'same'>('random')
   const [customPassword, setCustomPassword] = useState('')
   const [forceChangePw, setForceChangePw] = useState(false)
+  const [burnAfterReading, setBurnAfterReading] = useState(false)
   const [usageLocation, setUsageLocation] = useState('')
   const [selectedSkus, setSelectedSkus] = useState<string[]>([])
   const [removeSkus, setRemoveSkus] = useState<string[]>([])
@@ -140,6 +141,7 @@ export function TaskWizard({
     setPrefixType('name')
     setSuffixType('random_digits')
     setForceChangePw(false)
+    setBurnAfterReading(false)
     setRevokeSessions(true)
     setAccountEnabledTarget(false)
     setDomain('')
@@ -409,12 +411,14 @@ export function TaskWizard({
           password_rule: passwordRule,
           custom_password: passwordRule === 'same' ? customPassword : undefined,
           force_change_password: forceChangePw,
+          burn_after_reading: burnAfterReading,
           usage_location: usageLocation || undefined,
           sku_ids: selectedSkus,
         })
       } else if (taskType === 'batch_create_csv') {
         if (!csvPreview || csvPreview.valid_count === 0) throw new Error('请先上传包含有效行的 CSV 文件')
         config.force_change_password = forceChangePw
+        config.burn_after_reading = burnAfterReading
         config.usage_location = usageLocation || undefined
         payload.csv_rows = csvPreview.rows
           .filter((r) => r.valid)
@@ -436,6 +440,8 @@ export function TaskWizard({
         config.password_rule = passwordRule
         if (passwordRule === 'same') config.custom_password = customPassword
         config.force_change_password = forceChangePw
+        config.revoke_sessions = revokeSessions
+        config.burn_after_reading = burnAfterReading
         payload.upn_text = upnText
       } else if (taskType === 'batch_license') {
         config.add_sku_ids = selectedSkus
@@ -1034,6 +1040,11 @@ export function TaskWizard({
                     />
                   )}
                 </div>
+                <Checkbox
+                  checked={revokeSessions}
+                  onChange={(e) => setRevokeSessions(e.target.checked)}
+                  label="重置密码后同时撤销该用户所有已登录会话"
+                />
               </div>
             )}
 
@@ -1163,9 +1174,7 @@ export function TaskWizard({
               title="高级设置"
               summary={`并发 ${concurrency} · ${usageLocation ? `地区 ${usageLocation}` : '自动地区'}${
                 isCreate || taskType === 'batch_reset_password'
-                  ? forceChangePw
-                    ? ' · 首次改密'
-                    : ' · 不强制改密'
+                  ? `${forceChangePw ? ' · 首次改密' : ' · 不强制改密'}${burnAfterReading ? ' · 阅后即焚' : ''}`
                   : ''
               }`}
             >
@@ -1192,11 +1201,18 @@ export function TaskWizard({
                 )}
               </div>
               {(isCreate || taskType === 'batch_reset_password') && (
-                <Checkbox
-                  checked={forceChangePw}
-                  onChange={(e) => setForceChangePw(e.target.checked)}
-                  label="首次登录须修改密码"
-                />
+                <div className="space-y-2 pt-1">
+                  <Checkbox
+                    checked={forceChangePw}
+                    onChange={(e) => setForceChangePw(e.target.checked)}
+                    label="首次登录须修改密码"
+                  />
+                  <Checkbox
+                    checked={burnAfterReading}
+                    onChange={(e) => setBurnAfterReading(e.target.checked)}
+                    label="领取账密后立即从服务器销毁密码（阅后即焚）"
+                  />
+                </div>
               )}
             </CollapsibleSection>
           </fieldset>
@@ -1253,7 +1269,9 @@ export function TaskWizard({
                             : passwordRule === 'same'
                               ? '统一密码'
                               : '每人随机'
-                        } · ${forceChangePw ? '首次改密' : '不强制改密'}`,
+                        } · ${forceChangePw ? '首次改密' : '不强制改密'}${
+                          taskType === 'batch_reset_password' && revokeSessions ? ' · 撤销会话' : ''
+                        }${burnAfterReading ? ' · 阅后即焚' : ''}`,
                       },
                     ]
                   : []),

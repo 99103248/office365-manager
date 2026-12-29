@@ -1,23 +1,33 @@
+import asyncio
 import json
+import re
 import secrets
 import time
-import asyncio
-import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel
-from sqlalchemy import func, desc, or_, select
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.core.security import verify_password, check_password_complexity, login_rate_limiter, build_content_disposition, cipher, get_client_ip, get_current_admin
-from app.db.database import get_db
+from app.core.security import (
+    build_content_disposition,
+    check_password_complexity,
+    cipher,
+    get_client_ip,
+    get_current_admin,
+    login_rate_limiter,
+    verify_password,
+    verify_totp_code,
+)
+from app.db.database import db_session, get_db
 from app.db.models import AdminUser, BatchTask, BatchTaskItem, to_utc_iso, utcnow
 from app.services.audit_service import record_audit
+from app.services.cache import TTLCache
 from app.services.graph_client import GraphAPIError
+from app.services.org_service import get_org_domains
 from app.services.task_engine import (
-    valid_upn,
     create_batch_task,
     csv_create_template,
     export_task_results,
@@ -26,12 +36,11 @@ from app.services.task_engine import (
     preview_create_csv,
     read_task_log_tail,
     serialize_task,
+    shred_task_credentials,
     task_engine,
+    valid_upn,
 )
 from app.services.user_service import list_normal_users_for_delete
-from app.services.cache import TTLCache
-from app.services.org_service import get_org_domains
-from app.db.database import db_session
 
 previews = TTLCache(max_entries=128)
 submissions = TTLCache(max_entries=1000)
@@ -84,14 +93,17 @@ def list_tasks(
         stmt = stmt.where(BatchTask.task_type == task_type)
     if search and search.strip():
         pattern = f"%{search.strip()}%"
-        stmt = stmt.where(
-            or_(BatchTask.name.ilike(pattern), BatchTask.org_name_snapshot.ilike(pattern))
-        )
+        stmt = stmt.where(or_(BatchTask.name.ilike(pattern), BatchTask.org_name_snapshot.ilike(pattern)))
     if page:
         count = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-        tasks = db.scalars(stmt.order_by(desc(BatchTask.id)).offset((page-1)*limit).limit(limit)).all()
-        return {"items": [serialize_task(t) for t in tasks], "total":count, "page":page,
-                "total_pages":max(1,(count+limit-1)//limit), "page_size":limit}
+        tasks = db.scalars(stmt.order_by(desc(BatchTask.id)).offset((page - 1) * limit).limit(limit)).all()
+        return {
+            "items": [serialize_task(t) for t in tasks],
+            "total": count,
+            "page": page,
+            "total_pages": max(1, (count + limit - 1) // limit),
+            "page_size": limit,
+        }
     tasks = db.scalars(stmt.order_by(desc(BatchTask.created_at)).limit(limit)).all()
     return [serialize_task(t) for t in tasks]
 
@@ -150,7 +162,8 @@ async def preview_delete(
         previews.set(token, (admin, payload.org_id, sorted(payload.exclude_upns), wanted, users), 600)
         return {"count": len(users), "sample": users, "review_token": token}
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
     except GraphAPIError as exc:
         raise HTTPException(status_code=502, detail=exc.message)
 
@@ -163,7 +176,7 @@ async def create_task(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     prebuilt_items: List[Dict[str, Any]] = []
-    config = {k: v for k,v in payload.config.items() if not k.startswith("_") and not k.endswith("_enc")}
+    config = {k: v for k, v in payload.config.items() if not k.startswith("_") and not k.endswith("_enc")}
     if payload.request_id:
         key = admin + ":" + payload.request_id
         if submissions.get(key):
@@ -173,17 +186,27 @@ async def create_task(
     if payload.task_type == "batch_delete":
         snap = previews.get(payload.review_token or "")
         try:
-            wanted = None if config.get("delete_all_normal") else sorted(u.lower() for u in parse_upn_list(payload.upn_text or ""))
+            wanted = (
+                None
+                if config.get("delete_all_normal")
+                else sorted(u.lower() for u in parse_upn_list(payload.upn_text or ""))
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         if not snap or snap[:4] != (admin, payload.org_id, sorted(config.get("exclude_upns") or []), wanted):
             raise HTTPException(409, "请重新预览和确认本组织的删除名单")
         previews.invalidate_prefix(payload.review_token)
-        prebuilt_items = [{"target_upn":u["user_principal_name"], "display_name":u["display_name"],
-                           "extra":{"user_id":u["id"]}} for u in snap[4]]
+        prebuilt_items = [
+            {
+                "target_upn": u["user_principal_name"],
+                "display_name": u["display_name"],
+                "extra": {"user_id": u["id"]},
+            }
+            for u in snap[4]
+        ]
         config["preview_count"] = len(prebuilt_items)
         config["_reviewed_at"] = int(time.time())
-    if payload.task_type in ("batch_create_csv","batch_create_rule"):
+    if payload.task_type in ("batch_create_csv", "batch_create_rule"):
         try:
             domains = {d["id"].lower() for d in (await get_org_domains(payload.org_id))["domains"] if d["is_verified"]}
         except (GraphAPIError, ValueError) as exc:
@@ -278,6 +301,8 @@ def get_task_detail(
     task_id: int,
     log_limit: int = Query(120, ge=20, le=500),
     item_limit: int = Query(100, ge=10, le=500),
+    item_page: int = Query(1, ge=1),
+    item_search: Optional[str] = Query(None),
     failed_only: bool = False,
     item_status: Optional[str] = Query(None),
     admin: str = Depends(get_current_admin),
@@ -293,64 +318,95 @@ def get_task_detail(
     data["logs"] = logs
     data["log_truncated"] = truncated
 
+    has_pw = (
+        db.scalar(
+            select(BatchTaskItem.id)
+            .where(BatchTaskItem.task_id == task_id, BatchTaskItem.password_enc.is_not(None))
+            .limit(1)
+        )
+        is not None
+    )
+    data["has_stored_passwords"] = bool(has_pw)
+
     if failed_only or item_status == "failed":
         status_filter = BatchTaskItem.status == "failed"
     elif item_status == "success":
         status_filter = BatchTaskItem.status == "success"
+    elif item_status == "pending":
+        status_filter = BatchTaskItem.status == "pending"
     else:
-        status_filter = BatchTaskItem.status.in_(["success", "failed"])
+        status_filter = BatchTaskItem.status.in_(["success", "failed", "skipped"])
 
-    # Recent successful/processed items preview
+    stmt = select(BatchTaskItem).where(BatchTaskItem.task_id == task_id, status_filter)
+    if item_search and item_search.strip():
+        pat = f"%{item_search.strip()}%"
+        stmt = stmt.where(or_(BatchTaskItem.target_upn.ilike(pat), BatchTaskItem.message.ilike(pat)))
+
+    items_total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    items_total_pages = max(1, (items_total + item_limit - 1) // item_limit)
+    eff_page = min(item_page, items_total_pages)
+
     items = list(
         db.scalars(
-            select(BatchTaskItem)
-            .where(BatchTaskItem.task_id == task_id, status_filter)
-            .order_by(desc(BatchTaskItem.processed_at), desc(BatchTaskItem.id))
+            stmt.order_by(desc(BatchTaskItem.processed_at), desc(BatchTaskItem.id))
+            .offset((eff_page - 1) * item_limit)
             .limit(item_limit)
         ).all()
     )
-    preview_items: List[Dict[str, Any]] = []
-    for it in items:
-        preview_items.append(
-            {
-                "id": it.id,
-                "seq": it.seq,
-                "target_upn": it.target_upn,
-                "display_name": it.display_name,
-                "password": None,
-                "status": it.status,
-                "message": it.message,
-                "processed_at": to_utc_iso(it.processed_at),
-            }
-        )
+    preview_items: List[Dict[str, Any]] = [
+        {
+            "id": it.id,
+            "seq": it.seq,
+            "target_upn": it.target_upn,
+            "display_name": it.display_name,
+            "password": None,
+            "status": it.status,
+            "message": it.message,
+            "processed_at": to_utc_iso(it.processed_at),
+        }
+        for it in items
+    ]
     data["recent_items"] = preview_items
+    data["items_total"] = items_total
+    data["items_page"] = eff_page
+    data["items_total_pages"] = items_total_pages
     return data
 
 
 @router.get("/{task_id}/deletion-targets")
-def deletion_targets(task_id: int, retry: bool = False, admin: str = Depends(get_current_admin),
-                     db: Session = Depends(get_db)) -> List[str]:
+def deletion_targets(
+    task_id: int,
+    retry: bool = False,
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> List[str]:
     task = db.get(BatchTask, task_id)
     if not task or task.task_type != "batch_delete":
         raise HTTPException(404, "删除任务不存在")
-    return list(db.scalars(select(BatchTaskItem.target_upn).where(
-        BatchTaskItem.task_id == task_id,
-        BatchTaskItem.status == ("failed" if retry else "pending")
-    ).order_by(BatchTaskItem.seq)))
+    return list(
+        db.scalars(
+            select(BatchTaskItem.target_upn)
+            .where(BatchTaskItem.task_id == task_id, BatchTaskItem.status == ("failed" if retry else "pending"))
+            .order_by(BatchTaskItem.seq)
+        )
+    )
 
 
 @router.put("/{task_id}")
 def edit_task(
     task_id: int,
     payload: UpdateTaskRequest,
+    request: Request,
     admin: str = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     task = db.get(BatchTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    if task.status != "pending":
-        raise HTTPException(status_code=400, detail="仅未启动状态的任务可编辑")
+    if task.status not in ("pending", "paused"):
+        raise HTTPException(status_code=400, detail="仅未启动或已暂停的任务可修改名称与并发数")
+    if payload.config is not None and task.status != "pending":
+        raise HTTPException(status_code=400, detail="任务启动后仅允许调整名称与并发数")
 
     if payload.name is not None and payload.name.strip():
         task.name = payload.name.strip()
@@ -368,6 +424,8 @@ def edit_task(
                 merged["custom_password_enc"] = cipher.encrypt(str(v))
             elif k != "custom_password":
                 merged[k] = v
+        if merged.get("password_rule") == "same" and not merged.get("custom_password_enc"):
+            raise HTTPException(400, "选择统一指定密码时必须提供符合复杂度的密码")
         if task.task_type == "batch_create_rule":
             if merged.get("domain") != current_cfg.get("domain"):
                 raise HTTPException(400, "修改域名请重新建任务")
@@ -380,6 +438,17 @@ def edit_task(
     task.updated_at = utcnow()
     db.commit()
     db.refresh(task)
+    record_audit(
+        "task",
+        "编辑批量任务配置",
+        actor=admin,
+        org_id=task.org_id,
+        org_name=task.org_name_snapshot,
+        target=f"#{task.id} {task.name}",
+        detail=f"concurrency={task.concurrency}",
+        ip_address=get_client_ip(request),
+        db=db,
+    )
     return serialize_task(task)
 
 
@@ -470,29 +539,120 @@ def export_task(
 
 
 class CredentialRequest(BaseModel):
-    password: str
+    password: str = Field(..., max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
     fmt: str = "txt"
     separator: str = " ---- "
+    burn_after_reading: bool = False
 
 
 @router.post("/{task_id}/credentials")
-def get_credentials(task_id: int, payload: CredentialRequest, request: Request,
-                    admin: str = Depends(get_current_admin), db: Session = Depends(get_db)):
-    ip = "credentials:" + get_client_ip(request)
-    login_rate_limiter.check(ip)
+def get_credentials(
+    task_id: int,
+    payload: CredentialRequest,
+    request: Request,
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    client_ip = get_client_ip(request)
+    rate_key = f"credentials:{client_ip}:{admin}"
+    login_rate_limiter.check(rate_key)
     account = db.scalar(select(AdminUser).where(AdminUser.username == admin))
     if not account or not verify_password(payload.password, account.password_hash):
-        login_rate_limiter.record_failure(ip)
-        record_audit("task","领取账密验证失败",status="failed",actor=admin,target=f"#{task_id}",db=db)
+        login_rate_limiter.record_failure(rate_key)
+        record_audit(
+            "task",
+            "领取账密验证失败",
+            status="failed",
+            actor=admin,
+            target=f"#{task_id}",
+            ip_address=client_ip,
+            db=db,
+        )
         raise HTTPException(400, "管理员密码不正确")
-    login_rate_limiter.reset(ip)
+    if account.totp_enabled and account.totp_secret_enc:
+        secret = cipher.decrypt(account.totp_secret_enc)
+        if not verify_totp_code(secret, payload.totp_code):
+            login_rate_limiter.record_failure(rate_key)
+            record_audit(
+                "task",
+                "领取账密两步验证失败",
+                status="failed",
+                actor=admin,
+                target=f"#{task_id}",
+                ip_address=client_ip,
+                db=db,
+            )
+            raise HTTPException(400, "请输入有效的 6 位两步验证动态口令")
+
+    login_rate_limiter.reset(rate_key)
     task = db.get(BatchTask, task_id)
-    if not task or task.task_type not in ("batch_create_rule","batch_create_csv","batch_reset_password"):
+    if not task or task.task_type not in ("batch_create_rule", "batch_create_csv", "batch_reset_password"):
         raise HTTPException(400, "该任务没有可领取的凭据")
+    has_pw = (
+        db.scalar(
+            select(BatchTaskItem.id)
+            .where(BatchTaskItem.task_id == task_id, BatchTaskItem.password_enc.is_not(None))
+            .limit(1)
+        )
+        is not None
+    )
+    if not has_pw:
+        raise HTTPException(400, "该任务保存的密码已被擦除或已过留存期")
     try:
-        content, media_type, filename = export_task_results(db, task_id, payload.fmt, payload.separator, sensitive=True)
+        content, media_type, filename = export_task_results(
+            db, task_id, payload.fmt, payload.separator, sensitive=True
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    record_audit("task","领取任务账密",actor=admin,org_id=task.org_id,org_name=task.org_name_snapshot,
-                 target=f"#{task_id}",detail=f"格式 {payload.fmt}，已处理 {task.processed_count}",db=db)
-    return Response(content, media_type=media_type, headers={"Content-Disposition":build_content_disposition(filename)})
+
+    try:
+        cfg = json.loads(task.config_json or "{}")
+    except Exception:
+        cfg = {}
+    should_shred = bool(payload.burn_after_reading or cfg.get("burn_after_reading")) and task.status in (
+        "completed",
+        "cancelled",
+        "failed",
+    )
+    shredded = shred_task_credentials(db, task_id) if should_shred else 0
+
+    record_audit(
+        "task",
+        "领取任务账密（阅后即焚）" if should_shred else "领取任务账密",
+        actor=admin,
+        org_id=task.org_id,
+        org_name=task.org_name_snapshot,
+        target=f"#{task_id}",
+        detail=f"格式 {payload.fmt}，已处理 {task.processed_count}" + (f"，已销毁 {shredded} 条密码" if should_shred else ""),
+        ip_address=client_ip,
+        db=db,
+    )
+    return Response(content, media_type=media_type, headers={"Content-Disposition": build_content_disposition(filename)})
+
+
+@router.delete("/{task_id}/credentials")
+def shred_credentials(
+    task_id: int,
+    request: Request,
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    task = db.get(BatchTask, task_id)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    if task.status == "running":
+        raise HTTPException(400, "任务运行中无法擦除密码，请等待完成或先终止任务")
+    count = shred_task_credentials(db, task_id)
+    record_audit(
+        "task",
+        "手动擦除任务账密",
+        actor=admin,
+        org_id=task.org_id,
+        org_name=task.org_name_snapshot,
+        target=f"#{task_id} {task.name}",
+        detail=f"擦除 {count} 条已加密密码",
+        ip_address=get_client_ip(request),
+        db=db,
+    )
+    return {"ok": True, "shredded": count}

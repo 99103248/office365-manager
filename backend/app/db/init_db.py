@@ -1,28 +1,75 @@
 import json
-from typing import Dict
+from datetime import timedelta
+from typing import Dict, List, Tuple
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 
 from app.config import settings
 from app.core.security import hash_password
 from app.db import database
-from app.db.models import AdminUser, BatchTask, SkuMapping, SystemSetting, utcnow
+from app.db.models import AdminUser, BatchTask, BatchTaskItem, SkuMapping, SystemSetting, utcnow
 
 DEFAULT_SETTINGS: Dict[str, str] = {
     "license_low_threshold": "5",
     "license_low_percent": "10",
     "license_expiry_warning_days": "30",
+    "secret_expiry_warning_days": "30",
+    "credential_retention_hours": "72",
     "default_concurrency": "8",
     "timezone": settings.timezone,
 }
 
+_SCHEMA_MIGRATIONS: Dict[str, List[Tuple[str, str]]] = {
+    "admin_users": [
+        ("totp_secret_enc", "TEXT"),
+        ("totp_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
+    ],
+    "organizations": [
+        ("perm_status", " VARCHAR(16)"),
+        ("perm_missing_json", "TEXT"),
+        ("perm_checked_at", "DATETIME"),
+        ("secret_expires_at", "DATETIME"),
+        ("cached_total_users", "INTEGER"),
+        ("cached_alerts_count", "INTEGER"),
+    ],
+}
+
+
+def purge_expired_task_credentials(db) -> int:
+    """Auto-shred BatchTaskItem.password_enc after configured retention TTL."""
+    row = db.get(SystemSetting, "credential_retention_hours")
+    try:
+        hours = int(row.value) if row and row.value else 72
+    except (TypeError, ValueError):
+        hours = 72
+    if hours <= 0:
+        return 0
+    cutoff = utcnow() - timedelta(hours=hours)
+    expired_task_ids = list(
+        db.scalars(
+            select(BatchTask.id).where(
+                BatchTask.status.in_(["completed", "cancelled", "failed"]),
+                BatchTask.completed_at.is_not(None),
+                BatchTask.completed_at <= cutoff,
+            )
+        ).all()
+    )
+    if not expired_task_ids:
+        return 0
+    res = db.execute(
+        update(BatchTaskItem)
+        .where(BatchTaskItem.task_id.in_(expired_task_ids), BatchTaskItem.password_enc.is_not(None))
+        .values(password_enc=None)
+    )
+    return int(res.rowcount or 0)
+
 
 def init_db() -> None:
-    """Initialize SQLite schema, seed defaults, and recover interrupted tasks."""
+    """Initialize SQLite schema, auto-migrate columns, seed defaults, and recover interrupted tasks."""
     database.configure_database()
     database.Base.metadata.create_all(bind=database.engine)
 
-    # Ensure composite indexes exist on pre-existing databases
+    # Ensure composite indexes and backward-compatible schema columns exist on pre-existing databases
     with database.engine.begin() as conn:
         conn.execute(
             text(
@@ -36,6 +83,13 @@ def init_db() -> None:
                 "ON batch_task_items (task_id, status, processed_at)"
             )
         )
+        for table_name, columns in _SCHEMA_MIGRATIONS.items():
+            existing_cols = {
+                str(r[1]) for r in conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
+            }
+            for col_name, col_def in columns:
+                if col_name not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
 
     with database.db_session() as db:
         # Ensure master key is initialized
@@ -50,6 +104,7 @@ def init_db() -> None:
                     username=settings.admin_username,
                     password_hash=hash_password(settings.admin_password),
                     is_default_password=is_default,
+                    totp_enabled=False,
                     updated_at=utcnow(),
                 )
             )
@@ -98,3 +153,6 @@ def init_db() -> None:
             task.status = "paused"
             task.last_error = "服务重启中断，可点击继续从断点恢复"
             task.updated_at = now
+
+        # 5. Purge expired batch task user passwords based on retention setting
+        purge_expired_task_credentials(db)

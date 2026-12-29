@@ -1,8 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { ChevronLeft, ChevronRight, Download, Eye, EyeOff, Plus, RefreshCw, RotateCcw, Search, Trash2, Upload } from 'lucide-react'
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Eye,
+  EyeOff,
+  Laptop,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  Trash2,
+  Upload,
+} from 'lucide-react'
 import { api, downloadFile } from '../api/client'
-import type { AuditLogItem, SkuMappingItem } from '../api/types'
+import type { AuditLogItem, SkuMappingItem, TotpSetupData } from '../api/types'
 import { useToast } from '../components/Toast'
 import { useAuth } from '../context/AuthContext'
 import { useOrg } from '../context/OrgContext'
@@ -14,6 +28,7 @@ import {
   Card,
   Checkbox,
   ConfirmDialog,
+  CopyButton,
   EmptyState,
   Field,
   IconButton,
@@ -57,7 +72,7 @@ function normalizeTab(raw: string | null): TabKey {
 
 export function SettingsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
-  const { logout, refreshMe, user } = useAuth()
+  const { logout, refreshMe, setDefaultPasswordFlag, user } = useAuth()
   const { orgs } = useOrg()
   const { showToast } = useToast()
 
@@ -74,6 +89,8 @@ export function SettingsPage() {
     license_low_threshold: '5',
     license_low_percent: '10',
     license_expiry_warning_days: '30',
+    secret_expiry_warning_days: '30',
+    credential_retention_hours: '72',
     default_concurrency: '8',
     timezone: 'Asia/Shanghai',
   })
@@ -114,6 +131,7 @@ export function SettingsPage() {
       setQueryData('settings', updated)
       invalidate('summary:')
       invalidate('meta:')
+      invalidate('dashboard:')
       if (updated.timezone) setDefaultTimeZone(updated.timezone)
       await refreshMe()
       showToast('已保存', 'success')
@@ -124,14 +142,25 @@ export function SettingsPage() {
     }
   }
 
-  // Security tab
+  // Security tab — Password, TOTP 2FA, Active Sessions
   const [pwForm, setPwForm] = useState({ current_password: '', new_password: '', confirm_password: '' })
   const [showPw, setShowPw] = useState(false)
   const [savingPw, setSavingPw] = useState(false)
+
+  const [totpPassword, setTotpPassword] = useState('')
+  const [totpCode, setTotpCode] = useState('')
+  const [totpSetupData, setTotpSetupData] = useState<TotpSetupData | null>(null)
+  const [totpBusy, setTotpBusy] = useState(false)
+
+  const [revokingSessions, setRevokingSessions] = useState(false)
+
   useEffect(() => {
     if (tab !== 'security') {
       setShowPw(false)
       setPwForm({ current_password: '', new_password: '', confirm_password: '' })
+      setTotpPassword('')
+      setTotpCode('')
+      setTotpSetupData(null)
     }
   }, [tab])
   const pwStrength = getPasswordStrength(pwForm.new_password)
@@ -142,14 +171,92 @@ export function SettingsPage() {
     if (pwMismatch) return
     setSavingPw(true)
     try {
-      await api.changePassword(pwForm.current_password, pwForm.new_password, pwForm.confirm_password)
+      const res = await api.changePassword(
+        pwForm.current_password,
+        pwForm.new_password,
+        pwForm.confirm_password,
+        true,
+      )
       setPwForm({ current_password: '', new_password: '', confirm_password: '' })
-      showToast('密码已更新，请重新登录', 'success')
-      await logout()
+      if (res.session_rotated) {
+        setDefaultPasswordFlag(false)
+        invalidate('dashboard:')
+        await refreshMe()
+        showToast('管理员密码已更新，当前会话已无缝轮换并吊销其他终端', 'success')
+      } else {
+        showToast('密码已更新，请重新登录', 'success')
+        await logout()
+      }
     } catch (err: any) {
       showToast(err.message || '修改失败', 'error')
     } finally {
       setSavingPw(false)
+    }
+  }
+
+  const handleTotpSetup = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!totpPassword.trim() || totpBusy) return
+    setTotpBusy(true)
+    try {
+      const data = await api.totpSetup(totpPassword)
+      setTotpSetupData(data)
+      setTotpCode('')
+    } catch (err: any) {
+      showToast(err.message || '生成密钥失败', 'error')
+    } finally {
+      setTotpBusy(false)
+    }
+  }
+
+  const handleTotpEnable = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!totpSetupData || !totpPassword.trim() || totpCode.trim().length < 6 || totpBusy) return
+    setTotpBusy(true)
+    try {
+      await api.totpEnable(totpPassword, totpSetupData.secret, totpCode.trim())
+      setTotpSetupData(null)
+      setTotpPassword('')
+      setTotpCode('')
+      invalidate('dashboard:')
+      await refreshMe()
+      showToast('已启用管理员两步验证 (TOTP)', 'success')
+    } catch (err: any) {
+      showToast(err.message || '启用两步验证失败', 'error')
+    } finally {
+      setTotpBusy(false)
+    }
+  }
+
+  const handleTotpDisable = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!totpPassword.trim() || totpCode.trim().length < 6 || totpBusy) return
+    setTotpBusy(true)
+    try {
+      await api.totpDisable(totpPassword, totpCode.trim())
+      setTotpPassword('')
+      setTotpCode('')
+      invalidate('dashboard:')
+      await refreshMe()
+      showToast('已关闭两步验证', 'warning')
+    } catch (err: any) {
+      showToast(err.message || '关闭失败', 'error')
+    } finally {
+      setTotpBusy(false)
+    }
+  }
+
+  const handleRevokeOtherSessions = async () => {
+    if (revokingSessions) return
+    setRevokingSessions(true)
+    try {
+      const res = await api.revokeOtherSessions()
+      await refreshMe()
+      showToast(res.revoked > 0 ? `已吊销 ${res.revoked} 个其他终端会话` : '当前没有其他在线终端', 'success')
+    } catch (err: any) {
+      showToast(err.message || '操作失败', 'error')
+    } finally {
+      setRevokingSessions(false)
     }
   }
 
@@ -158,12 +265,16 @@ export function SettingsPage() {
   const [auditCategory, setAuditCategory] = useState('')
   const [auditStatus, setAuditStatus] = useState('')
   const [auditOrgId, setAuditOrgId] = useState('')
+  const [auditStartDate, setAuditStartDate] = useState('')
+  const [auditEndDate, setAuditEndDate] = useState('')
   const [auditSearchInput, setAuditSearchInput] = useState('')
   const auditSearch = useDebouncedValue(auditSearchInput.trim(), 250)
   const [selectedAudit, setSelectedAudit] = useState<AuditLogItem | null>(null)
 
   const auditKey =
-    tab === 'audit' ? `audit:${auditCategory}:${auditStatus}:${auditOrgId}:${auditSearch}:${auditPage}` : null
+    tab === 'audit'
+      ? `audit:${auditCategory}:${auditStatus}:${auditOrgId}:${auditStartDate}:${auditEndDate}:${auditSearch}:${auditPage}`
+      : null
   const { data: auditData, error: auditError, refetch: reloadAudit, loading: auditLoading, fetching: auditFetching } = useQuery<{
     items: AuditLogItem[]
     total: number
@@ -175,6 +286,8 @@ export function SettingsPage() {
           category: auditCategory || undefined,
           status: auditStatus || undefined,
           org_id: auditOrgId || undefined,
+          start_date: auditStartDate || undefined,
+          end_date: auditEndDate || undefined,
           search: auditSearch || undefined,
           page: auditPage,
         },
@@ -270,10 +383,25 @@ export function SettingsPage() {
     if (auditCategory) qs.set('category', auditCategory)
     if (auditStatus) qs.set('status', auditStatus)
     if (auditOrgId) qs.set('org_id', auditOrgId)
+    if (auditStartDate) qs.set('start_date', auditStartDate)
+    if (auditEndDate) qs.set('end_date', auditEndDate)
     if (auditSearch) qs.set('search', auditSearch)
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    downloadFile(`/api/audit-logs/export${suffix}`, 'audit_logs.csv').catch((e) => showToast(e.message, 'error'))
+    downloadFile(`/api/audit-logs/export${suffix}`, 'audit_logs.csv')
+      .then(({ totalCount, exportedCount }) => {
+        if (totalCount && exportedCount && totalCount > exportedCount) {
+          showToast(
+            `已导出最近 ${exportedCount} 条（共 ${totalCount} 条匹配，建议按起止日期分段导出）`,
+            'warning',
+          )
+        }
+      })
+      .catch((e) => showToast(e.message, 'error'))
   }
+
+  const hasAuditFilters = Boolean(
+    auditCategory || auditStatus || auditOrgId || auditStartDate || auditEndDate || auditSearchInput,
+  )
 
   return (
     <div className="space-y-5 animate-fade-in">
@@ -309,7 +437,7 @@ export function SettingsPage() {
           <Card>
             <form onSubmit={handleSaveSettings}>
               <fieldset className="min-w-0 space-y-5" disabled={!loaded || savingSettings || configError}>
-                <h2 className="font-semibold text-base text-slate-900">许可预警与任务设置</h2>
+                <h2 className="font-semibold text-base text-slate-900">预警、任务与凭据留存</h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <Field label="许可余量预警阈值（个）" hint="剩余席位 ≤ 此数值时预警">
                     <Input
@@ -336,6 +464,15 @@ export function SettingsPage() {
                       onChange={(e) => setSysSettings({ ...sysSettings, license_expiry_warning_days: e.target.value })}
                     />
                   </Field>
+                  <Field label="应用密钥到期提前预警（天）" hint="Entra 客户端密钥到期前提醒">
+                    <Input
+                      type="number" required
+                      min={0}
+                      max={365}
+                      value={sysSettings.secret_expiry_warning_days ?? '30'}
+                      onChange={(e) => setSysSettings({ ...sysSettings, secret_expiry_warning_days: e.target.value })}
+                    />
+                  </Field>
                   <Field label="默认批量并发数（1-20）" hint="新建批量任务的初始线程数">
                     <Input
                       type="number" required
@@ -343,6 +480,15 @@ export function SettingsPage() {
                       max={20}
                       value={sysSettings.default_concurrency ?? '8'}
                       onChange={(e) => setSysSettings({ ...sysSettings, default_concurrency: e.target.value })}
+                    />
+                  </Field>
+                  <Field label="任务账密留存时长（小时）" hint="超时自动擦除加密密码，0 为不自动擦除">
+                    <Input
+                      type="number" required
+                      min={0}
+                      max={8760}
+                      value={sysSettings.credential_retention_hours ?? '72'}
+                      onChange={(e) => setSysSettings({ ...sysSettings, credential_retention_hours: e.target.value })}
                     />
                   </Field>
                 </div>
@@ -404,98 +550,247 @@ export function SettingsPage() {
       )}
 
       {tab === 'security' && (
-        <Card className="max-w-xl">
-          <form onSubmit={handleChangePassword} className="space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-900">修改管理员密码</h2>
-              <button
-                type="button"
-                onClick={() => setShowPw((v) => !v)}
-                className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
-              >
-                {showPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                {showPw ? '隐藏' : '显示'}
-              </button>
-            </div>
-
-            <Field label="当前密码" required>
-              <Input
-                type={showPw ? 'text' : 'password'}
-                required
-                autoComplete="current-password"
-                value={pwForm.current_password}
-                onChange={(e) => setPwForm({ ...pwForm, current_password: e.target.value })}
-              />
-            </Field>
-
-            <Field label="新密码（至少 5 位）" required>
-              <Input
-                type={showPw ? 'text' : 'password'}
-                required
-                minLength={5}
-                autoComplete="new-password"
-                value={pwForm.new_password}
-                onChange={(e) => setPwForm({ ...pwForm, new_password: e.target.value })}
-              />
-              {pwForm.new_password && (
-                <div className="mt-2 space-y-1">
-                  <div className="flex gap-1">
-                    {[1, 2, 3, 4].map((lvl) => (
-                      <div
-                        key={lvl}
-                        className={`h-1 flex-1 rounded-full ${pwStrength.score >= lvl ? pwStrength.color : 'bg-slate-200'}`}
-                      />
-                    ))}
-                  </div>
-                  <div className="text-[12.5px] text-slate-500">强度：{pwStrength.label}</div>
+        <div className="max-w-2xl space-y-5">
+          {/* Password Card */}
+          <Card>
+            <form onSubmit={handleChangePassword} className="space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-base font-semibold text-slate-900">修改管理员密码</h2>
+                  {user?.is_default_password && <Badge tone="warning">仍在使用默认密码</Badge>}
                 </div>
-              )}
-            </Field>
+                <button
+                  type="button"
+                  onClick={() => setShowPw((v) => !v)}
+                  className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+                >
+                  {showPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  {showPw ? '隐藏' : '显示'}
+                </button>
+              </div>
 
-            <Field label="确认新密码" required error={pwMismatch ? '两次输入的新密码不一致' : undefined}>
-              <Input
-                type={showPw ? 'text' : 'password'}
-                required
-                minLength={5}
-                invalid={pwMismatch}
-                autoComplete="new-password"
-                value={pwForm.confirm_password}
-                onChange={(e) => setPwForm({ ...pwForm, confirm_password: e.target.value })}
-              />
-            </Field>
+              <Field label="当前密码" required>
+                <Input
+                  type={showPw ? 'text' : 'password'}
+                  required
+                  autoComplete="current-password"
+                  value={pwForm.current_password}
+                  onChange={(e) => setPwForm({ ...pwForm, current_password: e.target.value })}
+                />
+              </Field>
 
-            <Button type="submit" variant="primary" loading={savingPw} disabled={pwMismatch}>
-              更新密码
+              <Field label="新密码（至少 8 位，需包含大写/小写/数字/符号中至少两类）" required>
+                <Input
+                  type={showPw ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={pwForm.new_password}
+                  onChange={(e) => setPwForm({ ...pwForm, new_password: e.target.value })}
+                />
+                {pwForm.new_password && (
+                  <div className="mt-2 space-y-1">
+                    <div className="flex gap-1">
+                      {[1, 2, 3, 4].map((lvl) => (
+                        <div
+                          key={lvl}
+                          className={`h-1 flex-1 rounded-full ${pwStrength.score >= lvl ? pwStrength.color : 'bg-slate-200'}`}
+                        />
+                      ))}
+                    </div>
+                    <div className="text-[12.5px] text-slate-500">强度：{pwStrength.label}</div>
+                  </div>
+                )}
+              </Field>
+
+              <Field label="确认新密码" required error={pwMismatch ? '两次输入的新密码不一致' : undefined}>
+                <Input
+                  type={showPw ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  invalid={pwMismatch}
+                  autoComplete="new-password"
+                  value={pwForm.confirm_password}
+                  onChange={(e) => setPwForm({ ...pwForm, confirm_password: e.target.value })}
+                />
+              </Field>
+
+              <Button type="submit" variant="primary" loading={savingPw} disabled={pwMismatch}>
+                更新密码并轮换会话
+              </Button>
+            </form>
+          </Card>
+
+          {/* TOTP 2FA Card */}
+          <Card className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 text-blue-600" />
+                <h2 className="text-base font-semibold text-slate-900">两步验证 (TOTP)</h2>
+              </div>
+              <Badge tone={user?.totp_enabled ? 'success' : 'neutral'}>
+                {user?.totp_enabled ? '已启用' : '未启用'}
+              </Badge>
+            </div>
+            <p className="text-xs text-slate-500 leading-relaxed">
+              开启后，管理员登录、导出组织完整密钥备份以及领取批量任务账密时均需校验 Microsoft Authenticator / Google Authenticator / 1Password 中的 6 位动态口令。
+            </p>
+
+            {user?.totp_enabled ? (
+              <form onSubmit={handleTotpDisable} className="space-y-3.5 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <Field label="当前管理员密码" required>
+                    <Input
+                      type="password"
+                      autoComplete="current-password"
+                      required
+                      value={totpPassword}
+                      onChange={(e) => setTotpPassword(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="6 位动态口令" required>
+                    <Input
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      required
+                      value={totpCode}
+                      onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="000000"
+                      className="font-mono tracking-[0.2em]"
+                    />
+                  </Field>
+                </div>
+                <Button
+                  type="submit"
+                  variant="danger-soft"
+                  size="sm"
+                  loading={totpBusy}
+                  disabled={!totpPassword || totpCode.length < 6}
+                >
+                  关闭两步验证
+                </Button>
+              </form>
+            ) : !totpSetupData ? (
+              <form onSubmit={handleTotpSetup} className="flex flex-wrap items-end gap-3 pt-1">
+                <div className="flex-1 min-w-[200px]">
+                  <Field label="输入当前管理员密码以开始绑定" required>
+                    <Input
+                      type="password"
+                      autoComplete="current-password"
+                      required
+                      value={totpPassword}
+                      onChange={(e) => setTotpPassword(e.target.value)}
+                      placeholder="当前管理员密码"
+                    />
+                  </Field>
+                </div>
+                <Button type="submit" variant="secondary" loading={totpBusy} disabled={!totpPassword.trim()}>
+                  生成绑定密钥
+                </Button>
+              </form>
+            ) : (
+              <form onSubmit={handleTotpEnable} className="space-y-4 pt-1">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2.5 text-xs">
+                  <div className="text-slate-600">
+                    请在身份验证器中选择「手动输入设置密钥」（基于时间 TOTP，6 位，30 秒）：
+                  </div>
+                  <div className="flex items-center justify-between gap-2 bg-white border border-slate-200 rounded-lg px-3 py-2">
+                    <code className="font-mono text-sm font-semibold text-slate-900 break-all">
+                      {totpSetupData.secret}
+                    </code>
+                    <CopyButton value={totpSetupData.secret} label="复制 TOTP 密钥" />
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11.5px] text-slate-500">
+                    <span className="truncate font-mono">{totpSetupData.otpauth_uri}</span>
+                    <CopyButton value={totpSetupData.otpauth_uri} label="复制 otpauth 链接" />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-end gap-3">
+                  <div className="w-48">
+                    <Field label="验证器生成的 6 位口令" required>
+                      <Input
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={6}
+                        required
+                        autoFocus
+                        value={totpCode}
+                        onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="000000"
+                        className="font-mono tracking-[0.2em]"
+                      />
+                    </Field>
+                  </div>
+                  <Button type="submit" variant="primary" loading={totpBusy} disabled={totpCode.length < 6}>
+                    验证并启用
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    disabled={totpBusy}
+                    onClick={() => {
+                      setTotpSetupData(null)
+                      setTotpCode('')
+                    }}
+                  >
+                    取消
+                  </Button>
+                </div>
+              </form>
+            )}
+          </Card>
+
+          {/* Active Sessions Card */}
+          <Card className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Laptop className="w-4 h-4 text-slate-600" />
+                <h2 className="text-sm font-semibold text-slate-900">活跃登录会话</h2>
+                <Badge tone="primary">{user?.active_sessions ?? 1} 个在线终端</Badge>
+              </div>
+              <p className="text-xs text-slate-500">
+                立即清除除当前浏览器以外的所有已登录会话令牌。
+              </p>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={revokingSessions}
+              disabled={(user?.active_sessions ?? 1) <= 1}
+              onClick={handleRevokeOtherSessions}
+            >
+              吊销其他终端会话
             </Button>
-          </form>
-        </Card>
+          </Card>
+        </div>
       )}
 
       {tab === 'audit' && (
         <Card padding={false} className="relative overflow-hidden">
           <InlineProgress active={auditFetching} />
-          <div className="p-3 sm:p-4 border-b border-slate-200/80 bg-surface space-y-1.5 sm:space-y-0 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
-            <div className="relative sm:w-56 lg:w-64">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <Input
-                data-search-input="true"
-                value={auditSearchInput}
-                onChange={(e) => {
-                  setAuditSearchInput(e.target.value)
-                  setAuditPage(1)
-                }}
-                placeholder="搜索操作、目标或详情…"
-                className="pl-8 text-xs"
-              />
-            </div>
-            <div className={`grid gap-1.5 sm:flex sm:items-center sm:gap-2 ${orgs.length > 0 ? 'grid-cols-3' : 'grid-cols-2'}`}>
+          <div className="p-3 sm:p-4 border-b border-slate-200/80 bg-surface space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative sm:w-52 lg:w-60 flex-1 sm:flex-none">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <Input
+                  data-search-input="true"
+                  value={auditSearchInput}
+                  onChange={(e) => {
+                    setAuditSearchInput(e.target.value)
+                    setAuditPage(1)
+                  }}
+                  placeholder="搜索操作、目标、操作人或 IP…"
+                  className="pl-8 text-xs"
+                />
+              </div>
               <Select
                 value={auditCategory}
                 onChange={(e) => {
                   setAuditPage(1)
                   setAuditCategory(e.target.value)
                 }}
-                className="sm:w-auto text-xs"
+                className="w-auto text-xs"
               >
                 <option value="">全部分类</option>
                 {Object.entries(AUDIT_CATEGORY_LABELS).map(([k, v]) => (
@@ -510,7 +805,7 @@ export function SettingsPage() {
                   setAuditPage(1)
                   setAuditStatus(e.target.value)
                 }}
-                className="sm:w-auto text-xs"
+                className="w-auto text-xs"
               >
                 <option value="">全部结果</option>
                 <option value="success">成功</option>
@@ -524,7 +819,7 @@ export function SettingsPage() {
                     setAuditPage(1)
                     setAuditOrgId(e.target.value)
                   }}
-                  className="sm:w-auto text-xs"
+                  className="w-auto max-w-[160px] text-xs"
                 >
                   <option value="">全部组织</option>
                   {orgs.map((o) => (
@@ -534,14 +829,54 @@ export function SettingsPage() {
                   ))}
                 </Select>
               )}
-            </div>
-            <div className="flex items-center gap-1.5 sm:ml-auto">
-              <IconButton label="刷新" size="sm" variant="secondary" disabled={auditFetching} onClick={() => reloadAudit(true)}>
-                <RefreshCw className={`w-3.5 h-3.5 ${auditFetching ? 'animate-spin' : ''}`} />
-              </IconButton>
-              <Button size="xs" variant="secondary" icon={<Download className="w-3.5 h-3.5" />} onClick={handleExportAudit}>
-                导出 CSV
-              </Button>
+              <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                <Input
+                  type="date"
+                  aria-label="开始日期"
+                  value={auditStartDate}
+                  onChange={(e) => {
+                    setAuditPage(1)
+                    setAuditStartDate(e.target.value)
+                  }}
+                  className="w-auto text-xs"
+                />
+                <span>至</span>
+                <Input
+                  type="date"
+                  aria-label="结束日期"
+                  value={auditEndDate}
+                  onChange={(e) => {
+                    setAuditPage(1)
+                    setAuditEndDate(e.target.value)
+                  }}
+                  className="w-auto text-xs"
+                />
+              </div>
+              {hasAuditFilters && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuditCategory('')
+                    setAuditStatus('')
+                    setAuditOrgId('')
+                    setAuditStartDate('')
+                    setAuditEndDate('')
+                    setAuditSearchInput('')
+                    setAuditPage(1)
+                  }}
+                  className="text-xs text-blue-600 hover:underline cursor-pointer px-1"
+                >
+                  重置筛选
+                </button>
+              )}
+              <div className="flex items-center gap-1.5 ml-auto">
+                <IconButton label="刷新" size="sm" variant="secondary" disabled={auditFetching} onClick={() => reloadAudit(true)}>
+                  <RefreshCw className={`w-3.5 h-3.5 ${auditFetching ? 'animate-spin' : ''}`} />
+                </IconButton>
+                <Button size="xs" variant="secondary" icon={<Download className="w-3.5 h-3.5" />} onClick={handleExportAudit}>
+                  导出 CSV
+                </Button>
+              </div>
             </div>
           </div>
 
@@ -599,39 +934,47 @@ export function SettingsPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {auditData.items.map((l) => (
-                      <tr
-                        key={l.id}
-                        className="row-clickable"
-                        onClick={() => setSelectedAudit(l)}
-                      >
-                        <td className="text-xs text-slate-500 whitespace-nowrap tabular-nums">
-                          {formatDateTime(l.timestamp)}
-                        </td>
-                        <td className="whitespace-nowrap">
-                          <Badge tone="neutral">{AUDIT_CATEGORY_LABELS[l.category] || l.category}</Badge>
-                        </td>
-                        <td className="font-medium text-slate-900">
-                          <button type="button" className="text-left hover:text-blue-600">{l.action}</button>
-                        </td>
-                        <td className="text-xs text-slate-600 max-w-[135px] truncate">
-                          {l.org_name || '—'}
-                        </td>
-                        <td className="hidden xl:table-cell text-xs text-slate-500 max-w-[190px] truncate">
-                          {[l.target, l.detail].filter(Boolean).join(' · ') || '—'}
-                        </td>
-                        <td className="hidden 2xl:table-cell font-mono text-xs text-slate-500 max-w-[162px] truncate">
-                          {l.ip_address || '—'}
-                        </td>
-                        <td className="whitespace-nowrap">
-                          <Badge
-                            tone={l.status === 'success' ? 'success' : l.status === 'warning' ? 'warning' : 'danger'}
-                          >
-                            {AUDIT_STATUS_LABELS[l.status] || l.status}
-                          </Badge>
-                        </td>
-                      </tr>
-                    ))}
+                    {auditData.items.map((l) => {
+                      const subSummary = [l.target, l.detail].filter(Boolean).join(' · ')
+                      return (
+                        <tr
+                          key={l.id}
+                          className="row-clickable"
+                          onClick={() => setSelectedAudit(l)}
+                        >
+                          <td className="text-xs text-slate-500 whitespace-nowrap tabular-nums">
+                            {formatDateTime(l.timestamp)}
+                          </td>
+                          <td className="whitespace-nowrap">
+                            <Badge tone="neutral">{AUDIT_CATEGORY_LABELS[l.category] || l.category}</Badge>
+                          </td>
+                          <td className="font-medium text-slate-900">
+                            <button type="button" className="text-left hover:text-blue-600">{l.action}</button>
+                            {subSummary && (
+                              <div className="xl:hidden text-xs font-normal text-slate-500 truncate max-w-[260px] mt-0.5">
+                                {subSummary}
+                              </div>
+                            )}
+                          </td>
+                          <td className="text-xs text-slate-600 max-w-[135px] truncate">
+                            {l.org_name || '—'}
+                          </td>
+                          <td className="hidden xl:table-cell text-xs text-slate-500 max-w-[220px] truncate">
+                            {subSummary || '—'}
+                          </td>
+                          <td className="hidden 2xl:table-cell font-mono text-xs text-slate-500 max-w-[162px] truncate">
+                            {l.ip_address || '—'}
+                          </td>
+                          <td className="whitespace-nowrap">
+                            <Badge
+                              tone={l.status === 'success' ? 'success' : l.status === 'warning' ? 'warning' : 'danger'}
+                            >
+                              {AUDIT_STATUS_LABELS[l.status] || l.status}
+                            </Badge>
+                          </td>
+                        </tr>
+                      )
+                    })}
                   </tbody>
                 </table>
               </div>

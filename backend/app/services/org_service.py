@@ -11,12 +11,18 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.security import cipher
+from app.core.security import (
+    cipher,
+    encode_graph_ref,
+    odata_quote,
+    sanitize_spreadsheet_cell,
+    validate_tenant_or_client_id,
+)
 from app.db.database import db_session
 from app.db.models import BatchTask, Organization, SystemSetting, to_utc_iso, utcnow
 from app.services.cache import get_or_load_async, invalidate_org_cache, org_cache
 from app.services.graph_client import GraphAPIError, GraphCredentials, graph_client
-from app.services.sku_service import get_product_name, get_sku_map
+from app.services.sku_service import get_sku_map
 
 CAPABILITY_STATUS_LABELS: Dict[str, str] = {
     "Enabled": "活动",
@@ -29,8 +35,51 @@ CAPABILITY_STATUS_LABELS: Dict[str, str] = {
 }
 
 
-def serialize_org(org: Organization) -> Dict[str, Any]:
+def _parse_iso_dt(val: Optional[str]) -> Optional[datetime]:
+    if not val or not str(val).strip():
+        return None
+    s = str(val).strip()
+    try:
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            return datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def get_secret_warning_days(db: Session) -> int:
+    row = db.get(SystemSetting, "secret_expiry_warning_days")
+    try:
+        return max(0, int(row.value)) if row and row.value else 30
+    except (TypeError, ValueError):
+        return 30
+
+
+def serialize_org(org: Organization, secret_warn_days: int = 30) -> Dict[str, Any]:
     """Serialize an organization without ever exposing client_secret."""
+    perm_missing: List[str] = []
+    if org.perm_missing_json:
+        try:
+            parsed = json.loads(org.perm_missing_json)
+            if isinstance(parsed, list):
+                perm_missing = [str(x) for x in parsed if x]
+        except Exception:
+            perm_missing = []
+
+    secret_days_remaining: Optional[int] = None
+    secret_expiring_soon = False
+    secret_expired = False
+    if org.secret_expires_at is not None:
+        exp_dt = org.secret_expires_at
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        secret_days_remaining = (exp_dt - datetime.now(timezone.utc)).days
+        secret_expired = secret_days_remaining < 0
+        secret_expiring_soon = secret_days_remaining <= secret_warn_days
+
     return {
         "id": org.id,
         "name": org.name,
@@ -43,6 +92,15 @@ def serialize_org(org: Organization) -> Dict[str, Any]:
         "api_last_error": org.api_last_error,
         "api_latency_ms": org.api_latency_ms,
         "api_checked_at": to_utc_iso(org.api_checked_at),
+        "perm_status": org.perm_status,
+        "perm_missing": perm_missing,
+        "perm_checked_at": to_utc_iso(org.perm_checked_at),
+        "secret_expires_at": to_utc_iso(org.secret_expires_at),
+        "secret_days_remaining": secret_days_remaining,
+        "secret_expiring_soon": secret_expiring_soon,
+        "secret_expired": secret_expired,
+        "cached_total_users": org.cached_total_users,
+        "cached_alerts_count": org.cached_alerts_count,
         "created_at": to_utc_iso(org.created_at),
         "updated_at": to_utc_iso(org.updated_at),
     }
@@ -66,7 +124,12 @@ def get_org_credentials(org_id: str) -> Tuple[GraphCredentials, str]:
 
 
 def get_alert_settings(db: Session) -> Dict[str, int]:
-    keys = ["license_low_threshold", "license_low_percent", "license_expiry_warning_days"]
+    keys = [
+        "license_low_threshold",
+        "license_low_percent",
+        "license_expiry_warning_days",
+        "secret_expiry_warning_days",
+    ]
     rows = db.scalars(select(SystemSetting).where(SystemSetting.key.in_(keys))).all()
     values = {r.key: r.value for r in rows}
 
@@ -80,6 +143,7 @@ def get_alert_settings(db: Session) -> Dict[str, int]:
         "low_threshold": _int("license_low_threshold", 5),
         "low_percent": _int("license_low_percent", 10),
         "expiry_days": _int("license_expiry_warning_days", 30),
+        "secret_expiry_days": _int("secret_expiry_warning_days", 30),
     }
 
 
@@ -91,17 +155,24 @@ def create_organization(
     client_id: str,
     client_secret: str,
     notes: str = "",
+    secret_expires_at: Optional[str] = None,
 ) -> Organization:
     name = name.strip()
-    tenant_id = tenant_id.strip()
-    client_id = client_id.strip()
+    tenant_id = (tenant_id or "").strip()
+    client_id = (client_id or "").strip()
     cloud_env = (cloud_env or "global").strip().lower()
     if cloud_env not in ("global", "china"):
         raise ValueError("cloud_env 仅支持 global 或 china")
     if not all([name, tenant_id, client_id, client_secret]):
         raise ValueError("组织名称、Tenant ID、Client ID 和 Client Secret 均为必填")
-    if tenant_id.lower() == "none":
-        raise ValueError("Tenant ID 无效")
+    tenant_id = validate_tenant_or_client_id(tenant_id, "Tenant ID")
+    client_id = validate_tenant_or_client_id(client_id, "Client ID")
+
+    exp_dt: Optional[datetime] = None
+    if secret_expires_at and secret_expires_at.strip():
+        exp_dt = _parse_iso_dt(secret_expires_at)
+        if exp_dt is None:
+            raise ValueError("密钥到期日期格式无效，请使用 YYYY-MM-DD")
 
     existing = db.scalar(select(Organization).where(Organization.name == name))
     if existing:
@@ -116,6 +187,7 @@ def create_organization(
         client_secret_enc=cipher.encrypt(client_secret),
         notes=notes.strip() if notes else "",
         api_status="untested",
+        secret_expires_at=exp_dt,
     )
     db.add(org)
     db.commit()
@@ -132,6 +204,7 @@ def update_organization(
     client_id: Optional[str] = None,
     client_secret: Optional[str] = None,
     notes: Optional[str] = None,
+    secret_expires_at: Optional[str] = None,
 ) -> Organization:
     org = db.get(Organization, org_id)
     if not org:
@@ -155,16 +228,12 @@ def update_organization(
             org.cloud_env = env
             creds_changed = True
     if tenant_id is not None:
-        clean_tid = tenant_id.strip()
-        if not clean_tid or clean_tid.lower() == "none":
-            raise ValueError("Tenant ID 无效")
+        clean_tid = validate_tenant_or_client_id(tenant_id, "Tenant ID")
         if clean_tid != org.tenant_id:
             org.tenant_id = clean_tid
             creds_changed = True
     if client_id is not None:
-        clean_cid = client_id.strip()
-        if not clean_cid:
-            raise ValueError("Client ID 不能为空")
+        clean_cid = validate_tenant_or_client_id(client_id, "Client ID")
         if clean_cid != org.client_id:
             org.client_id = clean_cid
             creds_changed = True
@@ -173,6 +242,14 @@ def update_organization(
         creds_changed = True
     if notes is not None:
         org.notes = notes.strip()
+    if secret_expires_at is not None:
+        if not secret_expires_at.strip():
+            org.secret_expires_at = None
+        else:
+            exp_dt = _parse_iso_dt(secret_expires_at)
+            if exp_dt is None:
+                raise ValueError("密钥到期日期格式无效，请使用 YYYY-MM-DD")
+            org.secret_expires_at = exp_dt
 
     if creds_changed:
         check_org_tasks(db, org_id)
@@ -180,6 +257,9 @@ def update_organization(
         org.api_last_error = None
         org.api_latency_ms = None
         org.api_checked_at = None
+        org.perm_status = None
+        org.perm_missing_json = None
+        org.perm_checked_at = None
         graph_client.invalidate_org_token(org.id)
         invalidate_org_cache(org.id)
 
@@ -190,8 +270,11 @@ def update_organization(
 
 
 def check_org_tasks(db: Session, org_id: str) -> None:
-    linked = db.scalar(select(BatchTask.id).where(BatchTask.org_id == org_id,
-                       BatchTask.status.in_(["pending", "paused", "running"])).limit(1))
+    linked = db.scalar(
+        select(BatchTask.id)
+        .where(BatchTask.org_id == org_id, BatchTask.status.in_(["pending", "paused", "running"]))
+        .limit(1)
+    )
     if linked is not None:
         raise ValueError(f"请先完成或终止关联任务 #{linked}，再更改组织凭证或移除组织")
 
@@ -230,6 +313,7 @@ async def test_organization(org_id: str) -> Dict[str, Any]:
         err_msg = str(exc)
 
     with db_session() as db:
+        warn_days = get_secret_warning_days(db)
         org = db.get(Organization, org_id)
         if org:
             org.api_status = api_status
@@ -237,7 +321,7 @@ async def test_organization(org_id: str) -> Dict[str, Any]:
             org.api_latency_ms = latency_ms
             org.api_checked_at = utcnow()
             db.flush()
-            return serialize_org(org)
+            return serialize_org(org, secret_warn_days=warn_days)
     raise ValueError("未找到指定组织")
 
 
@@ -256,6 +340,8 @@ async def test_credentials(
     secret = (client_secret or "").strip()
     if not tid or tid.lower() == "none" or not cid:
         raise ValueError("Tenant ID 和 Client ID 为必填")
+    tid = validate_tenant_or_client_id(tid, "Tenant ID")
+    cid = validate_tenant_or_client_id(cid, "Client ID")
     if not secret:
         if not org_id:
             raise ValueError("Client Secret 为必填")
@@ -283,8 +369,6 @@ async def test_credentials(
         return {"ok": False, "latency_ms": int((time.monotonic() - start) * 1000), "error": str(exc)}
     finally:
         graph_client.invalidate_org_token(probe_id)
-        for k in [k for k in graph_client._token_locks.keys() if k.startswith(f"{probe_id}:")]:
-            graph_client._token_locks.pop(k, None)
 
 
 async def test_all_organizations() -> Dict[str, Any]:
@@ -345,8 +429,35 @@ def _decode_jwt_claims(token: str) -> Dict[str, Any]:
         return {}
 
 
+async def _probe_app_secret_expiry(creds: GraphCredentials) -> Optional[datetime]:
+    """Best-effort lookup of the Entra Application's nearest future/active passwordCredential expiry."""
+    try:
+        safe_cid = odata_quote(creds.client_id, "Client ID")
+        resp = await graph_client.request(
+            creds,
+            "GET",
+            "/applications",
+            params={"$filter": f"appId eq {safe_cid}", "$select": "id,passwordCredentials"},
+        )
+        vals = resp.get("value") if isinstance(resp, dict) else None
+        if not isinstance(vals, list) or not vals:
+            return None
+        creds_list = vals[0].get("passwordCredentials")
+        if not isinstance(creds_list, list) or not creds_list:
+            return None
+        parsed = [_parse_iso_dt(c.get("endDateTime")) for c in creds_list if isinstance(c, dict)]
+        valid_dts = [d for d in parsed if d is not None]
+        if not valid_dts:
+            return None
+        now = datetime.now(timezone.utc)
+        future = [d for d in valid_dts if d >= now]
+        return min(future) if future else max(valid_dts)
+    except Exception:
+        return None
+
+
 async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
-    """Verify Graph connectivity, granted app permissions (JWT roles), and Entra directory roles."""
+    """Verify Graph connectivity, granted app permissions (JWT roles), Entra directory roles, and secret expiry."""
     creds, org_name = get_org_credentials(org_id)
     start = time.monotonic()
     api_status = "error"
@@ -356,6 +467,7 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
     granted_dir_roles: List[str] = []
     dir_roles_unknown = False
     dir_roles_error: Optional[str] = None
+    detected_secret_exp: Optional[datetime] = None
 
     try:
         graph_client.invalidate_org_token(org_id)
@@ -373,26 +485,28 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
         sp_oid = str(claims.get("oid") or "").strip()
         if not sp_oid:
             try:
+                safe_cid = odata_quote(creds.client_id, "Client ID")
                 sp_resp = await graph_client.request(
                     creds,
                     "GET",
                     "/servicePrincipals",
-                    params={"$filter": f"appId eq '{creds.client_id}'", "$select": "id"},
+                    params={"$filter": f"appId eq {safe_cid}", "$select": "id"},
                 )
                 vals = sp_resp.get("value") if isinstance(sp_resp, dict) else None
                 if isinstance(vals, list) and vals and vals[0].get("id"):
                     sp_oid = str(vals[0]["id"]).strip()
-            except GraphAPIError as exc:
+            except (GraphAPIError, ValueError) as exc:
                 dir_roles_unknown = True
-                dir_roles_error = exc.message
+                dir_roles_error = exc.message if isinstance(exc, GraphAPIError) else str(exc)
 
         if sp_oid and not dir_roles_unknown:
             try:
+                safe_sp_oid = odata_quote(sp_oid, "ServicePrincipal ID")
                 assignments = await graph_client.get_all_pages(
                     creds,
                     "/roleManagement/directory/roleAssignments",
                     params={
-                        "$filter": f"principalId eq '{sp_oid}'",
+                        "$filter": f"principalId eq {safe_sp_oid}",
                         "$expand": "roleDefinition($select=id,displayName)",
                     },
                 )
@@ -403,12 +517,14 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
                     if name:
                         role_names.add(name)
                 granted_dir_roles = sorted(role_names)
-            except GraphAPIError as exc:
+            except (GraphAPIError, ValueError) as exc:
                 dir_roles_unknown = True
-                dir_roles_error = exc.message
+                dir_roles_error = exc.message if isinstance(exc, GraphAPIError) else str(exc)
         elif not dir_roles_unknown:
             dir_roles_unknown = True
             dir_roles_error = "未能解析企业应用程序对象 ID (oid)"
+
+        detected_secret_exp = await _probe_app_secret_expiry(creds)
     except GraphAPIError as exc:
         latency_ms = int((time.monotonic() - start) * 1000)
         err_msg = exc.message
@@ -457,15 +573,22 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
     fully_authorized = api_status == "ok" and not missing_required and not dir_roles_unknown
     status_key = "error" if api_status != "ok" else ("full" if fully_authorized else "partial")
 
+    now = utcnow()
     with db_session() as db:
+        warn_days = get_secret_warning_days(db)
         org = db.get(Organization, org_id)
         if org:
             org.api_status = api_status
             org.api_last_error = err_msg
             org.api_latency_ms = latency_ms
-            org.api_checked_at = utcnow()
+            org.api_checked_at = now
+            org.perm_status = status_key
+            org.perm_missing_json = json.dumps(missing_required, ensure_ascii=False)
+            org.perm_checked_at = now
+            if detected_secret_exp is not None:
+                org.secret_expires_at = detected_secret_exp
             db.flush()
-            org_serialized = serialize_org(org)
+            org_serialized = serialize_org(org, secret_warn_days=warn_days)
         else:
             org_serialized = None
 
@@ -486,7 +609,8 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
         "directory_roles_error": dir_roles_error,
         "missing_required": missing_required,
         "missing_recommended": missing_recommended,
-        "checked_at": to_utc_iso(utcnow()),
+        "secret_expires_at": to_utc_iso(detected_secret_exp) if detected_secret_exp else (org_serialized or {}).get("secret_expires_at"),
+        "checked_at": to_utc_iso(now),
     }
 
 
@@ -518,7 +642,7 @@ async def check_all_organizations_permissions() -> Dict[str, Any]:
 
 
 def org_csv_template() -> str:
-    return "name,cloud_env,client_id,tenant_id,client_secret,notes\n"
+    return "name,cloud_env,client_id,tenant_id,client_secret,notes,secret_expires_at\n"
 
 
 def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -534,20 +658,28 @@ def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str,
         tenant_id = str(rec.get("tenant_id") or "").strip()
         client_secret = str(rec.get("client_secret") or "").strip()
         notes = str(rec.get("notes") or "").strip()
+        secret_exp_raw = str(rec.get("secret_expires_at") or "").strip()
 
         if not all([name, client_id, tenant_id, client_secret]):
             errors.append(f"{label}缺少必填字段")
             continue
+        if client_secret == "********":
+            errors.append(f"{label}包含脱敏占位密钥 ********，请使用完整密钥备份导入")
+            continue
         if cloud_env not in ("global", "china"):
             errors.append(f"{label}云环境无效，请填 global 或 china")
             continue
-        if tenant_id.lower() == "none":
-            errors.append(f"{label} Tenant ID 无效")
+        try:
+            tenant_id = validate_tenant_or_client_id(tenant_id, "Tenant ID")
+            client_id = validate_tenant_or_client_id(client_id, "Client ID")
+        except ValueError as exc:
+            errors.append(f"{label} {exc}")
             continue
         if name in existing_names:
             errors.append(f"{label}组织名称「{name}」已存在")
             continue
 
+        exp_dt = _parse_iso_dt(secret_exp_raw) if secret_exp_raw else None
         db.add(
             Organization(
                 id=str(uuid.uuid4()),
@@ -557,6 +689,7 @@ def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str,
                 client_id=client_id,
                 client_secret_enc=cipher.encrypt(client_secret),
                 notes=notes,
+                secret_expires_at=exp_dt,
                 api_status="untested",
             )
         )
@@ -569,7 +702,7 @@ def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str,
 
 
 def import_orgs_csv(db: Session, raw_bytes: bytes) -> Dict[str, Any]:
-    """Import organizations from legacy 4-column CSV or new 6-column CSV."""
+    """Import organizations from legacy 4-column CSV or new 6/7-column CSV."""
     try:
         text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -627,20 +760,28 @@ def import_orgs_file(db: Session, raw_bytes: bytes, filename: str = "") -> Dict[
     return import_orgs_csv(db, raw_bytes)
 
 
-def export_orgs_csv(db: Session) -> str:
-    """Export full organization credentials as CSV compatible with one-click migration import."""
+def export_orgs_csv(db: Session, include_secrets: bool = False) -> str:
+    """Export organization configuration as CSV (sanitized by default unless include_secrets=True)."""
     orgs = db.scalars(select(Organization).order_by(Organization.name.asc())).all()
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["name", "cloud_env", "client_id", "tenant_id", "client_secret", "notes"])
+    writer.writerow(["name", "cloud_env", "client_id", "tenant_id", "client_secret", "notes", "secret_expires_at"])
     for o in orgs:
-        secret = cipher.decrypt(o.client_secret_enc) if o.client_secret_enc else ""
-        writer.writerow([o.name, o.cloud_env, o.client_id, o.tenant_id, secret, o.notes or ""])
+        secret = (cipher.decrypt(o.client_secret_enc) if o.client_secret_enc else "") if include_secrets else "********"
+        writer.writerow([
+            sanitize_spreadsheet_cell(o.name),
+            o.cloud_env,
+            o.client_id,
+            o.tenant_id,
+            secret,
+            sanitize_spreadsheet_cell(o.notes or ""),
+            to_utc_iso(o.secret_expires_at) or "",
+        ])
     return "\ufeff" + buf.getvalue()
 
 
-def export_orgs_json(db: Session) -> str:
-    """Export full organization credentials as a JSON array compatible with import."""
+def export_orgs_json(db: Session, include_secrets: bool = False) -> str:
+    """Export organization configuration as JSON (sanitized by default unless include_secrets=True)."""
     orgs = db.scalars(select(Organization).order_by(Organization.name.asc())).all()
     payload = [
         {
@@ -648,24 +789,13 @@ def export_orgs_json(db: Session) -> str:
             "cloud_env": o.cloud_env,
             "client_id": o.client_id,
             "tenant_id": o.tenant_id,
-            "client_secret": cipher.decrypt(o.client_secret_enc) if o.client_secret_enc else "",
+            "client_secret": (cipher.decrypt(o.client_secret_enc) if o.client_secret_enc else "") if include_secrets else "********",
             "notes": o.notes or "",
+            "secret_expires_at": to_utc_iso(o.secret_expires_at),
         }
         for o in orgs
     ]
     return json.dumps(payload, ensure_ascii=False, indent=2)
-
-
-def _parse_iso_dt(val: Optional[str]) -> Optional[datetime]:
-    if not val:
-        return None
-    try:
-        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
-    except Exception:
-        return None
 
 
 _FREE_OR_VIRAL_EXACT = {
@@ -735,6 +865,9 @@ def enrich_skus_with_alerts(
     for sku in raw_skus:
         sku_id = sku.get("skuId")
         sku_part = sku.get("skuPartNumber") or ""
+        product_name = sku_map.get(sku_part) or sku_part.replace("_", " ").title()
+        free_or_viral = is_free_or_viral_sku(sku_part, product_name)
+
         prepaid = sku.get("prepaidUnits") or {}
         enabled = int(prepaid.get("enabled") or 0)
         warning = int(prepaid.get("warning") or 0)
@@ -756,30 +889,32 @@ def enrich_skus_with_alerts(
         is_low_stock = False
         is_expiring_soon = False
 
-        if capability == "Enabled" and total > 0:
+        if capability == "Enabled" and total > 0 and not free_or_viral and total < 100_000:
             pct_avail = (available / total) * 100.0
             if available <= alert_cfg["low_threshold"] or pct_avail <= alert_cfg["low_percent"]:
                 is_low_stock = True
                 alerts.append(f"余量不足（剩余 {available}）")
-        elif capability in ("Warning", "Suspended", "LockedOut", "Expired"):
+        elif capability in ("Warning", "Suspended", "LockedOut", "Expired") and not free_or_viral:
             alerts.append(f"订阅状态异常（{status_label}）")
 
-        if days_until_renewal is not None and 0 <= days_until_renewal <= alert_cfg["expiry_days"]:
-            is_expiring_soon = True
-            alerts.append(f"将在 {days_until_renewal} 天后到期/续订")
-        elif days_until_renewal is not None and days_until_renewal < 0:
-            is_expiring_soon = True
-            alerts.append("已过续订/到期日期")
+        if not free_or_viral:
+            if days_until_renewal is not None and 0 <= days_until_renewal <= alert_cfg["expiry_days"]:
+                is_expiring_soon = True
+                alerts.append(f"将在 {days_until_renewal} 天后到期/续订")
+            elif days_until_renewal is not None and days_until_renewal < 0:
+                is_expiring_soon = True
+                alerts.append("已过续订/到期日期")
 
-        product_name = sku_map.get(sku_part) or sku_part.replace("_", " ").title()
         result.append(
             {
                 "sku_id": sku_id,
                 "sku_part_number": sku_part,
                 "product_name": product_name,
-                "is_free_or_viral": is_free_or_viral_sku(sku_part, product_name),
+                "is_free_or_viral": free_or_viral,
                 "total": total,
-                "suspended": suspended, "warning": warning, "enabled": enabled,
+                "suspended": suspended,
+                "warning": warning,
+                "enabled": enabled,
                 "used": used,
                 "available": available,
                 "usage_percent": round((used / total) * 100, 1) if total > 0 else 0,
@@ -793,7 +928,7 @@ def enrich_skus_with_alerts(
             }
         )
 
-    result.sort(key=lambda x: (not bool(x["alerts"]), -x["total"], x["product_name"]))
+    result.sort(key=lambda x: (not bool(x["alerts"]), x["is_free_or_viral"], -x["total"], x["product_name"]))
     return result
 
 
@@ -877,14 +1012,21 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
         licenses, domains_payload, org_info, total_users_raw, roles_raw = await asyncio.gather(
             get_org_skus(org_id, force_refresh=force_refresh),
             _safe(get_org_domains(org_id, force_refresh=force_refresh), {"domains": [], "default_domain": None}),
-            _safe(graph_client.request(creds, "GET", "/organization", params={"$select": "displayName,countryLetterCode,verifiedDomains"}), {}),
-            _safe(graph_client.request(creds, "GET", "/users/$count", extra_headers={"ConsistencyLevel": "eventual"}), None),
+            _safe(
+                graph_client.request(
+                    creds, "GET", "/organization", params={"$select": "displayName,countryLetterCode,verifiedDomains"}
+                ),
+                {},
+            ),
+            _safe(
+                graph_client.request(creds, "GET", "/users/$count", extra_headers={"ConsistencyLevel": "eventual"}),
+                None,
+            ),
             _safe(graph_client.get_all_pages(creds, "/directoryRoles"), None),
         )
 
         latency_ms = int((time.monotonic() - start) * 1000)
 
-        # Warm activated_roles cache so switching to /users?meta skips extra Graph call
         if isinstance(roles_raw, list):
             activated_cached = [
                 {
@@ -896,13 +1038,16 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
                 for r in roles_raw
                 if r.get("id")
             ]
-            activated_cached.sort(key=lambda r: (
-                0 if r["display_name"] == "Global Administrator" else (1 if r["display_name"] == "Privileged Role Administrator" else 2),
-                r["display_name"],
-            ))
+            activated_cached.sort(
+                key=lambda r: (
+                    0
+                    if r["display_name"] == "Global Administrator"
+                    else (1 if r["display_name"] == "Privileged Role Administrator" else 2),
+                    r["display_name"],
+                )
+            )
             org_cache.set(f"{org_id}:activated_roles", activated_cached, ttl_seconds=180.0)
 
-        # Fetch member counts only for key admin roles to avoid N+1 Graph calls on large tenants
         role_summary: List[Dict[str, Any]] = []
         global_admin_count: Optional[int] = 0
         privileged_admin_count: Optional[int] = 0
@@ -911,16 +1056,17 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
         async def _count_role(role: Dict[str, Any]) -> Dict[str, Any]:
             rid = role.get("id")
             rname = role.get("displayName") or ""
-            if rname not in _SUMMARY_COUNTED_ROLES:
+            if rname not in _SUMMARY_COUNTED_ROLES or not rid:
                 return {
                     "id": rid,
                     "display_name": rname,
                     "role_template_id": role.get("roleTemplateId"),
                     "member_count": 0,
                 }
+            safe_rid = encode_graph_ref(str(rid), "角色 ID")
             async with sem:
                 members = await _safe(
-                    graph_client.get_all_pages(creds, f"/directoryRoles/{rid}/members", params={"$select": "id"}),
+                    graph_client.get_all_pages(creds, f"/directoryRoles/{safe_rid}/members", params={"$select": "id"}),
                     None,
                 )
             return {
@@ -940,8 +1086,7 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
                     privileged_admin_count = r["member_count"]
 
         roles_unknown = roles_raw is None or any(
-            r["display_name"] in _SUMMARY_COUNTED_ROLES and r["member_count"] is None
-            for r in role_summary
+            r["display_name"] in _SUMMARY_COUNTED_ROLES and r["member_count"] is None for r in role_summary
         )
         if roles_unknown:
             global_admin_count = privileged_admin_count = None
@@ -982,17 +1127,25 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
             if d.get("is_verified") and d.get("id")
         ]
 
+        alerts_count = sum(len(l["alerts"]) for l in licenses)
+
         with db_session() as db:
             alert_cfg = get_alert_settings(db)
+            warn_days = alert_cfg.get("secret_expiry_days", 30)
             org = db.get(Organization, org_id)
             if org:
-                org.api_status = "error" if roles_unknown else "ok"
-                org.api_last_error = "角色权限未核实，请检查授权" if roles_unknown else None
+                # Connectivity succeeded (get_org_skus succeeded); decouple api_status from directory role read scope!
+                org.api_status = "ok"
+                org.api_last_error = None
                 org.api_latency_ms = latency_ms
                 org.api_checked_at = utcnow()
-            org_serialized = serialize_org(org) if org else None
-
-        alerts_count = sum(len(l["alerts"]) for l in licenses)
+                if roles_unknown and org.perm_status != "partial":
+                    org.perm_status = "partial"
+                if total_users is not None:
+                    org.cached_total_users = total_users
+                org.cached_alerts_count = alerts_count
+                db.flush()
+            org_serialized = serialize_org(org, secret_warn_days=warn_days) if org else None
 
         return {
             "organization": org_serialized,

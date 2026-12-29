@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   FileDown,
+  KeyRound,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -24,6 +25,7 @@ import { api, downloadFile } from '../api/client'
 import type { Organization, OrgPermissionCheckResult, TenantSummary, TestCredentialsResult } from '../api/types'
 import { CollapsibleSection } from '../components/CollapsibleSection'
 import { useToast } from '../components/Toast'
+import { useAuth } from '../context/AuthContext'
 import { useOrg } from '../context/OrgContext'
 import { OrgMark } from '../components/OrgMark'
 import { invalidate, getQueryData, setQueryData, prefetchQuery, useQuery } from '../lib/query'
@@ -58,6 +60,7 @@ interface OrgFormState {
   tenant_id: string
   client_id: string
   client_secret: string
+  secret_expires_at: string
   notes: string
 }
 
@@ -67,31 +70,55 @@ const EMPTY_FORM: OrgFormState = {
   tenant_id: '',
   client_id: '',
   client_secret: '',
+  secret_expires_at: '',
   notes: '',
 }
 
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i
 
-function OrgScaleCell({ orgId, mode }: { orgId: string; mode: 'full' | 'inline' }) {
+// Limit concurrent uncached /summary Graph probes when rendering large tenant tables
+const SUMMARY_CONCURRENCY = 4
+let activeSummaryLoads = 0
+const summaryQueue: Array<() => void> = []
+
+async function runThrottledSummary<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeSummaryLoads >= SUMMARY_CONCURRENCY) {
+    await new Promise<void>((resolve) => summaryQueue.push(resolve))
+  }
+  activeSummaryLoads += 1
+  try {
+    return await fn()
+  } finally {
+    activeSummaryLoads = Math.max(0, activeSummaryLoads - 1)
+    const next = summaryQueue.shift()
+    if (next) next()
+  }
+}
+
+function OrgScaleCell({ org, mode }: { org: Organization; mode: 'full' | 'inline' }) {
   const { data } = useQuery<TenantSummary>(
-    `summary:${orgId}`,
-    () => api.getOrgSummary(orgId, false),
+    `summary:${org.id}`,
+    () => runThrottledSummary(() => api.getOrgSummary(org.id, false)),
     { staleTime: 120_000 },
   )
-  if (!data) return <span className="text-xs text-slate-400">—</span>
-  const dom = data.verified_domains?.find((d) => d.is_default)?.id || data.verified_domains?.[0]?.id
+  const totalUsers = data ? data.total_users : (org.cached_total_users ?? null)
+  if (!data && (totalUsers === null || totalUsers === undefined)) {
+    return <span className="text-xs text-slate-400">—</span>
+  }
+  const dom = data?.verified_domains?.find((d) => d.is_default)?.id || data?.verified_domains?.[0]?.id
   if (mode === 'inline') {
     return (
       <span className="truncate min-w-0">
-        {data.total_users ?? '—'} 用户{dom ? ` · ${dom}` : ''}
+        {totalUsers ?? '—'} 用户{dom ? ` · ${dom}` : ''}
       </span>
     )
   }
   return (
     <div className="leading-tight">
       <div className="text-xs font-medium text-slate-800 tabular-nums">
-        {data.total_users ?? '—'} 用户
-        {data.global_admin_count !== null && (
+        {totalUsers ?? '—'} 用户
+        {data && data.global_admin_count !== null && (
           <span className="text-slate-400 font-normal ml-1.5">· {data.global_admin_count} 管理员</span>
         )}
       </div>
@@ -100,22 +127,24 @@ function OrgScaleCell({ orgId, mode }: { orgId: string; mode: 'full' | 'inline' 
   )
 }
 
-function OrgAlertPill({ orgId }: { orgId: string }) {
+function OrgAlertPill({ org }: { org: Organization }) {
   const { data } = useQuery<TenantSummary>(
-    `summary:${orgId}`,
-    () => api.getOrgSummary(orgId, false),
+    `summary:${org.id}`,
+    () => runThrottledSummary(() => api.getOrgSummary(org.id, false)),
     { staleTime: 120_000 },
   )
-  if (!data || !data.alerts_count) return null
+  const count = data ? data.alerts_count : (org.cached_alerts_count ?? 0)
+  if (!count) return null
   return (
     <Badge tone="warning">
       <AlertTriangle className="w-3 h-3" />
-      {data.alerts_count} 预警
+      {count} 预警
     </Badge>
   )
 }
 
 export function OrganizationsPage() {
+  const { user } = useAuth()
   const { orgs, loading: orgLoading, setActiveOrgId, refreshOrgs } = useOrg()
   const { showToast } = useToast()
   const navigate = useNavigate()
@@ -148,6 +177,14 @@ export function OrganizationsPage() {
   const [importing, setImporting] = useState(false)
   const [importResult, setImportResult] = useState<{ added: number; errors: string[] } | null>(null)
 
+  // Export modal
+  const [exportOpen, setExportOpen] = useState(false)
+  const [exportFmt, setExportFmt] = useState<'csv' | 'json'>('csv')
+  const [exportIncludeSecrets, setExportIncludeSecrets] = useState(false)
+  const [exportPassword, setExportPassword] = useState('')
+  const [exportTotp, setExportTotp] = useState('')
+  const [exporting, setExporting] = useState(false)
+
   // Delete confirm
   const [deletingOrg, setDeletingOrg] = useState<Organization | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -158,6 +195,47 @@ export function OrganizationsPage() {
   const [summaryLoading, setSummaryLoading] = useState(false)
   const [summaryData, setSummaryData] = useState<TenantSummary | null>(null)
   const summarySeq = useRef(0)
+
+  const openExportModal = (fmt: 'csv' | 'json') => {
+    setExportFmt(fmt)
+    setExportIncludeSecrets(false)
+    setExportPassword('')
+    setExportTotp('')
+    setExportOpen(true)
+  }
+
+  const handleExportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (exporting) return
+    if (exportIncludeSecrets && !exportPassword.trim()) {
+      showToast('请输入当前管理员密码以导出应用密钥', 'warning')
+      return
+    }
+    setExporting(true)
+    try {
+      await api.exportOrgs({
+        fmt: exportFmt,
+        include_secrets: exportIncludeSecrets,
+        ...(exportIncludeSecrets
+          ? {
+              password: exportPassword,
+              ...(user?.totp_enabled ? { totp_code: exportTotp.trim() } : {}),
+            }
+          : {}),
+      })
+      showToast(
+        exportIncludeSecrets ? '已导出含密钥的完整迁移备份，请妥善保管' : '已导出脱敏组织清单',
+        'success',
+      )
+      setExportOpen(false)
+      setExportPassword('')
+      setExportTotp('')
+    } catch (err: any) {
+      showToast(err.message || '导出失败', 'error')
+    } finally {
+      setExporting(false)
+    }
+  }
 
   const openAdd = () => {
     setEditingOrg(null)
@@ -176,6 +254,7 @@ export function OrganizationsPage() {
       tenant_id: org.tenant_id,
       client_id: org.client_id,
       client_secret: '',
+      secret_expires_at: org.secret_expires_at ? org.secret_expires_at.slice(0, 10) : '',
       notes: org.notes || '',
     })
     setFormErrors({})
@@ -203,9 +282,13 @@ export function OrganizationsPage() {
 
   const validateForm = (forTest = false) => {
     const errs: Partial<Record<keyof OrgFormState, string>> = {}
+    const tid = form.tenant_id.trim()
+    const cid = form.client_id.trim()
     if (!forTest && !form.name.trim()) errs.name = '请填写组织名称'
-    if (!GUID_RE.test(form.tenant_id.trim())) errs.tenant_id = '请输入有效的 GUID 格式'
-    if (!GUID_RE.test(form.client_id.trim())) errs.client_id = '请输入有效的 GUID 格式'
+    if (!GUID_RE.test(tid) && !DOMAIN_RE.test(tid)) {
+      errs.tenant_id = '请输入有效的 GUID 或租户域名（如 contoso.onmicrosoft.com）'
+    }
+    if (!GUID_RE.test(cid)) errs.client_id = '请输入有效的 GUID 格式'
     if (!editingOrg && !form.client_secret.trim()) errs.client_secret = '请填写应用密钥值'
     setFormErrors(errs)
     return Object.keys(errs).length === 0
@@ -243,6 +326,7 @@ export function OrganizationsPage() {
           tenant_id: form.tenant_id.trim(),
           client_id: form.client_id.trim(),
           notes: form.notes,
+          secret_expires_at: form.secret_expires_at.trim(),
         }
         if (form.client_secret.trim()) body.client_secret = form.client_secret.trim()
         await api.updateOrg(editingOrg.id, body)
@@ -256,6 +340,7 @@ export function OrganizationsPage() {
           client_id: form.client_id.trim(),
           client_secret: form.client_secret.trim(),
           notes: form.notes,
+          ...(form.secret_expires_at.trim() ? { secret_expires_at: form.secret_expires_at.trim() } : {}),
         })
         setActiveOrgId(created.id)
         showToast('已添加组织', 'success')
@@ -446,25 +531,19 @@ export function OrganizationsPage() {
                     ),
                 },
                 {
-                  label: '导出 CSV 备份',
-                  hint: '含完整密钥，可直接导入迁移',
+                  label: '导出 CSV 配置 / 备份',
+                  hint: '默认脱敏，验证密码后可含完整密钥',
                   icon: <Download className="w-4 h-4" />,
                   divider: true,
                   disabled: orgs.length === 0,
-                  onClick: () =>
-                    downloadFile('/api/orgs/export?fmt=csv', 'organizations_backup.csv').catch((e) =>
-                      showToast(e.message, 'error'),
-                    ),
+                  onClick: () => openExportModal('csv'),
                 },
                 {
-                  label: '导出 JSON 备份',
-                  hint: '含完整密钥，可直接导入迁移',
+                  label: '导出 JSON 配置 / 备份',
+                  hint: '默认脱敏，验证密码后可含完整密钥',
                   icon: <Download className="w-4 h-4" />,
                   disabled: orgs.length === 0,
-                  onClick: () =>
-                    downloadFile('/api/orgs/export?fmt=json', 'organizations_backup.json').catch((e) =>
-                      showToast(e.message, 'error'),
-                    ),
+                  onClick: () => openExportModal('json'),
                 },
               ]}
             />
@@ -543,11 +622,17 @@ export function OrganizationsPage() {
                   className="px-3 py-2.5 flex items-center gap-2.5 cursor-pointer active:bg-slate-50"
                 >
                   <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-1.5 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                       <StatusDot status={testingId === org.id ? 'running' : org.api_status} />
                       <span className="text-base font-semibold text-slate-900 truncate">{org.name}</span>
                       <Badge tone={org.cloud_env === 'china' ? 'primary' : 'neutral'}>{org.cloud_env_label}</Badge>
-                      <OrgAlertPill orgId={org.id} />
+                      <OrgAlertPill org={org} />
+                      {(org.secret_expired || org.secret_expiring_soon) && (
+                        <Badge tone={org.secret_expired ? 'danger' : 'warning'}>
+                          <KeyRound className="w-3 h-3" />
+                          {org.secret_expired ? '密钥已过期' : `密钥剩 ${org.secret_days_remaining} 天`}
+                        </Badge>
+                      )}
                     </div>
                     <div className="text-[12.5px] text-slate-500 mt-0.5 flex items-center gap-1.5 min-w-0">
                       {org.api_status === 'ok' ? (
@@ -558,7 +643,7 @@ export function OrganizationsPage() {
                         <span className="shrink-0">未检测</span>
                       )}
                       <span className="shrink-0">·</span>
-                      <OrgScaleCell orgId={org.id} mode="inline" />
+                      <OrgScaleCell org={org} mode="inline" />
                     </div>
                   </div>
                   <div className="inline-flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
@@ -627,10 +712,19 @@ export function OrganizationsPage() {
                       onClick={() => openSummary(org)}
                     >
                       <td>
-                        <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
                           <OrgMark org={org} small />
                           <button type="button" className="text-base font-semibold text-slate-900 hover:text-blue-600 truncate max-w-[200px]" title={org.name}>{org.name}</button>
-                          <OrgAlertPill orgId={org.id} />
+                          <OrgAlertPill org={org} />
+                          {(org.secret_expired || org.secret_expiring_soon) && (
+                            <Badge
+                              tone={org.secret_expired ? 'danger' : 'warning'}
+                              title={org.secret_expires_at ? `密钥到期日：${formatDateOnly(org.secret_expires_at)}` : undefined}
+                            >
+                              <KeyRound className="w-3 h-3" />
+                              {org.secret_expired ? '密钥已过期' : `密钥剩 ${org.secret_days_remaining} 天`}
+                            </Badge>
+                          )}
                         </div>
                         {org.notes && <div className="text-[12.5px] text-slate-500 truncate max-w-[260px] mt-0.5">{org.notes}</div>}
                       </td>
@@ -640,7 +734,7 @@ export function OrganizationsPage() {
                         </Badge>
                       </td>
                       <td className="hidden md:table-cell">
-                        <OrgScaleCell orgId={org.id} mode="full" />
+                        <OrgScaleCell org={org} mode="full" />
                       </td>
                       <td>
                         <div className="flex flex-col gap-0.5">
@@ -666,7 +760,7 @@ export function OrganizationsPage() {
                               {org.api_last_error}
                             </span>
                           )}
-                          {permMap[org.id] && permMap[org.id].ok && (
+                          {permMap[org.id] && permMap[org.id].ok ? (
                             <button
                               type="button"
                               onClick={(e) => {
@@ -686,7 +780,30 @@ export function OrganizationsPage() {
                                     : `缺 ${permMap[org.id].missing_required.length} 项必填`}
                               </Badge>
                             </button>
-                          )}
+                          ) : (org.perm_status === 'full' || org.perm_status === 'partial') ? (
+                            <button
+                              type="button"
+                              title={
+                                org.perm_missing?.length
+                                  ? `缺失或待核实：${org.perm_missing.join(', ')}（点击重新检测）`
+                                  : '点击重新检测权限'
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void handleCheckPermissions(org)
+                              }}
+                              className="self-start cursor-pointer mt-0.5"
+                            >
+                              <Badge tone={org.perm_status === 'full' ? 'success' : 'warning'}>
+                                <ShieldCheck className="w-3 h-3" />
+                                {org.perm_status === 'full'
+                                  ? '授权完整'
+                                  : org.perm_missing?.length
+                                    ? `缺 ${org.perm_missing.length} 项权限`
+                                    : '部分授权'}
+                              </Badge>
+                            </button>
+                          ) : null}
                         </div>
                       </td>
                       <td className="w-[1%] text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
@@ -813,11 +930,11 @@ export function OrganizationsPage() {
             </Field>
           </div>
 
-          <Field label="目录 (Tenant) ID" required error={formErrors.tenant_id}>
+          <Field label="目录 (Tenant) ID 或域名" required error={formErrors.tenant_id}>
             <Input
               className="font-mono"
               invalid={Boolean(formErrors.tenant_id)}
-              placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+              placeholder="GUID 或 contoso.onmicrosoft.com"
               value={form.tenant_id}
               onChange={(e) => {
                 setForm({ ...form, tenant_id: e.target.value.trim() })
@@ -841,34 +958,45 @@ export function OrganizationsPage() {
             />
           </Field>
 
-          <Field
-            label={editingOrg ? '客户端密钥（留空保留原密钥）' : '客户端密钥 (Client Secret)'}
-            required={!editingOrg}
-            error={formErrors.client_secret}
-          >
-            <div className="relative">
-              <Input
-                type={showSecret ? 'text' : 'password'}
-                className="font-mono pr-10"
-                invalid={Boolean(formErrors.client_secret)}
-                placeholder={editingOrg ? '••••••••' : '输入 Entra 应用密钥值'}
-                value={form.client_secret}
-                onChange={(e) => {
-                  setForm({ ...form, client_secret: e.target.value })
-                  setFormErrors((prev) => ({ ...prev, client_secret: undefined }))
-                  setCredResult(null)
-                }}
-              />
-              <button
-                type="button"
-                onClick={() => setShowSecret((v) => !v)}
-                aria-label={showSecret ? '隐藏密钥' : '显示密钥'}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div className="sm:col-span-2">
+              <Field
+                label={editingOrg ? '客户端密钥（留空保留原密钥）' : '客户端密钥 (Client Secret)'}
+                required={!editingOrg}
+                error={formErrors.client_secret}
               >
-                {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
+                <div className="relative">
+                  <Input
+                    type={showSecret ? 'text' : 'password'}
+                    className="font-mono pr-10"
+                    invalid={Boolean(formErrors.client_secret)}
+                    placeholder={editingOrg ? '••••••••' : '输入 Entra 应用密钥值'}
+                    value={form.client_secret}
+                    onChange={(e) => {
+                      setForm({ ...form, client_secret: e.target.value })
+                      setFormErrors((prev) => ({ ...prev, client_secret: undefined }))
+                      setCredResult(null)
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowSecret((v) => !v)}
+                    aria-label={showSecret ? '隐藏密钥' : '显示密钥'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </Field>
             </div>
-          </Field>
+            <Field label="密钥到期日（选填）" hint="权限检测时也可自动识别">
+              <Input
+                type="date"
+                value={form.secret_expires_at}
+                onChange={(e) => setForm({ ...form, secret_expires_at: e.target.value })}
+              />
+            </Field>
+          </div>
 
           <Field label="备注">
             <Textarea
@@ -1315,6 +1443,79 @@ export function OrganizationsPage() {
             </div>
           ))}
         </div>
+      </Modal>
+
+      <Modal
+        open={exportOpen}
+        title={`导出组织 (${exportFmt.toUpperCase()})`}
+        subtitle="默认仅导出脱敏组织清单；如需导出完整应用密钥用于迁移备份，请验证管理员身份。"
+        busy={exporting}
+        size="sm"
+        onClose={() => !exporting && setExportOpen(false)}
+        footer={
+          <>
+            <Button variant="secondary" disabled={exporting} onClick={() => setExportOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              loading={exporting}
+              disabled={
+                exportIncludeSecrets &&
+                (!exportPassword.trim() || Boolean(user?.totp_enabled && exportTotp.trim().length < 6))
+              }
+              type="submit"
+              form="org-export-form"
+              icon={<Download className="w-3.5 h-3.5" />}
+            >
+              确认导出
+            </Button>
+          </>
+        }
+      >
+        <form id="org-export-form" onSubmit={handleExportSubmit} className="space-y-4">
+          <Checkbox
+            checked={exportIncludeSecrets}
+            onChange={(e) => setExportIncludeSecrets(e.target.checked)}
+            label="包含完整应用密钥（用于迁移备份）"
+          />
+
+          {exportIncludeSecrets ? (
+            <div className="space-y-3.5 pt-1">
+              <Notice tone="warning">
+                导出文件将包含明文 Entra 客户端密钥 (Client Secret)，下载后请加密存储并及时清理临时文件。
+              </Notice>
+              <Field label="当前管理员密码" required>
+                <Input
+                  type="password"
+                  autoComplete="current-password"
+                  value={exportPassword}
+                  onChange={(e) => setExportPassword(e.target.value)}
+                  placeholder="输入当前管理员密码"
+                  required
+                />
+              </Field>
+              {user?.totp_enabled && (
+                <Field label="6 位两步验证动态口令" required>
+                  <Input
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    value={exportTotp}
+                    onChange={(e) => setExportTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    className="font-mono tracking-[0.2em]"
+                    required
+                  />
+                </Field>
+              )}
+            </div>
+          ) : (
+            <Notice tone="info">
+              脱敏模式下所有应用密钥字段均填充为 <code className="font-mono">********</code>，可安全用于资产盘点。
+            </Notice>
+          )}
+        </form>
       </Modal>
 
       <ConfirmDialog

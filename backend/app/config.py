@@ -2,20 +2,57 @@ import base64
 import hashlib
 import os
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
+_MASTER_KDF_SALT = b"office365-manager-master-kdf-v2"
 
 
-def _normalize_fernet_key(raw: str) -> bytes:
-    """Accept either a valid Fernet base64 key or an arbitrary passphrase."""
+def _derive_scrypt_fernet_key(raw_bytes: bytes) -> bytes:
+    kdf = Scrypt(salt=_MASTER_KDF_SALT, length=32, n=16384, r=8, p=1)
+    return base64.urlsafe_b64encode(kdf.derive(raw_bytes))
+
+
+def _derive_legacy_sha256_fernet_key(raw_bytes: bytes) -> bytes:
+    digest = hashlib.sha256(raw_bytes).digest()
+    return base64.urlsafe_b64encode(digest)
+
+
+def _normalize_fernet_keys(raw: str) -> List[bytes]:
+    """Return [primary_key, ...fallback_keys] from a Fernet base64 key or human passphrase.
+
+    When a human passphrase is supplied via ENCRYPTION_KEY, primary encryption uses
+    Scrypt KDF while retaining legacy SHA-256 fallback decryption for seamless upgrades.
+    """
     candidate = raw.strip().encode("utf-8")
     try:
         Fernet(candidate)
-        return candidate
+        return [candidate]
     except Exception:
-        digest = hashlib.sha256(candidate).digest()
-        return base64.urlsafe_b64encode(digest)
+        primary = _derive_scrypt_fernet_key(candidate)
+        legacy = _derive_legacy_sha256_fernet_key(candidate)
+        return [primary, legacy] if primary != legacy else [primary]
+
+
+def _normalize_fernet_key(raw: str) -> bytes:
+    """Return the primary Fernet key bytes."""
+    return _normalize_fernet_keys(raw)[0]
+
+
+def _atomic_write_secret_file(path: Path, data: bytes) -> None:
+    """Atomically create a mode-0600 secret file without a permissive umask window."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 class Settings:
@@ -38,6 +75,9 @@ class Settings:
         cookie_secure_env = os.environ.get("COOKIE_SECURE", "false").strip().lower()
         self.cookie_secure: bool = cookie_secure_env in ("1", "true", "yes", "on")
 
+        docs_env = os.environ.get("ENABLE_API_DOCS", "false").strip().lower()
+        self.enable_api_docs: bool = docs_env in ("1", "true", "yes", "on")
+
         # Resolve static frontend directory
         env_static = os.environ.get("STATIC_DIR")
         if env_static:
@@ -55,6 +95,7 @@ class Settings:
         self.seed_sku_path: Path = Path(__file__).resolve().parent / "data" / "sku_product_mapping.json"
 
         self._encryption_key: Optional[bytes] = None
+        self._encryption_keys: Optional[List[bytes]] = None
         self._secret_key: Optional[str] = None
 
     @property
@@ -73,31 +114,39 @@ class Settings:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.tasks_dir.mkdir(parents=True, exist_ok=True)
 
-    def get_encryption_key(self) -> bytes:
-        if self._encryption_key is not None:
-            return self._encryption_key
+    def get_encryption_keys(self) -> List[bytes]:
+        if self._encryption_key is not None and self._encryption_keys is None:
+            return [self._encryption_key]
+        if self._encryption_keys is not None and self._encryption_key is not None:
+            return self._encryption_keys
 
         env_key = os.environ.get("ENCRYPTION_KEY", "").strip()
         if env_key:
-            self._encryption_key = _normalize_fernet_key(env_key)
-            return self._encryption_key
+            keys = _normalize_fernet_keys(env_key)
+            self._encryption_key = keys[0]
+            self._encryption_keys = keys
+            return keys
 
         self.ensure_dirs()
         key_file = self.master_key_path
         if key_file.exists():
             content = key_file.read_text(encoding="utf-8").strip()
             if content:
-                self._encryption_key = _normalize_fernet_key(content)
-                return self._encryption_key
+                keys = _normalize_fernet_keys(content)
+                self._encryption_key = keys[0]
+                self._encryption_keys = keys
+                return keys
 
         new_key = Fernet.generate_key()
-        key_file.write_bytes(new_key)
-        try:
-            os.chmod(key_file, 0o600)
-        except OSError:
-            pass
+        _atomic_write_secret_file(key_file, new_key)
         self._encryption_key = new_key
-        return self._encryption_key
+        self._encryption_keys = [new_key]
+        return self._encryption_keys
+
+    def get_encryption_key(self) -> bytes:
+        if self._encryption_key is not None:
+            return self._encryption_key
+        return self.get_encryption_keys()[0]
 
     def get_secret_key(self) -> str:
         if self._secret_key is not None:

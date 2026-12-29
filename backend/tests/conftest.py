@@ -24,6 +24,7 @@ def temp_env(tmp_path: Path, monkeypatch):
     data_dir = tmp_path / "data"
     monkeypatch.setattr(settings, "data_dir", data_dir)
     monkeypatch.setattr(settings, "_encryption_key", None)
+    monkeypatch.setattr(settings, "_encryption_keys", None)
     monkeypatch.setattr(settings, "_secret_key", None)
     monkeypatch.setattr(settings, "admin_username", "admin")
     monkeypatch.setattr(settings, "admin_password", "admin")

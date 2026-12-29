@@ -148,15 +148,28 @@ class GraphClient:
         keys_to_drop = [k for k in self._token_cache.keys() if k == org_id or k.startswith(f"{org_id}:")]
         for k in keys_to_drop:
             self._token_cache.pop(k, None)
+        lock_keys = [k for k in self._token_locks.keys() if k == org_id or k.startswith(f"{org_id}:")]
+        for k in lock_keys:
+            lock = self._token_locks.get(k)
+            if lock is not None and not lock.locked():
+                self._token_locks.pop(k, None)
 
     def _cache_key(self, creds: GraphCredentials) -> str:
         return f"{creds.org_id}:{creds.cloud_env}:{creds.tenant_id}:{creds.client_id}"
 
     async def get_access_token(self, creds: GraphCredentials, force_refresh: bool = False) -> str:
-        if not creds.tenant_id or creds.tenant_id.strip().lower() == "none":
+        from app.core.security import validate_tenant_or_client_id
+
+        try:
+            validate_tenant_or_client_id(creds.tenant_id, "Tenant ID")
+        except ValueError:
             raise GraphAPIError("租户 ID 无效", status_code=400, error_code="InvalidTenantId")
         if not creds.client_id or not creds.client_secret:
             raise GraphAPIError("缺少 Client ID 或 Client Secret", status_code=400, error_code="MissingCredentials")
+        try:
+            validate_tenant_or_client_id(creds.client_id, "Client ID")
+        except ValueError:
+            raise GraphAPIError("Client ID 格式无效", status_code=400, error_code="InvalidClientId")
 
         cache_key = self._cache_key(creds)
         now = time.monotonic()

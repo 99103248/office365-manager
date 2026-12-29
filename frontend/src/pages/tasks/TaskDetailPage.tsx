@@ -1,8 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
   Download,
+  Edit3,
+  Eraser,
   FileSpreadsheet,
   FileText,
   KeyRound,
@@ -10,6 +14,8 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Search,
+  ShieldCheck,
   Square,
   Trash2,
 } from 'lucide-react'
@@ -17,12 +23,15 @@ import { api, downloadFile } from '../../api/client'
 import type { BatchTaskDetail } from '../../api/types'
 import { ReviewDeletion } from '../../components/ReviewDeletion'
 import { useToast } from '../../components/Toast'
+import { useAuth } from '../../context/AuthContext'
+import { useDebouncedValue } from '../../lib/hooks'
 import { markOrgSyncing } from '../../lib/optimistic'
 import { invalidate, useQuery } from '../../lib/query'
 import {
   Badge,
   Button,
   Card,
+  Checkbox,
   ConfirmDialog,
   DetailSkeleton,
   Field,
@@ -53,6 +62,7 @@ export function TaskDetailPage() {
   const { taskId } = useParams<{ taskId: string }>()
   const navigate = useNavigate()
   const { showToast } = useToast()
+  const { user } = useAuth()
   const id = Number(taskId)
 
   const [separator, setSeparatorState] = useState(() => {
@@ -72,24 +82,45 @@ export function TaskDetailPage() {
   }
 
   const [itemFilter, setItemFilter] = useState<'all' | 'success' | 'failed'>('all')
+  const [itemSearchInput, setItemSearchInput] = useState('')
+  const itemSearch = useDebouncedValue(itemSearchInput.trim(), 280)
+  const [itemPage, setItemPage] = useState(1)
+
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
   const [confirmRetry, setConfirmRetry] = useState(false)
+  const [confirmShred, setConfirmShred] = useState(false)
   const [check, setCheck] = useState<'start' | 'resume' | 'retry' | null>(null)
   const [busy, setBusy] = useState(false)
+
+  // Edit name / concurrency modal (pending / paused)
+  const [editOpen, setEditOpen] = useState(false)
+  const [editName, setEditName] = useState('')
+  const [editConcurrency, setEditConcurrency] = useState(8)
+  const [savingEdit, setSavingEdit] = useState(false)
 
   // Claim credentials modal
   const [claimOpen, setClaimOpen] = useState(false)
   const [adminPassword, setAdminPassword] = useState('')
+  const [claimTotp, setClaimTotp] = useState('')
   const [claimFmt, setClaimFmt] = useState('txt')
+  const [claimBurn, setClaimBurn] = useState(false)
   const [claiming, setClaiming] = useState(false)
 
   const prevStatusRef = useRef<string | null>(null)
+  const logPreRef = useRef<HTMLPreElement | null>(null)
+  const [logsOpen, setLogsOpen] = useState(true)
 
-  const queryKey = Number.isSafeInteger(id) && id > 0 ? `task:${id}:${itemFilter}` : null
+  const queryKey =
+    Number.isSafeInteger(id) && id > 0 ? `task:${id}:${itemFilter}:${itemSearch}:${itemPage}` : null
   const { data: task, error, loading, fetching, refetch } = useQuery<BatchTaskDetail>(
     queryKey,
-    (signal) => api.getTaskDetail(id, signal, itemFilter),
+    (signal) =>
+      api.getTaskDetail(id, signal, itemFilter, {
+        item_page: itemPage,
+        item_search: itemSearch || undefined,
+        item_limit: 100,
+      }),
     {
       staleTime: 2_000,
       keepPrevious: true,
@@ -97,6 +128,14 @@ export function TaskDetailPage() {
         t.status === 'running' ? 2_500 : t.status === 'paused' || t.status === 'pending' ? 30_000 : 0,
     },
   )
+
+  // Auto-scroll live log console when running
+  useEffect(() => {
+    if (!task || !logsOpen) return
+    if (task.status === 'running' && logPreRef.current) {
+      logPreRef.current.scrollTop = logPreRef.current.scrollHeight
+    }
+  }, [task?.logs.length, task?.status, logsOpen])
 
   // Update browser tab title while running and toast on completion
   useEffect(() => {
@@ -132,35 +171,115 @@ export function TaskDetailPage() {
     }
   }, [])
 
+  const openClaimModal = () => {
+    setAdminPassword('')
+    setClaimTotp('')
+    setClaimBurn(Boolean(task?.config?.burn_after_reading))
+    setClaimOpen(true)
+  }
+
   const closeClaim = () => {
     setClaimOpen(false)
     setAdminPassword('')
+    setClaimTotp('')
+  }
+
+  const openEditModal = () => {
+    if (!task) return
+    setEditName(task.name)
+    setEditConcurrency(task.concurrency)
+    setEditOpen(true)
+  }
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!task || savingEdit) return
+    setSavingEdit(true)
+    try {
+      await api.updateTask(id, {
+        name: editName.trim() || task.name,
+        concurrency: Math.max(1, Math.min(20, Number(editConcurrency) || task.concurrency)),
+      })
+      invalidate('tasks:')
+      showToast('任务配置已更新', 'success')
+      setEditOpen(false)
+      await refetch(true)
+    } catch (err: any) {
+      showToast(err.message || '保存失败', 'error')
+    } finally {
+      setSavingEdit(false)
+    }
+  }
+
+  const handleShredCredentials = async () => {
+    setBusy(true)
+    try {
+      const res = await api.shredTaskCredentials(id)
+      showToast(`已从服务器永久擦除 ${res.shredded} 条加密密码`, 'success')
+      setConfirmShred(false)
+      await refetch(true)
+    } catch (err: any) {
+      showToast(err.message || '擦除失败', 'error')
+    } finally {
+      setBusy(false)
+    }
   }
 
   const collectCredentials = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!adminPassword || claiming) return
+    if (user?.totp_enabled && claimTotp.trim().length < 6) {
+      showToast('请输入 6 位两步验证动态口令', 'warning')
+      return
+    }
     setClaiming(true)
+    const pw = adminPassword
+    const totp = claimTotp.trim()
     const path = `/api/tasks/${id}/credentials`
-    const init = {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: adminPassword, fmt: claimFmt === 'copy' ? 'txt' : claimFmt, separator }),
+    const bodyObj = {
+      password: pw,
+      ...(user?.totp_enabled ? { totp_code: totp } : {}),
+      fmt: claimFmt === 'copy' ? 'txt' : claimFmt,
+      separator,
+      burn_after_reading: claimBurn,
     }
     setAdminPassword('')
+    setClaimTotp('')
     try {
       if (claimFmt === 'copy') {
-        const resp = await fetch(path, init)
-        if (!resp.ok) throw new Error((await resp.json()).detail || '验证失败')
+        const resp = await fetch(path, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify(bodyObj),
+        })
+        if (!resp.ok) {
+          let detail = '验证失败'
+          const raw = await resp.text()
+          try {
+            const parsed = JSON.parse(raw)
+            if (typeof parsed?.detail === 'string') detail = parsed.detail
+          } catch {
+            if (raw && raw.length < 120) detail = raw
+          }
+          throw new Error(detail)
+        }
         const text = await resp.text()
         if (!text.trim()) throw new Error('没有可领取的账号')
         if (!(await copyToClipboard(text))) throw new Error('复制失败，请下载 TXT')
-        showToast('已复制全部账密，请及时清空剪贴板', 'success')
+        showToast(
+          claimBurn ? '已复制账密并从服务器销毁密码，请及时清空剪贴板' : '已复制全部账密，请及时清空剪贴板',
+          'success',
+        )
       } else {
-        await downloadFile(path, `task_${id}.${claimFmt}`, init)
-        showToast('已开始下载', 'success')
+        await api.claimTaskCredentials(id, bodyObj)
+        showToast(claimBurn ? '已开始下载并从服务器销毁密码' : '已开始下载', 'success')
       }
       closeClaim()
+      await refetch(true)
     } catch (err: any) {
       showToast(err.message || '领取失败', 'error')
     } finally {
@@ -212,12 +331,6 @@ export function TaskDetailPage() {
     )
   }
 
-  const filteredItems = useMemo(() => {
-    if (!task) return []
-    if (itemFilter === 'all') return task.recent_items
-    return task.recent_items.filter((it) => it.status === itemFilter)
-  }, [task, itemFilter])
-
   if (!Number.isSafeInteger(id) || id < 1) {
     return (
       <Notice
@@ -261,10 +374,17 @@ export function TaskDetailPage() {
     )
   }
 
-  const hasCredentials =
+  const isCredentialTask =
     task.processed_count > 0 &&
     (task.task_type.startsWith('batch_create') || task.task_type === 'batch_reset_password')
+  const passwordsStored = task.has_stored_passwords !== false
+  const hasCredentials = isCredentialTask && passwordsStored
   const showCredBanner = hasCredentials && ['completed', 'cancelled', 'failed'].includes(task.status)
+  const canEditTask = task.status === 'pending' || task.status === 'paused'
+
+  const itemsTotal = task.items_total ?? task.recent_items.length
+  const itemsPage = task.items_page ?? 1
+  const itemsTotalPages = task.items_total_pages ?? 1
 
   return (
     <div className="space-y-5 animate-fade-in">
@@ -283,6 +403,12 @@ export function TaskDetailPage() {
               <Badge tone={task.fail_count ? 'warning' : STATUS_TONE[task.status] || 'neutral'}>
                 {task.status_label}
               </Badge>
+              {isCredentialTask && !passwordsStored && (
+                <Badge tone="success">
+                  <ShieldCheck className="w-3 h-3" />
+                  密码已擦除
+                </Badge>
+              )}
             </div>
             <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
               {task.org_name} · {task.task_type_label} · 并发 {task.concurrency} · {formatDateTime(task.created_at)}
@@ -291,6 +417,11 @@ export function TaskDetailPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {canEditTask && (
+            <Button variant="secondary" size="sm" icon={<Edit3 className="w-3.5 h-3.5" />} onClick={openEditModal}>
+              调整并发
+            </Button>
+          )}
           {task.status === 'pending' && (
             <Button
               variant="primary"
@@ -344,12 +475,27 @@ export function TaskDetailPage() {
                 </IconButton>
               }
               items={[
+                ...(canEditTask
+                  ? [
+                      {
+                        label: '修改名称与并发',
+                        icon: <Edit3 className="w-4 h-4" />,
+                        onClick: openEditModal,
+                      },
+                    ]
+                  : []),
                 ...(hasCredentials
                   ? [
                       {
                         label: '下载账号密码',
                         icon: <KeyRound className="w-4 h-4" />,
-                        onClick: () => setClaimOpen(true),
+                        onClick: openClaimModal,
+                      },
+                      {
+                        label: '擦除已存密码',
+                        icon: <Eraser className="w-4 h-4" />,
+                        danger: true,
+                        onClick: () => setConfirmShred(true),
                       },
                     ]
                   : []),
@@ -386,7 +532,7 @@ export function TaskDetailPage() {
         <Notice
           tone={task.fail_count > 0 ? 'warning' : 'success'}
           action={
-            <Button variant="primary" size="sm" icon={<KeyRound className="w-3.5 h-3.5" />} onClick={() => setClaimOpen(true)}>
+            <Button variant="primary" size="sm" icon={<KeyRound className="w-3.5 h-3.5" />} onClick={openClaimModal}>
               下载账号密码
             </Button>
           }
@@ -444,7 +590,7 @@ export function TaskDetailPage() {
 
         <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-100">
           {hasCredentials && !showCredBanner && (
-            <Button size="sm" variant="primary" icon={<KeyRound className="w-3.5 h-3.5" />} onClick={() => setClaimOpen(true)}>
+            <Button size="sm" variant="primary" icon={<KeyRound className="w-3.5 h-3.5" />} onClick={openClaimModal}>
               下载账号密码
             </Button>
           )}
@@ -482,24 +628,41 @@ export function TaskDetailPage() {
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Recent items */}
-        <Card padding={false} className="overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-slate-800">
-              最近 100 条{itemFilter === 'failed' ? '失败' : itemFilter === 'success' ? '成功' : ''}记录
-            </span>
-            <Segmented
-              size="sm"
-              options={[
-                { value: 'all', label: '全部' },
-                { value: 'success', label: '成功' },
-                { value: 'failed', label: '失败' },
-              ]}
-              value={itemFilter}
-              onChange={(v) => setItemFilter(v as 'all' | 'success' | 'failed')}
-            />
+        {/* Execution items with search & pagination */}
+        <Card padding={false} className="overflow-hidden flex flex-col">
+          <div className="px-4 py-3 border-b border-slate-100 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-semibold text-slate-800">
+                执行记录 ({itemsTotal})
+              </span>
+              <Segmented
+                size="sm"
+                options={[
+                  { value: 'all', label: '全部' },
+                  { value: 'success', label: '成功' },
+                  { value: 'failed', label: '失败' },
+                ]}
+                value={itemFilter}
+                onChange={(v) => {
+                  setItemFilter(v as 'all' | 'success' | 'failed')
+                  setItemPage(1)
+                }}
+              />
+            </div>
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Input
+                value={itemSearchInput}
+                onChange={(e) => {
+                  setItemSearchInput(e.target.value)
+                  setItemPage(1)
+                }}
+                placeholder="搜索账号 UPN 或错误详情…"
+                className="pl-8 h-8 text-xs"
+              />
+            </div>
           </div>
-          <div className="max-h-96 overflow-auto scrollbar-thin">
+          <div className="max-h-96 overflow-auto scrollbar-thin flex-1">
             <table className="tbl text-xs">
               <thead>
                 <tr>
@@ -509,19 +672,27 @@ export function TaskDetailPage() {
                 </tr>
               </thead>
               <tbody>
-                {filteredItems.length === 0 ? (
+                {task.recent_items.length === 0 ? (
                   <tr>
                     <td colSpan={3} className="py-10 text-center text-slate-400">
-                      暂无记录
+                      暂无匹配记录
                     </td>
                   </tr>
                 ) : (
-                  filteredItems.map((it) => (
+                  task.recent_items.map((it) => (
                     <tr key={it.id}>
                       <td className="font-mono text-slate-700 break-all">{it.target_upn}</td>
                       <td className="whitespace-nowrap">
-                        <Badge tone={it.status === 'success' ? 'success' : 'danger'}>
-                          {it.status === 'success' ? '成功' : '失败'}
+                        <Badge
+                          tone={
+                            it.status === 'success'
+                              ? 'success'
+                              : it.status === 'skipped'
+                                ? 'warning'
+                                : 'danger'
+                          }
+                        >
+                          {it.status === 'success' ? '成功' : it.status === 'skipped' ? '已跳过' : '失败'}
                         </Badge>
                       </td>
                       <td className="text-slate-600 break-all">{it.message || '—'}</td>
@@ -531,14 +702,49 @@ export function TaskDetailPage() {
               </tbody>
             </table>
           </div>
+          {itemsTotalPages > 1 && (
+            <div className="px-3.5 py-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+              <span className="tabular-nums">
+                第 {itemsPage}/{itemsTotalPages} 页 · 共 {itemsTotal} 条
+              </span>
+              <div className="flex items-center gap-1.5">
+                <IconButton
+                  label="上一页"
+                  size="sm"
+                  variant="secondary"
+                  disabled={itemsPage <= 1}
+                  onClick={() => setItemPage((p) => Math.max(1, p - 1))}
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </IconButton>
+                <IconButton
+                  label="下一页"
+                  size="sm"
+                  variant="secondary"
+                  disabled={itemsPage >= itemsTotalPages}
+                  onClick={() => setItemPage((p) => Math.min(itemsTotalPages, p + 1))}
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </IconButton>
+              </div>
+            </div>
+          )}
         </Card>
 
-        {/* Logs */}
-        <details className="bg-slate-950 rounded-xl border border-slate-800 text-slate-100 self-start w-full overflow-hidden">
-          <summary className="px-4 py-3 cursor-pointer text-sm font-medium select-none">
-            运行日志 · 最近 120 行
+        {/* Logs — use explicit hex classes so dark-mode .bg-slate-* theme inversion never turns the terminal white */}
+        <details
+          open={logsOpen}
+          onToggle={(e) => setLogsOpen((e.currentTarget as HTMLDetailsElement).open)}
+          className="bg-[#0b101b] rounded-xl border border-[#1e293b] text-[#e2e8f0] self-start w-full overflow-hidden shadow-xs"
+        >
+          <summary className="px-4 py-3 cursor-pointer text-sm font-medium select-none flex items-center justify-between">
+            <span>运行日志 · 最近 120 行</span>
+            {task.log_truncated && <span className="text-[11px] text-[#94a3b8]">已截断早期日志</span>}
           </summary>
-          <pre className="px-4 pb-4 text-xs text-emerald-300 font-mono overflow-auto max-h-96 whitespace-pre-wrap break-all scrollbar-thin">
+          <pre
+            ref={logPreRef}
+            className="px-4 pb-4 text-xs text-[#6ee7b7] font-mono overflow-auto max-h-96 whitespace-pre-wrap break-all scrollbar-thin"
+          >
             {task.logs.length > 0 ? task.logs.join('\n') : '暂无日志'}
           </pre>
         </details>
@@ -552,6 +758,50 @@ export function TaskDetailPage() {
           onConfirm={() => (check === 'retry' ? runAction('retry') : runAction(check))}
         />
       )}
+
+      {/* Edit task modal */}
+      <Modal
+        open={editOpen}
+        title="调整任务参数"
+        subtitle={
+          task.status === 'paused'
+            ? '任务已暂停，调整并发数后点击「继续」将按新并发度执行剩余项。'
+            : '任务尚未启动，可调整任务名称与执行并发数。'
+        }
+        busy={savingEdit}
+        size="sm"
+        onClose={() => !savingEdit && setEditOpen(false)}
+        footer={
+          <>
+            <Button variant="secondary" disabled={savingEdit} onClick={() => setEditOpen(false)}>
+              取消
+            </Button>
+            <Button variant="primary" loading={savingEdit} type="submit" form="edit-task-form">
+              保存
+            </Button>
+          </>
+        }
+      >
+        <form id="edit-task-form" onSubmit={handleSaveEdit} className="space-y-4">
+          <Field label="任务名称" required>
+            <Input
+              required
+              value={editName}
+              onChange={(e) => setEditName(e.target.value)}
+            />
+          </Field>
+          <Field label="并发数 (1-20)" hint="并发越高越快，若频繁触发微软 429 限流建议调低至 4-8" required>
+            <Input
+              type="number"
+              min={1}
+              max={20}
+              required
+              value={editConcurrency}
+              onChange={(e) => setEditConcurrency(Number(e.target.value))}
+            />
+          </Field>
+        </form>
+      </Modal>
 
       {/* Claim credentials modal */}
       <Modal
@@ -569,7 +819,7 @@ export function TaskDetailPage() {
             <Button
               variant="primary"
               loading={claiming}
-              disabled={!adminPassword}
+              disabled={!adminPassword || Boolean(user?.totp_enabled && claimTotp.trim().length < 6)}
               type="submit"
               form="claim-cred-form"
             >
@@ -608,8 +858,40 @@ export function TaskDetailPage() {
               onChange={(e) => setAdminPassword(e.target.value)}
             />
           </Field>
+          {user?.totp_enabled && (
+            <Field label="6 位两步验证动态口令" required>
+              <Input
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                required
+                value={claimTotp}
+                onChange={(e) => setClaimTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="000000"
+                className="font-mono tracking-[0.2em]"
+              />
+            </Field>
+          )}
+          {['completed', 'cancelled', 'failed'].includes(task.status) && (
+            <Checkbox
+              checked={claimBurn}
+              onChange={(e) => setClaimBurn(e.target.checked)}
+              label="领取后立即从服务器销毁密码（阅后即焚）"
+            />
+          )}
         </form>
       </Modal>
+
+      <ConfirmDialog
+        open={confirmShred}
+        title="擦除已保存密码"
+        message="确定从服务器数据库中永久清除此任务保存的所有加密密码吗？任务历史记录保留，但此后将无法再次下载明文密码。"
+        confirmText="永久擦除密码"
+        danger
+        loading={busy}
+        onConfirm={handleShredCredentials}
+        onCancel={() => setConfirmShred(false)}
+      />
 
       <ConfirmDialog
         open={confirmRetry}

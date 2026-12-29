@@ -31,14 +31,38 @@ def test_org_crud_no_secret_leak(auth_client, create_sample_org):
     assert tpl.status_code == 200
     assert "cloud_env" in tpl.text
 
-    # Full migration backup export (CSV & JSON) includes client_secret and can be re-imported cleanly
-    exp = auth_client.get("/api/orgs/export?fmt=csv")
+    # Unauthenticated/unverified GET export is blocked; default POST export masks client_secret
+    assert auth_client.get("/api/orgs/export?fmt=csv").status_code in (404, 405)
+
+    exp_masked = auth_client.post("/api/orgs/export", json={"fmt": "csv", "include_secrets": False})
+    assert exp_masked.status_code == 200
+    assert "organizations_sanitized.csv" in exp_masked.headers.get("content-disposition", "")
+    assert "super-secret-value-xyz" not in exp_masked.text
+    assert "********" in exp_masked.text
+
+    # Exporting plaintext secrets requires valid current admin password
+    assert (
+        auth_client.post(
+            "/api/orgs/export",
+            json={"fmt": "csv", "include_secrets": True, "password": "wrong-password"},
+        ).status_code
+        == 400
+    )
+
+    # Full migration backup export (CSV & JSON) with verified admin password includes client_secret and re-imports cleanly
+    exp = auth_client.post(
+        "/api/orgs/export",
+        json={"fmt": "csv", "include_secrets": True, "password": "Test-Workspace#18"},
+    )
     assert exp.status_code == 200
     assert "organizations_backup.csv" in exp.headers.get("content-disposition", "")
     assert "super-secret-value-xyz" in exp.text
     assert "Contoso China" in exp.text
 
-    exp_json = auth_client.get("/api/orgs/export?fmt=json")
+    exp_json = auth_client.post(
+        "/api/orgs/export",
+        json={"fmt": "json", "include_secrets": True, "password": "Test-Workspace#18"},
+    )
     assert exp_json.status_code == 200
     assert "organizations_backup.json" in exp_json.headers.get("content-disposition", "")
     exported_items = exp_json.json()

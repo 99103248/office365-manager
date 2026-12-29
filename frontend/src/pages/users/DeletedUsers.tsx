@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { MoreHorizontal, RefreshCw, RotateCcw, Search, Trash2 } from 'lucide-react'
+import { ChevronLeft, ChevronRight, MoreHorizontal, RefreshCw, RotateCcw, Search, Trash2 } from 'lucide-react'
 import { api } from '../../api/client'
 import type { DeletedUser } from '../../api/types'
 import { useToast } from '../../components/Toast'
@@ -17,8 +17,11 @@ import {
   Input,
   Menu,
   Notice,
+  ResultDialog,
+  Select,
   SelectionBar,
   TableSkeleton,
+  type ResultItem,
 } from '../../ui'
 import { formatDateTime } from '../../utils/format'
 
@@ -31,9 +34,17 @@ export function DeletedUsers({
 }) {
   const { showToast } = useToast()
   const [search, setSearch] = useState('')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(50)
   const [selection, setSelected] = useState<string[]>([])
   const [processing, setProcessing] = useState(false)
   const [confirmTarget, setConfirmTarget] = useState<{ mode: 'single' | 'batch'; ids: string[] } | null>(null)
+  const [batchReport, setBatchReport] = useState<{
+    title: string
+    action: 'restore' | 'purge'
+    items: ResultItem[]
+    failedIds: string[]
+  } | null>(null)
 
   const { data: items = [], error, loading, fetching, refetch } = useQuery<DeletedUser[]>(
     `recycle:${orgId}`,
@@ -71,13 +82,27 @@ export function DeletedUsers({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, search, optimistic.version])
 
-  const selected = filtered.filter(item => selection.includes(item.id)).map(item => item.id)
-  const allChecked = filtered.length > 0 && filtered.every((i) => selected.includes(i.id))
-  const someChecked = selected.length > 0 && !allChecked
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const safePage = Math.min(page, totalPages)
+  const pagedItems = useMemo(
+    () => filtered.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filtered, safePage, pageSize],
+  )
 
-  const toggleAll = () => {
-    if (allChecked) setSelected([])
-    else setSelected(filtered.map((i) => i.id))
+  const itemById = useMemo(() => new Map(items.map((i) => [i.id, i])), [items])
+
+  const selected = filtered.filter(item => selection.includes(item.id)).map(item => item.id)
+  const allPageChecked = pagedItems.length > 0 && pagedItems.every((i) => selected.includes(i.id))
+  const somePageChecked = pagedItems.some((i) => selected.includes(i.id)) && !allPageChecked
+
+  const toggleAllOnPage = () => {
+    const pageIds = pagedItems.map((i) => i.id)
+    if (allPageChecked) {
+      const pageSet = new Set(pageIds)
+      setSelected((prev) => prev.filter((id) => !pageSet.has(id)))
+    } else {
+      setSelected((prev) => Array.from(new Set([...prev, ...pageIds])))
+    }
   }
 
   const toggleOne = (id: string) => {
@@ -92,16 +117,37 @@ export function DeletedUsers({
         await api.restoreDeletedUser(orgId, ids[0])
         markRecycleRemoved(orgId, ids, 'restore', filtered.length)
         showToast('已恢复用户（微软目录同步中，列表已即时更新）', 'success')
+        setSelected((prev) => prev.filter((id) => id !== ids[0]))
       } else {
         const res = await api.batchDeletedUsers(orgId, ids, 'restore')
         const okIds = (res.results || []).filter((r: any) => r.success).map((r: any) => String(r.id))
+        const failedRows = (res.results || []).filter((r: any) => !r.success)
         if (okIds.length) markRecycleRemoved(orgId, okIds, 'restore', filtered.length)
-        showToast(
-          `恢复完成：成功 ${res.success}，失败 ${res.fail}${okIds.length ? '（目录同步中）' : ''}`,
-          res.fail > 0 ? 'warning' : 'success',
-        )
+        if (failedRows.length > 0) {
+          const failedIds = failedRows.map((r: any) => String(r.id))
+          setSelected(failedIds)
+          setBatchReport({
+            title: '批量恢复结果',
+            action: 'restore',
+            failedIds,
+            items: (res.results || []).map((r: any) => {
+              const u = itemById.get(String(r.id))
+              return {
+                id: String(r.id),
+                label: u?.user_principal_name || String(r.id),
+                ok: Boolean(r.success),
+                message: r.message || (r.success ? '已恢复' : '恢复失败'),
+              }
+            }),
+          })
+        } else {
+          setSelected([])
+          showToast(
+            `已恢复全部 ${res.success} 个账号${okIds.length ? '（目录同步中）' : ''}`,
+            'success',
+          )
+        }
       }
-      setSelected([])
       invalidate(`users:${orgId}`)
       invalidate(`summary:${orgId}`)
       invalidate(`recycle:${orgId}`)
@@ -120,17 +166,38 @@ export function DeletedUsers({
         await api.permanentDeleteUser(orgId, confirmTarget.ids[0])
         markRecycleRemoved(orgId, confirmTarget.ids, 'purge', filtered.length)
         showToast('已永久清除（回收站索引同步中，列表已即时更新）', 'success')
+        setSelected((prev) => prev.filter((id) => id !== confirmTarget.ids[0]))
       } else {
         const res = await api.batchDeletedUsers(orgId, confirmTarget.ids, 'permanent_delete')
         const okIds = (res.results || []).filter((r: any) => r.success).map((r: any) => String(r.id))
+        const failedRows = (res.results || []).filter((r: any) => !r.success)
         if (okIds.length) markRecycleRemoved(orgId, okIds, 'purge', filtered.length)
-        showToast(
-          `清除完成：成功 ${res.success}，失败 ${res.fail}${okIds.length ? '（回收站索引同步中）' : ''}`,
-          res.fail > 0 ? 'warning' : 'success',
-        )
+        if (failedRows.length > 0) {
+          const failedIds = failedRows.map((r: any) => String(r.id))
+          setSelected(failedIds)
+          setBatchReport({
+            title: '批量永久清除结果',
+            action: 'purge',
+            failedIds,
+            items: (res.results || []).map((r: any) => {
+              const u = itemById.get(String(r.id))
+              return {
+                id: String(r.id),
+                label: u?.user_principal_name || String(r.id),
+                ok: Boolean(r.success),
+                message: r.message || (r.success ? '已永久清除' : '清除失败'),
+              }
+            }),
+          })
+        } else {
+          setSelected([])
+          showToast(
+            `已永久清除全部 ${res.success} 个账号${okIds.length ? '（回收站索引同步中）' : ''}`,
+            'success',
+          )
+        }
       }
       setConfirmTarget(null)
-      setSelected([])
       invalidate(`summary:${orgId}`)
       invalidate(`recycle:${orgId}`)
     } catch (err: any) {
@@ -160,20 +227,32 @@ export function DeletedUsers({
             </button>
           </div>
         )}
-        <div className="p-3 sm:p-4 border-b border-slate-200/80 bg-surface flex items-center gap-2">
-          <div className="relative flex-1 min-w-0 max-w-xs">
+        <div className="p-3 sm:p-4 border-b border-slate-200/80 bg-surface flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[180px] max-w-xs">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
             <Input
               data-search-input="true"
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value)
+                setPage(1)
                 setSelected([])
               }}
               placeholder="筛选已删除用户…"
               className="pl-8 text-xs"
             />
           </div>
+          {filtered.length > pagedItems.length && (
+            <button
+              type="button"
+              onClick={() =>
+                setSelected(selected.length === filtered.length ? [] : filtered.map((i) => i.id))
+              }
+              className="text-xs text-blue-600 hover:underline cursor-pointer"
+            >
+              {selected.length === filtered.length ? '取消全选' : `全选全部 ${filtered.length} 人`}
+            </button>
+          )}
           <Button
             size="sm"
             variant="secondary"
@@ -217,7 +296,7 @@ export function DeletedUsers({
           <>
             {/* Mobile compact 2-line rows */}
             <div className="sm:hidden divide-y divide-slate-100">
-              {filtered.map((u) => (
+              {pagedItems.map((u) => (
                 <div
                   key={u.id}
                   className={`px-3 py-2 flex items-start gap-2.5 ${selected.includes(u.id) ? 'bg-blue-50/55' : ''}`}
@@ -277,10 +356,10 @@ export function DeletedUsers({
                   <tr>
                     <th className="w-9">
                       <Checkbox
-                        aria-label="选择全部"
-                        checked={allChecked}
-                        indeterminate={someChecked}
-                        onChange={toggleAll}
+                        aria-label="选择本页全部"
+                        checked={allPageChecked}
+                        indeterminate={somePageChecked}
+                        onChange={toggleAllOnPage}
                       />
                     </th>
                     <th>用户</th>
@@ -290,7 +369,7 @@ export function DeletedUsers({
                   </tr>
                 </thead>
                 <tbody>
-                  {filtered.map((u) => (
+                  {pagedItems.map((u) => (
                     <tr key={u.id} className={selected.includes(u.id) ? 'row-selected' : undefined}>
                       <td>
                         <Checkbox
@@ -349,6 +428,48 @@ export function DeletedUsers({
                 </tbody>
               </table>
             </div>
+
+            {filtered.length > 25 && (
+              <div className="px-3 py-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <div className="flex items-center gap-2">
+                  <span className="tabular-nums">
+                    第 {safePage}/{totalPages} 页 · 共 {filtered.length} 人
+                  </span>
+                  <Select
+                    value={String(pageSize)}
+                    onChange={(e) => {
+                      setPageSize(Number(e.target.value))
+                      setPage(1)
+                    }}
+                    className="h-7 text-xs w-auto py-0"
+                  >
+                    <option value="50">50 / 页</option>
+                    <option value="100">100 / 页</option>
+                    <option value="200">200 / 页</option>
+                  </Select>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <IconButton
+                    label="上一页"
+                    size="sm"
+                    variant="secondary"
+                    disabled={safePage <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </IconButton>
+                  <IconButton
+                    label="下一页"
+                    size="sm"
+                    variant="secondary"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </IconButton>
+                </div>
+              </div>
+            )}
           </>
         )}
       </Card>
@@ -395,17 +516,39 @@ export function DeletedUsers({
             <div className="max-h-36 overflow-y-auto rounded-lg border border-rose-200 bg-white p-2 text-xs font-mono text-slate-700 space-y-0.5 scrollbar-thin">
               {items
                 .filter((i) => confirmTarget?.ids.includes(i.id))
+                .slice(0, 100)
                 .map((i) => (
                   <div key={i.id} className="break-all">
                     {i.user_principal_name}
                   </div>
                 ))}
+              {(confirmTarget?.ids.length || 0) > 100 && (
+                <div className="text-slate-400 font-sans">…共 {confirmTarget?.ids.length} 个账号</div>
+              )}
             </div>
             <div className="text-xs">清除后无法恢复。</div>
           </div>
         }
         onCancel={() => setConfirmTarget(null)}
         onConfirm={handlePurge}
+      />
+
+      <ResultDialog
+        open={Boolean(batchReport)}
+        title={batchReport?.title || '批量操作结果'}
+        items={batchReport?.items || []}
+        onClose={() => setBatchReport(null)}
+        onRetryFailed={
+          batchReport?.failedIds.length
+            ? () => {
+                const failedIds = batchReport.failedIds
+                const act = batchReport.action
+                setBatchReport(null)
+                if (act === 'restore') void handleRestore(failedIds)
+                else setConfirmTarget({ mode: 'batch', ids: failedIds })
+              }
+            : undefined
+        }
       />
     </div>
   )

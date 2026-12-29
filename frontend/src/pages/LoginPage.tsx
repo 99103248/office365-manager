@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
-import { ArrowRight, Eye, EyeOff, LockKeyhole, UserRound } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Eye, EyeOff, LockKeyhole, ShieldCheck, UserRound } from 'lucide-react'
 import { Appearance, Brand } from '../components/Appearance'
 import { CloudArt } from '../components/CloudArt'
 import { useAuth } from '../context/AuthContext'
@@ -11,6 +11,8 @@ export function LoginPage() {
   const navigate = useNavigate()
   const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('')
+  const [totpRequired, setTotpRequired] = useState(false)
+  const [totpCode, setTotpCode] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -23,10 +25,15 @@ export function LoginPage() {
     setError('')
     setSubmitting(true)
     try {
-      await login(username.trim(), password)
+      await login(username.trim(), password, totpRequired ? totpCode.trim() : undefined)
       navigate('/dashboard', { replace: true })
     } catch (err: any) {
-      setError(err.message || '登录失败')
+      if (err?.totpRequired) {
+        setTotpRequired(true)
+        setError('')
+      } else {
+        setError(err.message || '登录失败')
+      }
     } finally {
       setSubmitting(false)
     }
@@ -60,60 +67,101 @@ export function LoginPage() {
             className="w-full max-w-[440px] mx-auto bg-white border border-slate-200/90 rounded-3xl p-6 sm:p-10 shadow-[0_16px_64px_rgba(42,67,124,0.09)] space-y-7"
           >
             <div>
-              <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">管理员登录</h1>
+              <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">
+                {totpRequired ? '两步验证' : '管理员登录'}
+              </h1>
+              {totpRequired && (
+                <p className="text-xs text-slate-500 mt-1.5">
+                  密码验证通过，请输入身份验证器应用中的 6 位动态口令。
+                </p>
+              )}
             </div>
 
             {error && <Notice tone="danger">{error}</Notice>}
 
-            <div className="space-y-4">
-              <Field label="用户名" htmlFor="login-username">
-                <div className="relative">
-                  <UserRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <Input
-                    id="login-username"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    autoComplete="username"
-                    required
-                    className="pl-9 h-12"
-                  />
-                </div>
-              </Field>
+            {!totpRequired ? (
+              <div className="space-y-4">
+                <Field label="用户名" htmlFor="login-username">
+                  <div className="relative">
+                    <UserRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Input
+                      id="login-username"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      autoComplete="username"
+                      required
+                      className="pl-9 h-12"
+                    />
+                  </div>
+                </Field>
 
-              <Field label="密码" htmlFor="login-password">
-                <div className="relative">
-                  <LockKeyhole className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <Input
-                    id="login-password"
-                    type={showPassword ? 'text' : 'password'}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    autoComplete="current-password"
-                    required
-                    autoFocus
-                    className="pl-9 pr-10 h-12"
-                    placeholder="输入密码"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((v) => !v)}
-                    aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </Field>
-            </div>
+                <Field label="密码" htmlFor="login-password">
+                  <div className="relative">
+                    <LockKeyhole className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Input
+                      id="login-password"
+                      type={showPassword ? 'text' : 'password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      autoComplete="current-password"
+                      required
+                      autoFocus
+                      className="pl-9 pr-10 h-12"
+                      placeholder="输入密码"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </Field>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <Field label="6 位动态口令" htmlFor="login-totp">
+                  <div className="relative">
+                    <ShieldCheck className="w-4 h-4 text-blue-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Input
+                      id="login-totp"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      value={totpCode}
+                      onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      required
+                      autoFocus
+                      className="pl-9 h-12 font-mono tracking-[0.25em] text-base"
+                      placeholder="000000"
+                    />
+                  </div>
+                </Field>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTotpRequired(false)
+                    setTotpCode('')
+                    setError('')
+                  }}
+                  className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  返回重新输入密码
+                </button>
+              </div>
+            )}
 
             <Button
               type="submit"
               variant="primary"
-              disabled={loading}
+              disabled={loading || (totpRequired && totpCode.length < 6)}
               loading={submitting}
               className="w-full h-12"
             >
-              {submitting ? '登录中…' : '登录'}
+              {submitting ? '验证中…' : totpRequired ? '完成验证并登录' : '登录'}
               {!submitting && <ArrowRight className="w-4 h-4" />}
             </Button>
           </form>

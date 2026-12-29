@@ -1,6 +1,6 @@
 import csv
 import io
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
@@ -9,11 +9,17 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.security import build_content_disposition, get_client_ip, get_current_admin
+from app.core.security import (
+    build_content_disposition,
+    get_client_ip,
+    get_current_admin,
+    sanitize_spreadsheet_cell,
+)
 from app.db.database import get_db
+from app.db.init_db import purge_expired_task_credentials
 from app.db.models import SystemSetting, to_utc_iso, utcnow
-from app.services.cache import org_cache
 from app.services.audit_service import list_audit_logs, record_audit
+from app.services.cache import org_cache
 from app.services.sku_service import (
     delete_sku_mapping,
     export_sku_mappings_json,
@@ -71,6 +77,22 @@ def _validate_setting(key: str, raw_val: str) -> str:
         if v < 0:
             raise HTTPException(status_code=400, detail="到期提醒天数不能为负数")
         return str(v)
+    if key == "secret_expiry_warning_days":
+        try:
+            v = int(clean_val)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="应用密钥到期预警天数必须为整数")
+        if not (0 <= v <= 365):
+            raise HTTPException(status_code=400, detail="应用密钥到期预警天数需在 0-365 之间")
+        return str(v)
+    if key == "credential_retention_hours":
+        try:
+            v = int(clean_val)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="任务账密留存小时数必须为整数")
+        if not (0 <= v <= 8760):
+            raise HTTPException(status_code=400, detail="任务账密留存小时数需在 0-8760 之间")
+        return str(v)
     if key == "default_concurrency":
         try:
             v = int(clean_val)
@@ -101,6 +123,8 @@ def put_settings(
         "license_low_threshold",
         "license_low_percent",
         "license_expiry_warning_days",
+        "secret_expiry_warning_days",
+        "credential_retention_hours",
         "default_concurrency",
         "timezone",
     }
@@ -118,6 +142,7 @@ def put_settings(
             row.updated_at = now
         else:
             db.add(SystemSetting(key=key, value=clean_val, updated_at=now))
+    purge_expired_task_credentials(db)
     db.commit()
 
     org_cache.clear()
@@ -274,17 +299,21 @@ def export_audit_logs(
     org_id: Optional[str] = None,
     status: Optional[str] = None,
     search: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     admin: str = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> Response:
-    items, _total = list_audit_logs(
+    items, total = list_audit_logs(
         db,
         category=category or None,
         org_id=org_id or None,
         status=status or None,
         search=search or None,
+        start_date=start_date or None,
+        end_date=end_date or None,
         page=1,
-        page_size=5000,
+        page_size=10000,
     )
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -292,19 +321,24 @@ def export_audit_logs(
     for it in items:
         writer.writerow([
             to_utc_iso(it.timestamp) or "",
-            it.actor,
-            it.category,
-            it.action,
-            it.org_name or "",
-            it.target or "",
-            it.detail or "",
-            it.status,
-            it.ip_address or "",
+            sanitize_spreadsheet_cell(it.actor),
+            sanitize_spreadsheet_cell(it.category),
+            sanitize_spreadsheet_cell(it.action),
+            sanitize_spreadsheet_cell(it.org_name or ""),
+            sanitize_spreadsheet_cell(it.target or ""),
+            sanitize_spreadsheet_cell(it.detail or ""),
+            sanitize_spreadsheet_cell(it.status),
+            sanitize_spreadsheet_cell(it.ip_address or ""),
         ])
+    headers = {
+        "Content-Disposition": build_content_disposition("audit_logs.csv"),
+        "X-Total-Count": str(total),
+        "X-Exported-Count": str(len(items)),
+    }
     return Response(
         content=("\ufeff" + buf.getvalue()).encode("utf-8"),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": build_content_disposition("audit_logs.csv")},
+        headers=headers,
     )
 
 
@@ -314,13 +348,23 @@ def get_audit_logs(
     org_id: Optional[str] = None,
     status: Optional[str] = None,
     search: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=10, le=200),
     admin: str = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     items, total = list_audit_logs(
-        db, category=category, org_id=org_id, status=status, search=search, page=page, page_size=page_size
+        db,
+        category=category,
+        org_id=org_id,
+        status=status,
+        search=search,
+        start_date=start_date,
+        end_date=end_date,
+        page=page,
+        page_size=page_size,
     )
     return {
         "items": [

@@ -7,6 +7,7 @@ import {
   KeyRound,
   LayoutGrid,
   ListChecks,
+  Loader2,
   LogOut,
   Menu as MenuIcon,
   PanelLeft,
@@ -16,11 +17,13 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
+import type { GlobalUserSearchHit } from '../api/types'
 import { useAuth } from '../context/AuthContext'
 import { useOrg } from '../context/OrgContext'
+import { useDebouncedValue } from '../lib/hooks'
 import { prefetchQuery } from '../lib/query'
 import { prefetchAllRoutes, prefetchRoute } from '../lib/routes'
-import { Button, cn, IconButton, Input, Menu, Notice, StatusDot, TopProgress } from '../ui'
+import { Badge, Button, cn, IconButton, Input, Menu, Modal, Notice, StatusDot, TopProgress } from '../ui'
 import { OrgMark } from './OrgMark'
 import { Appearance, Brand } from './Appearance'
 
@@ -30,6 +33,129 @@ const MAIN_NAV = [
   { to: '/tasks', name: '批量任务', icon: ListChecks },
   { to: '/orgs', name: '组织管理', icon: Building2 },
 ]
+
+function GlobalUserSearchModal({
+  open,
+  onClose,
+}: {
+  open: boolean
+  onClose: () => void
+}) {
+  const { setActiveOrgId } = useOrg()
+  const navigate = useNavigate()
+  const [query, setQuery] = useState('')
+  const debounced = useDebouncedValue(query.trim(), 280)
+  const [hits, setHits] = useState<GlobalUserSearchHit[]>([])
+  const [loading, setLoading] = useState(false)
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    if (!open) {
+      setQuery('')
+      setHits([])
+      setErr('')
+      setLoading(false)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    if (debounced.length < 2) {
+      setHits([])
+      setErr('')
+      setLoading(false)
+      return
+    }
+    const ctrl = new AbortController()
+    setLoading(true)
+    setErr('')
+    api
+      .globalSearchUsers(debounced, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) setHits(res)
+      })
+      .catch((e: any) => {
+        if (e?.name !== 'AbortError' && !ctrl.signal.aborted) {
+          setErr(e?.message || '搜索失败')
+        }
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLoading(false)
+      })
+    return () => ctrl.abort()
+  }, [open, debounced])
+
+  const handlePick = (hit: GlobalUserSearchHit) => {
+    setActiveOrgId(hit.org_id)
+    onClose()
+    navigate(`/users?org=${encodeURIComponent(hit.org_id)}&user=${encodeURIComponent(hit.id)}`)
+  }
+
+  return (
+    <Modal
+      open={open}
+      title="跨组织搜索用户"
+      subtitle="并发检索所有已接入租户中的显示名称、登录名 (UPN) 或邮箱。"
+      size="md"
+      onClose={onClose}
+      footer={
+        <Button variant="secondary" onClick={onClose}>
+          关闭
+        </Button>
+      }
+    >
+      <div className="space-y-3.5">
+        <div className="relative">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <Input
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="输入至少 2 个字符，如姓名、邮箱前缀…"
+            className="pl-9 pr-9"
+          />
+          {loading && (
+            <Loader2 className="w-4 h-4 text-blue-600 animate-spin absolute right-3 top-1/2 -translate-y-1/2" />
+          )}
+        </div>
+
+        {err && <Notice tone="danger">{err}</Notice>}
+
+        <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl bg-slate-50/40 scrollbar-thin">
+          {debounced.length < 2 ? (
+            <div className="py-10 text-center text-xs text-slate-400">
+              请输入至少 2 个字符开始跨租户检索（快捷键 Ctrl+K / ⌘K）
+            </div>
+          ) : !loading && hits.length === 0 ? (
+            <div className="py-10 text-center text-xs text-slate-400">未在已接入的组织中找到匹配用户</div>
+          ) : (
+            hits.map((hit) => (
+              <button
+                key={`${hit.org_id}:${hit.id}`}
+                type="button"
+                onClick={() => handlePick(hit)}
+                className="w-full px-3.5 py-2.5 text-left bg-white hover:bg-blue-50/60 transition-colors flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-sm font-medium text-slate-900 truncate">
+                      {hit.display_name || hit.user_principal_name}
+                    </span>
+                    {!hit.account_enabled && <Badge tone="neutral">已禁用</Badge>}
+                  </div>
+                  <div className="text-xs font-mono text-slate-500 truncate">{hit.user_principal_name}</div>
+                </div>
+                <div className="shrink-0 text-right">
+                  <Badge tone={hit.cloud_env === 'china' ? 'primary' : 'neutral'}>{hit.org_name}</Badge>
+                </div>
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    </Modal>
+  )
+}
 
 function OrgSwitcher() {
   const { orgs, activeOrgId, activeOrg, setActiveOrgId, loading } = useOrg()
@@ -173,11 +299,12 @@ function OrgSwitcher() {
 
 export function Layout() {
   const { user, logout } = useAuth()
-  const { orgs, activeOrgId, setActiveOrgId, error, refreshOrgs } = useOrg()
+  const { orgs, activeOrgId, activeOrg, setActiveOrgId, error, refreshOrgs } = useOrg()
   const navigate = useNavigate()
-  const { pathname } = useLocation()
+  const { pathname, search } = useLocation()
   useEffect(() => { window.scrollTo(0, 0) }, [pathname])
   const drawerRef = useRef<HTMLDialogElement>(null)
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false)
 
   const [folded, setFolded] = useState(() => {
     try {
@@ -186,6 +313,12 @@ export function Layout() {
       return false
     }
   })
+
+  const quickOrgs = useMemo(() => {
+    const top = orgs.slice(0, 6)
+    if (!activeOrg || top.some((o) => o.id === activeOrg.id)) return top
+    return [activeOrg, ...orgs.filter((o) => o.id !== activeOrg.id).slice(0, 5)]
+  }, [orgs, activeOrg])
 
   const prefetchNavData = (to: string) => {
     prefetchRoute(to)
@@ -207,9 +340,16 @@ export function Layout() {
     prefetchAllRoutes()
   }, [])
 
-  // Global "/" shortcut to focus the page's visible search input
+  // Global "/" shortcut to focus the page's visible search input, and Cmd/Ctrl+K for cross-tenant search
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (orgs.length > 0) {
+          e.preventDefault()
+          setGlobalSearchOpen((v) => !v)
+        }
+        return
+      }
       if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return
       const target = e.target as HTMLElement | null
       const tag = target?.tagName
@@ -225,7 +365,7 @@ export function Layout() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [orgs.length])
 
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 1024px)')
@@ -256,6 +396,8 @@ export function Layout() {
       navigate('/login', { replace: true })
     }
   }
+
+  const onSecurityTab = pathname === '/settings' && new URLSearchParams(search).get('tab') === 'security'
 
   const renderSidebar = (mobile = false) => {
     const compact = !mobile && folded
@@ -300,13 +442,22 @@ export function Layout() {
               {!compact && <span className="truncate">{name}</span>}
             </NavLink>
           ))}
-          {!compact && orgs.length > 0 && (
+          {!compact && quickOrgs.length > 0 && (
             <section className="pt-5">
-              <div className="mx-2 border-t border-slate-100 pt-5 pb-3 px-1.5 text-xs font-medium text-slate-500">
-                组织快捷入口
+              <div className="mx-2 border-t border-slate-100 pt-5 pb-3 px-1.5 flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>组织快捷入口</span>
+                {orgs.length > 6 && (
+                  <Link
+                    to="/orgs"
+                    onClick={closeMobile}
+                    className="text-[11.5px] text-blue-600 hover:underline font-normal"
+                  >
+                    全部 ({orgs.length})
+                  </Link>
+                )}
               </div>
               <div className="space-y-1">
-                {orgs.slice(0, 6).map(org => (
+                {quickOrgs.map(org => (
                   <button type="button" key={org.id} title={org.name} onClick={() => {
                     setActiveOrgId(org.id)
                     closeMobile()
@@ -319,7 +470,7 @@ export function Layout() {
                       60_000,
                     )
                   }} className={cn(
-                    'flex items-center gap-2.5 w-full text-left rounded-xl px-2.5 py-2 text-sm hover:bg-slate-100/80 transition-colors',
+                    'flex items-center gap-2.5 w-full text-left rounded-xl px-2.5 py-2 text-sm hover:bg-slate-100/80 transition-colors cursor-pointer',
                     activeOrgId === org.id ? 'bg-slate-100/80 text-slate-900 font-semibold' : 'text-slate-600',
                   )}>
                     <OrgMark org={org} small />
@@ -375,7 +526,7 @@ export function Layout() {
                   <span className="flex flex-col text-left min-w-0 flex-1 leading-tight">
                     <span className="text-sm font-semibold text-slate-900 truncate">{user?.username}</span>
                     <span className="text-[12.5px] text-slate-400">
-                      {user?.is_default_password ? '待改密 · 管理员' : '管理员'}
+                      {user?.is_default_password ? '待改密 · 管理员' : user?.totp_enabled ? '2FA 已启用 · 管理员' : '管理员'}
                     </span>
                   </span>
                 )}
@@ -383,7 +534,7 @@ export function Layout() {
             }
             items={[
               {
-                label: '修改密码',
+                label: '安全与两步验证',
                 icon: <KeyRound className="w-4 h-4" />,
                 onClick: () => {
                   closeMobile()
@@ -464,12 +615,39 @@ export function Layout() {
             <span className="hidden md:block text-xs text-slate-500 mr-1 shrink-0">当前组织</span>
             <OrgSwitcher />
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            {orgs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setGlobalSearchOpen(true)}
+                title="跨组织搜索用户 (Ctrl+K / ⌘K)"
+                className="inline-flex items-center gap-2 h-9 px-2.5 sm:px-3 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-100 text-xs text-slate-600 transition-colors cursor-pointer"
+              >
+                <Search className="w-3.5 h-3.5 text-slate-400" />
+                <span className="hidden sm:inline">跨组织搜用户</span>
+                <kbd className="hidden md:inline-block px-1.5 py-0.5 text-[10.5px] font-mono bg-white border border-slate-200 rounded text-slate-400">
+                  ⌘K
+                </kbd>
+              </button>
+            )}
             <div className="hidden sm:flex"><Appearance /></div>
           </div>
         </header>
 
         <main className="flex-1 w-full max-w-[2000px] mx-auto px-4 sm:px-6 xl:px-8 2xl:px-10 py-5 sm:py-7 xl:py-8 space-y-5">
+          {user?.is_default_password && !onSecurityTab && (
+            <Notice
+              tone="warning"
+              action={
+                <Button size="sm" variant="primary" onClick={() => navigate('/settings?tab=security')}>
+                  立即修改密码
+                </Button>
+              }
+            >
+              安全提醒：当前管理员仍在使用初始默认密码，存在未授权接管风险，请立即修改密码并开启两步验证。
+            </Notice>
+          )}
+
           {error && (
             <Notice
               tone="danger"
@@ -486,6 +664,8 @@ export function Layout() {
           <Outlet />
         </main>
       </div>
+
+      <GlobalUserSearchModal open={globalSearchOpen} onClose={() => setGlobalSearchOpen(false)} />
     </div>
   )
 }

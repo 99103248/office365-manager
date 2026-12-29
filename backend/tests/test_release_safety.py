@@ -36,9 +36,24 @@ def test_optional_password_and_revoke(client):
         assert client.get("/api/auth/me").status_code == 401
     assert client.post("/api/auth/login", json=dict(login, password=pw)).status_code == 200
     assert client.get("/api/orgs").status_code == 200
-    assert client.post("/api/auth/change-password", json=dict(current_password=pw,new_password="admin",confirm_password="admin")).status_code==200
+    # Weak password ("admin") must be rejected by password strength policy
+    assert (
+        client.post(
+            "/api/auth/change-password",
+            json=dict(current_password=pw, new_password="admin", confirm_password="admin"),
+        ).status_code
+        == 400
+    )
+    pw2 = "Valid-Admin-3#next"
+    assert (
+        client.post(
+            "/api/auth/change-password",
+            json=dict(current_password=pw, new_password=pw2, confirm_password=pw2),
+        ).status_code
+        == 200
+    )
     assert client.get("/api/orgs").status_code == 401
-    assert client.post("/api/auth/login", json=login).status_code==200
+    assert client.post("/api/auth/login", json=dict(login, password=pw2)).status_code == 200
     assert client.get("/api/tasks").status_code == 200
     client.post("/api/auth/logout")
     assert client.get("/api/orgs").status_code == 401

@@ -92,6 +92,14 @@ function setSyncWindow(state: OrgOverlayState, message: string, durationMs = DEF
   state.syncMessage = message
 }
 
+export function clearAllOptimistic() {
+  const keys = Array.from(stores.keys())
+  stores.clear()
+  for (const orgId of keys) {
+    listeners.get(orgId)?.forEach((fn) => fn())
+  }
+}
+
 export function markOrgSyncing(
   orgId: string,
   message = '微软目录索引同步中（约 5–30 秒，页面将自动刷新）',

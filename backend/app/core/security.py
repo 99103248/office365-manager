@@ -1,14 +1,16 @@
+import base64
 import hashlib
 import hmac
 import re
 import secrets
 import string
+import struct
 import time
 from collections import defaultdict, deque
-from typing import Deque, Dict, Optional, Tuple
+from typing import Any, Deque, Dict, Optional, Tuple
 from urllib.parse import quote
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from fastapi import HTTPException, Request, status
 
@@ -19,8 +21,12 @@ _SCRYPT_N = 16384
 _SCRYPT_R = 8
 _SCRYPT_P = 1
 _SCRYPT_DKLEN = 64
+_MAX_PASSWORD_BYTES = 256
 
 _PASSWORD_SYMBOLS = "!@#$%^&*()-_=+[]{}.,?"
+_TENANT_OR_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_ODATA_ID_RE = re.compile(r"^[^\x00-\x1f\x7f/\\?#&]{1,256}$")
+_SPREADSHEET_DANGEROUS_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def _derive_scrypt(plain: str, salt: bytes, dklen: int = _SCRYPT_DKLEN) -> bytes:
@@ -29,13 +35,20 @@ def _derive_scrypt(plain: str, salt: bytes, dklen: int = _SCRYPT_DKLEN) -> bytes
 
 
 def hash_password(plain: str) -> str:
+    if len(plain.encode("utf-8")) > _MAX_PASSWORD_BYTES:
+        raise ValueError("密码长度超出上限")
     salt = secrets.token_bytes(16)
     digest = _derive_scrypt(plain, salt, _SCRYPT_DKLEN)
     return "scrypt${}${}".format(salt.hex(), digest.hex())
 
 
+_DUMMY_PASSWORD_HASH = hash_password("DummyTimingShield#2026!Office365")
+
+
 def verify_password(plain: str, stored: str) -> bool:
     try:
+        if not isinstance(plain, str) or len(plain.encode("utf-8")) > _MAX_PASSWORD_BYTES:
+            return False
         parts = stored.split("$")
         if len(parts) != 3 or parts[0] != "scrypt":
             return False
@@ -47,18 +60,43 @@ def verify_password(plain: str, stored: str) -> bool:
         return False
 
 
+def verify_dummy_password(plain: str) -> None:
+    """Equalize Scrypt timing when a username does not exist."""
+    sample = plain[:128] if isinstance(plain, str) else ""
+    verify_password(sample, _DUMMY_PASSWORD_HASH)
+
+
 def check_password_complexity(password: str) -> Tuple[bool, Optional[str]]:
     """Validate Microsoft 365 password complexity requirements."""
     if not password or len(password) < 8:
         return False, "密码长度至少为 8 位"
-    if len(password) > 256:
-        return False, "密码长度不能超过 256 位"
+    if len(password.encode("utf-8")) > _MAX_PASSWORD_BYTES:
+        return False, "密码长度不能超过 256 字节"
     has_lower = any(c.islower() for c in password)
     has_upper = any(c.isupper() for c in password)
     has_digit = any(c.isdigit() for c in password)
     has_symbol = any(c in string.punctuation for c in password)
     if not (has_lower and has_upper and has_digit and has_symbol):
         return False, "密码需同时包含大写字母、小写字母、数字和特殊符号"
+    return True, None
+
+
+def check_admin_password_strength(password: str) -> Tuple[bool, Optional[str]]:
+    """Validate platform administrator password strength."""
+    if not password or len(password) < 8:
+        return False, "管理员新密码长度至少为 8 位"
+    if len(password.encode("utf-8")) > _MAX_PASSWORD_BYTES:
+        return False, "密码长度不能超过 256 字节"
+    if password.strip().lower() in ("admin", "admin123", "admin1234", "password", "12345678", "office365"):
+        return False, "请勿使用常见弱口令作为管理员密码"
+    classes = sum([
+        any(c.islower() for c in password),
+        any(c.isupper() for c in password),
+        any(c.isdigit() for c in password),
+        any(c in string.punctuation for c in password),
+    ])
+    if classes < 2:
+        return False, "管理员新密码需至少包含字母、数字、符号中的两类字符"
     return True, None
 
 
@@ -76,15 +114,109 @@ def generate_strong_password(length: int = 14) -> str:
     return "".join(chars)
 
 
+# ---------------------------------------------------------------------------
+# Graph path segment, Tenant/Client ID, OData filter & Spreadsheet guards
+# ---------------------------------------------------------------------------
+
+def validate_tenant_or_client_id(raw: str, field_name: str = "标识") -> str:
+    """Validate Tenant ID (GUID or verified domain) or Client ID against URL/OData injection."""
+    clean = (raw or "").strip()
+    if not clean or clean.lower() == "none" or ".." in clean or not _TENANT_OR_CLIENT_ID_RE.fullmatch(clean):
+        raise ValueError(f"{field_name} 格式无效")
+    return clean
+
+
+def validate_graph_ref(raw: str, field_name: str = "用户标识") -> str:
+    """Validate a Graph object ID or UPN before path construction, rejecting traversal/query delimiters."""
+    clean = (raw or "").strip()
+    if (
+        not clean
+        or len(clean) > 256
+        or ".." in clean
+        or any(ch in clean for ch in ("/", "\\", "?", "&", " ", "\t", "\r", "\n"))
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean)
+    ):
+        raise ValueError(f"{field_name} 包含非法字符")
+    return clean
+
+
+def encode_graph_ref(raw: str, field_name: str = "用户标识") -> str:
+    """Validate and URL-encode a Graph user/object reference as a single path segment."""
+    clean = validate_graph_ref(raw, field_name=field_name)
+    return quote(clean, safe="@.-_")
+
+
+def odata_quote(raw: str, field_name: str = "筛选参数") -> str:
+    """Safely validate and single-quote an OData string literal."""
+    clean = (raw or "").strip()
+    if not clean or ".." in clean or not _SAFE_ODATA_ID_RE.fullmatch(clean):
+        raise ValueError(f"{field_name} 格式无效")
+    escaped = clean.replace("'", "''")
+    return f"'{escaped}'"
+
+
+def sanitize_spreadsheet_cell(value: Any) -> Any:
+    """Neutralize CSV / Excel formula injection (CWE-1236) on exported text cells."""
+    if not isinstance(value, str) or not value:
+        return value
+    stripped_leading_spaces = value.lstrip(" ")
+    if value.startswith(_SPREADSHEET_DANGEROUS_PREFIXES) or stripped_leading_spaces.startswith(_SPREADSHEET_DANGEROUS_PREFIXES):
+        return "'" + value
+    return value
+
+
+# ---------------------------------------------------------------------------
+# RFC 6238 TOTP Two-Factor Authentication (pure Python stdlib)
+# ---------------------------------------------------------------------------
+
+def generate_totp_secret() -> str:
+    """Generate a 160-bit Base32 TOTP secret compatible with Google/Microsoft Authenticator."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def build_totp_uri(secret: str, username: str, issuer: str = "Office365 Manager") -> str:
+    label = quote(f"{issuer}:{username}", safe=":")
+    issuer_q = quote(issuer, safe="")
+    return f"otpauth://totp/{label}?secret={secret}&issuer={issuer_q}&algorithm=SHA1&digits=6&period=30"
+
+
+def _compute_totp(secret: str, counter: int) -> str:
+    cleaned = re.sub(r"\s+", "", (secret or "").upper())
+    pad_len = (-len(cleaned)) % 8
+    key = base64.b32decode(cleaned + ("=" * pad_len), casefold=True)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{code_int:06d}"
+
+
+def verify_totp_code(secret: str, code: Optional[str], window: int = 1, now_ts: Optional[int] = None) -> bool:
+    if not secret or not code:
+        return False
+    clean_code = re.sub(r"\s+", "", str(code))
+    if not re.fullmatch(r"\d{6}", clean_code):
+        return False
+    ts = int(time.time()) if now_ts is None else int(now_ts)
+    step = ts // 30
+    try:
+        for delta in range(-window, window + 1):
+            if step + delta >= 0 and hmac.compare_digest(_compute_totp(secret, step + delta), clean_code):
+                return True
+    except Exception:
+        return False
+    return False
+
+
 class SecretCipher:
-    """Encrypt and decrypt sensitive secrets (tenant client_secret, task passwords) using Fernet."""
+    """Encrypt and decrypt sensitive secrets using MultiFernet (Scrypt primary + legacy fallback)."""
 
     def __init__(self, key: Optional[bytes] = None) -> None:
         self._key = key
 
-    def _fernet(self) -> Fernet:
-        key = self._key if self._key is not None else settings.get_encryption_key()
-        return Fernet(key)
+    def _fernet(self) -> MultiFernet:
+        keys = [self._key] if self._key is not None else settings.get_encryption_keys()
+        return MultiFernet([Fernet(k) for k in keys])
 
     def encrypt(self, value: str) -> str:
         if value is None:
@@ -153,7 +285,7 @@ class LoginRateLimiter:
         if len(q) >= self.max_attempts:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="登录失败次数过多，请稍后再试",
+                detail="尝试失败次数过多，请 5 分钟后再试",
             )
 
     def record_failure(self, key: str) -> None:
@@ -185,14 +317,16 @@ login_rate_limiter = LoginRateLimiter()
 
 
 def get_current_admin(request: Request) -> str:
-    from app.db.models import AdminSession, AdminUser
-    from app.db.database import db_session
     from sqlalchemy import select
+    from app.db.database import db_session
+    from app.db.models import AdminSession, AdminUser
+
     token = request_token(request)
     if token:
         with db_session() as db:
             account = db.scalar(
-                select(AdminUser).join(AdminSession, AdminSession.username == AdminUser.username)
+                select(AdminUser)
+                .join(AdminSession, AdminSession.username == AdminUser.username)
                 .where(AdminSession.digest == session_digest(token), AdminSession.expires > int(time.time()))
             )
             if account:

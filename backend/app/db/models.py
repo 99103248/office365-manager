@@ -35,6 +35,8 @@ class AdminUser(Base):
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
     is_default_password: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    totp_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
@@ -60,6 +62,14 @@ class Organization(Base):
     api_last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     api_latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     api_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Decoupled permission health, client secret expiry & lightweight dashboard KPI snapshots
+    perm_status: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)  # full | partial | error
+    perm_missing_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    perm_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    secret_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    cached_total_users: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    cached_alerts_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

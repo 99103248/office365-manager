@@ -8,7 +8,14 @@ from fastapi.responses import Response
 from openpyxl import Workbook
 from pydantic import BaseModel
 
-from app.core.security import check_password_complexity, get_client_ip, get_current_admin
+from app.core.security import (
+    check_password_complexity,
+    encode_graph_ref,
+    get_client_ip,
+    get_current_admin,
+    sanitize_spreadsheet_cell,
+    validate_graph_ref,
+)
 from app.services.audit_service import record_audit
 from app.services.cache import invalidate_org_user_cache
 from app.services.graph_client import GraphAPIError, extract_batch_error_message, graph_client
@@ -20,6 +27,7 @@ from app.services.user_service import (
     delete_user,
     get_tenant_country_code,
     get_user_detail,
+    is_ref_in_protected,
     list_deleted_users,
     list_protected_admin_principals,
     list_users,
@@ -56,6 +64,8 @@ class UpdateUserRequest(BaseModel):
     account_enabled: Optional[bool] = None
     new_password: Optional[str] = None
     force_change_password: bool = False
+    revoke_sessions: bool = False
+    allow_privileged: bool = False
 
 
 class UpdateLicensesRequest(BaseModel):
@@ -74,6 +84,7 @@ class QuickBatchUsersRequest(BaseModel):
     action: str  # enable | disable | delete | assign_licenses | remove_licenses | revoke_sessions
     sku_ids: List[str] = []
     revoke_sessions: bool = False
+    allow_privileged: bool = False
 
 
 class DeletedBatchRequest(BaseModel):
@@ -105,7 +116,8 @@ async def get_users(
             force_refresh=refresh,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
     except GraphAPIError as exc:
         raise HTTPException(status_code=502, detail=exc.message)
 
@@ -174,27 +186,35 @@ async def quick_batch_users(
         creds, org_name = get_org_credentials(org_id)
     except ValueError as exc:
         raise HTTPException(404, str(exc))
-    if len(set(payload.user_ids)) != len(payload.user_ids):
+
+    try:
+        clean_user_ids = [validate_graph_ref(uid, "用户标识") for uid in payload.user_ids]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if len(set(u.lower() for u in clean_user_ids)) != len(clean_user_ids):
         raise HTTPException(400, "请勿重复选择同一账号")
-    checked = None
+
     if payload.action == "delete":
         try:
             checked = await list_protected_admin_principals(creds)
         except GraphAPIError as exc:
             raise HTTPException(409, "角色未核实，已停止删除。" + exc.message)
-        if any(uid.lower() in checked[0] | checked[1] for uid in payload.user_ids):
+        if any(is_ref_in_protected(uid, checked[0], checked[1]) for uid in clean_user_ids):
             raise HTTPException(409, "所选用户包含管理员，请取消勾选后重试")
+
     results: List[Dict[str, Any]] = []
     if payload.action in ("delete", "enable", "disable", "revoke_sessions"):
         specs: List[Dict[str, Any]] = []
-        for idx, uid in enumerate(payload.user_ids):
+        for idx, uid in enumerate(clean_user_ids):
+            safe_uid = encode_graph_ref(uid, "用户标识")
             if payload.action == "delete":
-                specs.append({"id": str(idx), "method": "DELETE", "url": f"/users/{uid}"})
+                specs.append({"id": str(idx), "method": "DELETE", "url": f"/users/{safe_uid}"})
             elif payload.action == "enable":
                 specs.append({
                     "id": str(idx),
                     "method": "PATCH",
-                    "url": f"/users/{uid}",
+                    "url": f"/users/{safe_uid}",
                     "headers": {"Content-Type": "application/json"},
                     "body": {"accountEnabled": True},
                 })
@@ -202,25 +222,29 @@ async def quick_batch_users(
                 specs.append({
                     "id": str(idx),
                     "method": "PATCH",
-                    "url": f"/users/{uid}",
+                    "url": f"/users/{safe_uid}",
                     "headers": {"Content-Type": "application/json"},
                     "body": {"accountEnabled": False},
                 })
             elif payload.action == "revoke_sessions":
-                specs.append({"id": str(idx), "method": "POST", "url": f"/users/{uid}/revokeSignInSessions"})
+                specs.append({"id": str(idx), "method": "POST", "url": f"/users/{safe_uid}/revokeSignInSessions"})
 
         batch_res = await graph_client.batch_request(creds, specs, chunk_size=20, max_concurrency=3)
         revoke_res: Dict[str, Any] = {}
         if payload.action == "disable" and payload.revoke_sessions:
             revoke_specs = [
-                {"id": str(idx), "method": "POST", "url": f"/users/{uid}/revokeSignInSessions"}
-                for idx, uid in enumerate(payload.user_ids)
+                {
+                    "id": str(idx),
+                    "method": "POST",
+                    "url": f"/users/{encode_graph_ref(uid, '用户标识')}/revokeSignInSessions",
+                }
+                for idx, uid in enumerate(clean_user_ids)
                 if 200 <= batch_res.get(str(idx), (500, None))[0] < 300
             ]
             if revoke_specs:
                 revoke_res = await graph_client.batch_request(creds, revoke_specs, chunk_size=20, max_concurrency=3)
 
-        for idx, uid in enumerate(payload.user_ids):
+        for idx, uid in enumerate(clean_user_ids):
             status_code, body = batch_res.get(str(idx), (500, None))
             if 200 <= status_code < 300:
                 if payload.action == "disable" and payload.revoke_sessions and str(idx) in revoke_res:
@@ -236,7 +260,6 @@ async def quick_batch_users(
             else:
                 results.append({"id": uid, "success": False, "message": extract_batch_error_message(status_code, body)})
     else:
-        # License actions reuse loaded credentials and invalidate cache once
         sem = asyncio.Semaphore(12)
         default_loc_cache: Optional[str] = None
         loc_lock = asyncio.Lock()
@@ -253,22 +276,23 @@ async def quick_batch_users(
         async def _run_lic(uid: str) -> Dict[str, Any]:
             async with sem:
                 try:
+                    safe_uid = encode_graph_ref(uid, "用户标识")
                     to_add = [s for s in payload.sku_ids if s] if payload.action == "assign_licenses" else []
                     to_rem = [s for s in payload.sku_ids if s] if payload.action == "remove_licenses" else []
                     loc_patched = False
                     if to_add:
                         u_info = await graph_client.request(
-                            creds, "GET", f"/users/{uid}", params={"$select": "usageLocation"}
+                            creds, "GET", f"/users/{safe_uid}", params={"$select": "usageLocation"}
                         )
                         if isinstance(u_info, dict) and not u_info.get("usageLocation"):
                             loc = await _get_default_loc()
                             await graph_client.request(
-                                creds, "PATCH", f"/users/{uid}", json_body={"usageLocation": loc}
+                                creds, "PATCH", f"/users/{safe_uid}", json_body={"usageLocation": loc}
                             )
                             loc_patched = True
                     await assign_licenses_with_retry(
                         creds,
-                        uid,
+                        safe_uid,
                         add_sku_ids=to_add,
                         remove_sku_ids=to_rem,
                         usage_location_just_set=loc_patched,
@@ -279,7 +303,7 @@ async def quick_batch_users(
                 except ValueError as exc:
                     return {"id": uid, "success": False, "message": str(exc)}
 
-        results = await asyncio.gather(*[_run_lic(uid) for uid in payload.user_ids])
+        results = await asyncio.gather(*[_run_lic(uid) for uid in clean_user_ids])
 
     ok_count = sum(1 for r in results if r["success"])
     fail_count = len(results) - ok_count
@@ -301,6 +325,7 @@ async def quick_batch_users(
 @router.get("/users/export")
 async def export_users(
     org_id: str,
+    request: Request,
     fmt: str = "csv",
     search: str = "",
     role_id: str = "",
@@ -315,16 +340,22 @@ async def export_users(
     try:
         _, org_name = get_org_credentials(org_id)
         data = await list_users(
-            org_id, search=search, role_id=role_id, domain=domain, account_enabled=account_enabled, page=page, page_size=page_size
+            org_id,
+            search=search,
+            role_id=role_id,
+            domain=domain,
+            account_enabled=account_enabled,
+            page=page,
+            page_size=page_size,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
     except GraphAPIError as exc:
         raise HTTPException(status_code=502, detail=exc.message)
 
-    if scope not in ("all","page","selected"):
+    if scope not in ("all", "page", "selected"):
         raise HTTPException(400, "请选择导出范围")
-    # list_users returns a shared cached page. Never append export rows to it.
     items = list(data.get("items", []))
     if scope == "selected":
         selected = {x.strip() for x in ids.split(",") if x.strip()}
@@ -335,35 +366,49 @@ async def export_users(
             raise HTTPException(409, "本页名单已变化，请刷新后重新选择")
     elif scope == "all":
         if page != 1:
-            raise HTTPException(400,"导出全部请从第一页开始")
+            raise HTTPException(400, "导出全部请从第一页开始")
         try:
-            for page_num in range(2, data["total_pages"]+1):
-                part = await list_users(org_id, search=search, role_id=role_id, domain=domain, account_enabled=account_enabled,
-                                        page=page_num, page_size=page_size)
+            for page_num in range(2, data["total_pages"] + 1):
+                part = await list_users(
+                    org_id,
+                    search=search,
+                    role_id=role_id,
+                    domain=domain,
+                    account_enabled=account_enabled,
+                    page=page_num,
+                    page_size=page_size,
+                )
                 items.extend(part["items"])
         except GraphAPIError as exc:
             raise HTTPException(502, exc.message)
         if len(items) != data["total"] or len({r["id"] for r in items}) != data["total"]:
             raise HTTPException(409, "名单已变化，请刷新后重新导出")
-    record_audit("user","导出用户",actor=admin,org_id=org_id,org_name=org_name,detail=f"{fmt} · {len(items)} 人")
+    record_audit(
+        "user",
+        "导出用户",
+        actor=admin,
+        org_id=org_id,
+        org_name=org_name,
+        detail=f"{fmt} · {len(items)} 人",
+        ip_address=get_client_ip(request),
+    )
     return await asyncio.to_thread(_render_user_export, items, fmt, page)
 
 
 def _render_user_export(items: List[Dict[str, Any]], fmt: str, page: int) -> Response:
-    # Keep workbook generation off the event loop. Iterate rows once for large exports.
     headers = ["显示名称", "姓", "名", "登录名 (UPN)", "邮箱", "状态", "地区", "目录角色", "许可证", "创建时间"]
     rows = (
         [
-            u["display_name"],
-            u["surname"],
-            u["given_name"],
-            u["user_principal_name"],
-            u["mail"],
+            sanitize_spreadsheet_cell(u["display_name"]),
+            sanitize_spreadsheet_cell(u["surname"]),
+            sanitize_spreadsheet_cell(u["given_name"]),
+            sanitize_spreadsheet_cell(u["user_principal_name"]),
+            sanitize_spreadsheet_cell(u["mail"]),
             "启用" if u["account_enabled"] else "禁用",
-            u["usage_location"],
-            "; ".join(r["display_name"] for r in u["roles"]),
-            "; ".join(l["product_name"] for l in u["licenses"]),
-            u.get("created_at") or "",
+            sanitize_spreadsheet_cell(u["usage_location"]),
+            sanitize_spreadsheet_cell("; ".join(r["display_name"] for r in u["roles"])),
+            sanitize_spreadsheet_cell("; ".join(l["product_name"] for l in u["licenses"])),
+            sanitize_spreadsheet_cell(u.get("created_at") or ""),
         ]
         for u in items
     )
@@ -406,7 +451,8 @@ async def user_detail(org_id: str, user_id: str, admin: str = Depends(get_curren
     try:
         return await get_user_detail(org_id, user_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
     except GraphAPIError as exc:
         status_code = 404 if exc.status_code == 404 else 502
         raise HTTPException(status_code=status_code, detail=exc.message)
@@ -436,6 +482,8 @@ async def patch_user(
             account_enabled=payload.account_enabled,
             new_password=payload.new_password,
             force_change_password=payload.force_change_password,
+            revoke_sessions=payload.revoke_sessions,
+            allow_privileged=payload.allow_privileged,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -449,7 +497,7 @@ async def patch_user(
         org_id=org_id,
         org_name=org_name,
         target=user_id,
-        detail=f"fields={','.join(res.get('fields', []))}",
+        detail=f"fields={','.join(res.get('fields', []))}, revoked={bool(res.get('sessions_revoked'))}",
         ip_address=get_client_ip(request),
     )
     return res
@@ -531,7 +579,8 @@ async def revoke_sessions(
         _, org_name = get_org_credentials(org_id)
         res = await revoke_user_sessions(org_id, user_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
     except GraphAPIError as exc:
         raise HTTPException(status_code=400, detail=exc.message)
 
@@ -558,7 +607,8 @@ async def remove_user(
         _, org_name = get_org_credentials(org_id)
         res = await delete_user(org_id, user_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
     except GraphAPIError as exc:
         raise HTTPException(status_code=400, detail=exc.message)
 
@@ -603,7 +653,8 @@ async def restore_user(
         _, org_name = get_org_credentials(org_id)
         res = await restore_deleted_user(org_id, user_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
     except GraphAPIError as exc:
         raise HTTPException(status_code=400, detail=exc.message)
 
@@ -630,7 +681,8 @@ async def purge_user(
         _, org_name = get_org_credentials(org_id)
         res = await permanent_delete_user(org_id, user_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
     except GraphAPIError as exc:
         raise HTTPException(status_code=400, detail=exc.message)
 

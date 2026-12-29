@@ -5,7 +5,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 
 class TTLCache:
-    """Lightweight thread-safe in-memory TTL cache with optional async singleflight deduplication."""
+    """Lightweight thread-safe in-memory TTL cache with async singleflight deduplication."""
 
     def __init__(self, max_entries: int = 2000) -> None:
         self._data: Dict[str, Tuple[float, Any]] = {}
@@ -38,7 +38,6 @@ class TTLCache:
             if len(self._data) >= self._max_entries:
                 self._prune_expired_locked(now)
                 if len(self._data) >= self._max_entries:
-                    # Drop earliest-expiring items
                     oldest = sorted(self._data.items(), key=lambda kv: kv[1][0])[: max(1, self._max_entries // 5)]
                     for k, _ in oldest:
                         self._data.pop(k, None)
@@ -68,9 +67,10 @@ async def get_or_load_async(
     force_refresh: bool = False,
     on_store: Optional[Callable[[], None]] = None,
 ) -> Any:
-    """Return cached value or coalesce concurrent async loads for the same key (singleflight)."""
+    """Return cached value or coalesce concurrent async loads without propagating caller cancellation."""
     loop = asyncio.get_running_loop()
     flight_key = (loop, key)
+    is_owner = False
     with cache._lock:
         if not force_refresh:
             cached = cache.get(key)
@@ -80,30 +80,33 @@ async def get_or_load_async(
         if existing is None or force_refresh:
             fut = loop.create_future()
             cache._inflight[flight_key] = fut
+            is_owner = True
         else:
             fut = existing
 
-    if fut is existing:
-        return await asyncio.shield(fut)
-    try:
-        result = await loader()
-        # A write or explicit refresh may have superseded this load while awaiting Graph.
-        with cache._lock:
-            if cache._inflight.get(flight_key) is fut:
-                # Publish dependent entries only while this load still owns the key.
-                if on_store is not None:
-                    on_store()
-                cache.set(key, result, ttl_seconds=ttl_seconds)
-        fut.set_result(result)
-        return result
-    except BaseException as exc:
-        fut.set_exception(exc)
-        fut.exception()  # An owner with no waiters still observes the exception.
-        raise
-    finally:
-        with cache._lock:
-            if cache._inflight.get(flight_key) is fut:
-                cache._inflight.pop(flight_key, None)
+    if is_owner:
+        async def _execute() -> None:
+            try:
+                result = await loader()
+                with cache._lock:
+                    if cache._inflight.get(flight_key) is fut:
+                        if on_store is not None:
+                            on_store()
+                        cache.set(key, result, ttl_seconds=ttl_seconds)
+                if not fut.done():
+                    fut.set_result(result)
+            except BaseException as exc:
+                if not fut.done():
+                    fut.set_exception(exc)
+                    fut.exception()
+            finally:
+                with cache._lock:
+                    if cache._inflight.get(flight_key) is fut:
+                        cache._inflight.pop(flight_key, None)
+
+        loop.create_task(_execute())
+
+    return await asyncio.shield(fut)
 
 
 org_cache = TTLCache()

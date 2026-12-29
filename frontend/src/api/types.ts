@@ -1,8 +1,27 @@
 export interface AuthUser {
   username: string
   is_default_password: boolean
+  totp_enabled?: boolean
+  active_sessions?: number
   timezone?: string
   version?: string
+}
+
+export interface TotpSetupData {
+  secret: string
+  otpauth_uri: string
+  issuer: string
+  account: string
+}
+
+export interface GlobalUserSearchHit {
+  org_id: string
+  org_name: string
+  cloud_env: 'global' | 'china'
+  id: string
+  display_name: string
+  user_principal_name: string
+  account_enabled: boolean
 }
 
 export interface Organization {
@@ -17,6 +36,15 @@ export interface Organization {
   api_last_error: string | null
   api_latency_ms: number | null
   api_checked_at: string | null
+  perm_status?: 'untested' | 'full' | 'partial' | 'error'
+  perm_missing?: string[]
+  perm_checked_at?: string | null
+  secret_expires_at?: string | null
+  secret_days_remaining?: number | null
+  secret_expiring_soon?: boolean
+  secret_expired?: boolean
+  cached_total_users?: number | null
+  cached_alerts_count?: number | null
   created_at: string | null
   updated_at: string | null
 }
@@ -200,6 +228,10 @@ export interface BatchTaskDetail extends BatchTask {
   failures: { reason: string; count: number }[]
   logs: string[]
   log_truncated: boolean
+  has_stored_passwords?: boolean
+  items_total?: number
+  items_page?: number
+  items_total_pages?: number
   recent_items: {
     id: number
     seq: number
@@ -277,6 +309,7 @@ export interface TestCredentialsResult {
 
 export interface DashboardData {
   is_default_password: boolean
+  totp_enabled?: boolean
   org_stats: {
     total: number
     ok: number
@@ -284,6 +317,11 @@ export interface DashboardData {
     untested: number
     china: number
     global: number
+    known_users_total?: number
+    known_users_org_count?: number
+    license_alerts_total?: number
+    secret_expiring_count?: number
+    partial_perm_count?: number
   }
   task_stats: {
     total: number
@@ -291,6 +329,7 @@ export interface DashboardData {
     paused: number
   }
   error_orgs: Organization[]
+  secret_expiring_orgs?: Organization[]
   recent_tasks: BatchTask[]
   recent_logs: AuditLogItem[]
 }

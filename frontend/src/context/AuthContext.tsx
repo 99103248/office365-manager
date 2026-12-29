@@ -1,13 +1,14 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react'
 import { api, setUnauthorizedHandler } from '../api/client'
 import type { AuthUser } from '../api/types'
+import { clearAllOptimistic } from '../lib/optimistic'
 import { invalidate } from '../lib/query'
 import { setDefaultTimeZone } from '../utils/format'
 
 interface AuthContextValue {
   user: AuthUser | null
   loading: boolean
-  login: (username: string, password: string) => Promise<void>
+  login: (username: string, password: string, totpCode?: string) => Promise<void>
   logout: () => Promise<void>
   refreshMe: () => Promise<void>
   setDefaultPasswordFlag: (flag: boolean) => void
@@ -34,13 +35,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       invalidate('')
+      clearAllOptimistic()
       setUser(null)
     })
     refreshMe()
   }, [refreshMe])
 
-  const login = async (username: string, password: string) => {
-    const res = await api.login(username, password)
+  const login = async (username: string, password: string, totpCode?: string) => {
+    const res = await api.login(username, password, totpCode)
     if (res.timezone) setDefaultTimeZone(res.timezone)
     setUser(res)
   }
@@ -50,6 +52,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       await api.logout()
     } finally {
       invalidate('')
+      clearAllOptimistic()
       setUser(null)
     }
   }
