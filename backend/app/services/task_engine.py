@@ -294,9 +294,16 @@ def serialize_task(task: BatchTask) -> Dict[str, Any]:
         cfg = {}
     safe_cfg = {k: v for k, v in cfg.items() if "password" not in k and not k.startswith("_")}
     safe_cfg["has_custom_password"] = bool(cfg.get("custom_password_enc"))
-    for key in ("password_rule", "force_change_password", "burn_after_reading", "credentials_shredded_at"):
+    for key in (
+        "password_rule",
+        "force_change_password",
+        "burn_after_reading",
+        "credentials_shredded_at",
+        "request_interval_ms",
+    ):
         if key in cfg:
             safe_cfg[key] = cfg[key]
+    safe_cfg.setdefault("request_interval_ms", 0)
     if safe_cfg.get("custom_password"):
         safe_cfg["has_custom_password"] = True
         safe_cfg.pop("custom_password", None)
@@ -330,6 +337,7 @@ def serialize_task(task: BatchTask) -> Dict[str, Any]:
         "fail_count": task.fail_count,
         "progress_percent": progress_percent,
         "concurrency": task.concurrency,
+        "request_interval_ms": int(safe_cfg.get("request_interval_ms") or 0),
         "eta_seconds": eta_seconds,
         "rate_per_min": rate_per_min,
         "last_error": task.last_error,
@@ -407,7 +415,7 @@ def create_batch_task(
     name: str,
     task_type: str,
     config: Dict[str, Any],
-    concurrency: int = 8,
+    concurrency: int = 2,
     prebuilt_items: Optional[List[Dict[str, Any]]] = None,
 ) -> BatchTask:
     if task_type not in TASK_TYPE_LABELS:
@@ -418,9 +426,17 @@ def create_batch_task(
     clean_name = name.strip()
     if not clean_name:
         raise ValueError("任务名称不能为空")
-    concurrency = max(1, min(int(concurrency or 8), 20))
+    concurrency = max(1, min(int(concurrency or 2), 20))
 
     stored_config = dict(config or {})
+    if "request_interval_ms" in stored_config and stored_config["request_interval_ms"] is not None:
+        try:
+            delay_val = int(stored_config["request_interval_ms"])
+        except (TypeError, ValueError):
+            raise ValueError("单次操作间隔必须为整数（毫秒）")
+        if not (0 <= delay_val <= 15000):
+            raise ValueError("单次操作间隔需在 0 至 15000 毫秒之间")
+        stored_config["request_interval_ms"] = delay_val
     if prebuilt_items and len(prebuilt_items) > 5000:
         raise ValueError("单次最多处理 5000 人，请分批提交")
     if (
@@ -961,6 +977,17 @@ class TaskEngine:
         elif task_type == "batch_delete":
             raise ValueError("缺少已复核的删除名单，已停止执行")
 
+    @staticmethod
+    async def _paced_sleep(cancel_event: asyncio.Event, interval_ms: int) -> None:
+        """Sleep for interval_ms with ±30% random jitter, waking immediately if cancelled."""
+        if interval_ms <= 0 or cancel_event.is_set():
+            return
+        wait_s = (interval_ms / 1000.0) * random.uniform(0.7, 1.3)
+        try:
+            await asyncio.wait_for(cancel_event.wait(), timeout=wait_s)
+        except asyncio.TimeoutError:
+            pass
+
     async def _run_batch_delete_fast(
         self,
         state: TaskRunState,
@@ -969,10 +996,15 @@ class TaskEngine:
         pending_ids: List[int],
         concurrency: int,
         log_path: Optional[Path],
+        interval_ms: int = 0,
     ) -> None:
         """Execute batch_delete via Graph /$batch chunks (up to 20 per request) without blocking the event loop."""
-        chunk_size = 20
-        batch_conc = max(1, min(3, (concurrency + 5) // 6))
+        if interval_ms > 0 and concurrency <= 4:
+            chunk_size = min(20, max(2, concurrency * 4))
+            batch_conc = 1
+        else:
+            chunk_size = 20
+            batch_conc = max(1, min(3, (concurrency + 5) // 6))
 
         def _claim_chunk(ids: List[int]) -> List[Tuple[int, str, Optional[str], bool]]:
             claimed: List[Tuple[int, str, Optional[str], bool]] = []
@@ -1056,7 +1088,7 @@ class TaskEngine:
 
             if specs:
                 batch_res = await graph_client.batch_request(
-                    creds, specs, chunk_size=20, max_concurrency=batch_conc
+                    creds, specs, chunk_size=chunk_size, max_concurrency=batch_conc
                 )
                 for iid, upn in spec_targets:
                     code, body = batch_res.get(str(iid), (500, None))
@@ -1068,6 +1100,8 @@ class TaskEngine:
                         )
 
             await asyncio.to_thread(_commit_chunk_outcomes, outcomes)
+            if interval_ms > 0 and offset + chunk_size < len(pending_ids):
+                await self._paced_sleep(state.cancel_event, interval_ms)
 
     async def _run_task(self, state: TaskRunState) -> None:
         task_id = state.task_id
@@ -1091,6 +1125,10 @@ class TaskEngine:
             if meta is None:
                 return
             org_id, task_type, concurrency, cfg, log_path = meta
+            try:
+                interval_ms = max(0, min(int(cfg.get("request_interval_ms") or 0), 15000))
+            except (TypeError, ValueError):
+                interval_ms = 0
 
             if not org_id:
                 raise RuntimeError("任务关联组织不存在")
@@ -1126,7 +1164,9 @@ class TaskEngine:
                 return
 
             if task_type == "batch_delete" and len(pending_ids) >= 2:
-                await self._run_batch_delete_fast(state, task_id, creds, pending_ids, concurrency, log_path)
+                await self._run_batch_delete_fast(
+                    state, task_id, creds, pending_ids, concurrency, log_path, interval_ms=interval_ms
+                )
             else:
                 shared_reset_pw: Optional[str] = None
                 if (
@@ -1364,6 +1404,8 @@ class TaskEngine:
                             _finalize_item, item_id, upn, success, message, norm_err, new_pw_enc, extra
                         )
                         state.run_processed += 1
+                        if interval_ms > 0:
+                            await self._paced_sleep(state.cancel_event, interval_ms)
 
                 queue = iter(pending_ids)
 

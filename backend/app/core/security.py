@@ -208,6 +208,172 @@ def verify_totp_code(secret: str, code: Optional[str], window: int = 1, now_ts: 
     return False
 
 
+# ---------------------------------------------------------------------------
+# X.509 Certificate Generation, Validation & OAuth 2.0 client_assertion (RFC 7523)
+# ---------------------------------------------------------------------------
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def generate_self_signed_certificate(
+    common_name: str = "Office365-Manager",
+    validity_days: int = 365,
+) -> Dict[str, Any]:
+    """Generate an RSA-2048 self-signed X.509 certificate pair suitable for Microsoft Entra App Registration."""
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    days = max(1, min(int(validity_days or 365), 1825))
+    cleaned_cn = re.sub(r"[\x00-\x1f\x7f]+", "", (common_name or "").strip())[:64] or "Office365-Manager"
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(timezone.utc)
+    not_before = now - timedelta(minutes=5)
+    not_after = now + timedelta(days=days)
+
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cleaned_cn)])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(not_before)
+        .not_valid_after(not_after)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(private_key.public_key()), critical=False)
+        .sign(private_key, hashes.SHA256())
+    )
+
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    private_key_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    thumbprint = cert.fingerprint(hashes.SHA1()).hex().upper()
+    return {
+        "cert_pem": cert_pem,
+        "private_key_pem": private_key_pem,
+        "thumbprint": thumbprint,
+        "expires_at": not_after,
+    }
+
+
+def validate_and_parse_certificate_pair(
+    cert_pem: str,
+    private_key_pem: str,
+) -> Tuple[str, str, str, Any]:
+    """Validate an X.509 PEM certificate and matching unencrypted RSA private key (>=2048-bit).
+
+    Returns (normalized_cert_pem, normalized_private_key_pem, sha1_thumbprint_upper, expires_at_utc).
+    """
+    from datetime import timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    raw_cert = (cert_pem or "").strip()
+    raw_key = (private_key_pem or "").strip()
+    if not raw_cert:
+        raise ValueError("请提供公钥证书 (PEM 格式)")
+    if not raw_key:
+        raise ValueError("请提供对应的私钥 (PEM 格式)")
+
+    try:
+        cert = x509.load_pem_x509_certificate(raw_cert.encode("utf-8"))
+    except Exception as exc:
+        raise ValueError("公钥证书解析失败，请确认是有效的 PEM 格式 X.509 证书") from exc
+
+    try:
+        priv_key = serialization.load_pem_private_key(raw_key.encode("utf-8"), password=None)
+    except TypeError as exc:
+        raise ValueError("暂不支持带密码口令保护的私钥，请提供未加密的 PEM 私钥或使用面板一键生成") from exc
+    except Exception as exc:
+        raise ValueError("私钥解析失败，请确认是有效的 PEM 格式 RSA 私钥") from exc
+
+    if not isinstance(priv_key, rsa.RSAPrivateKey):
+        raise ValueError("Microsoft Entra 证书认证需使用 RSA 私钥（推荐 RSA-2048 及以上）")
+    if priv_key.key_size < 2048:
+        raise ValueError("RSA 密钥长度不得低于 2048 位")
+
+    cert_pub = cert.public_key()
+    if not isinstance(cert_pub, rsa.RSAPublicKey) or cert_pub.public_numbers() != priv_key.public_key().public_numbers():
+        raise ValueError("公钥证书与 RSA 私钥不匹配，请检查是否选择了同一对证书与私钥")
+
+    expires_at = getattr(cert, "not_valid_after_utc", None)
+    if expires_at is None:
+        expires_at = cert.not_valid_after.replace(tzinfo=timezone.utc)
+
+    norm_cert = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    norm_key = priv_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    thumbprint = cert.fingerprint(hashes.SHA1()).hex().upper()
+    return norm_cert, norm_key, thumbprint, expires_at
+
+
+def build_client_assertion_jwt(
+    client_id: str,
+    token_url: str,
+    cert_pem: str,
+    private_key_pem: str,
+) -> str:
+    """Sign an RFC 7523 RS256 JWT client_assertion for Microsoft Entra ID OAuth2 token exchange."""
+    import json
+    import uuid
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    cert = x509.load_pem_x509_certificate(cert_pem.encode("utf-8"))
+    priv_key = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
+    if not isinstance(priv_key, rsa.RSAPrivateKey):
+        raise ValueError("私钥类型无效，需为 RSA 私钥")
+
+    header = {
+        "alg": "RS256",
+        "typ": "JWT",
+        "x5t": _b64url_encode(cert.fingerprint(hashes.SHA1())),
+        "x5t#S256": _b64url_encode(cert.fingerprint(hashes.SHA256())),
+    }
+    now = int(time.time())
+    payload = {
+        "aud": token_url,
+        "iss": client_id,
+        "sub": client_id,
+        "jti": str(uuid.uuid4()),
+        "nbf": now - 60,
+        "iat": now,
+        "exp": now + 600,
+    }
+    header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    signature = priv_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+    return f"{header_b64}.{payload_b64}.{_b64url_encode(signature)}"
+
+
 class SecretCipher:
     """Encrypt and decrypt sensitive secrets using MultiFernet (Scrypt primary + legacy fallback)."""
 

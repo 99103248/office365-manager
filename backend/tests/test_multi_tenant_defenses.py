@@ -1,0 +1,456 @@
+"""Tests for M365 multi-tenant defensive upgrades:
+1. X.509 Certificate Authentication (RFC 7523 RS256 client_assertion) & lifecycle
+2. Native Least-Privilege Safe Mode vs Full Admin Mode & role-management gating
+3. Gentle Rate Mode defaults, settings validation, and cancel-aware jitter pacing
+"""
+import asyncio
+import base64
+import hashlib
+import json
+import time
+import urllib.parse
+from typing import Any, Dict, List
+
+import httpx
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+from app.core.security import cipher
+from app.db.database import db_session
+from app.db.models import Organization
+from app.services.graph_client import GraphClient, GraphCredentials, graph_client
+from app.services.task_engine import task_engine
+
+
+def _make_fake_jwt(roles: List[str]) -> str:
+    header = base64.urlsafe_b64encode(json.dumps({"alg": "none", "typ": "JWT"}).encode()).rstrip(b"=").decode()
+    payload = base64.urlsafe_b64encode(json.dumps({"roles": roles}).encode()).rstrip(b"=").decode()
+    return f"{header}.{payload}.sig"
+
+
+def test_certificate_generation_org_lifecycle_and_public_cer_download(auth_client):
+    # 1. Generate self-signed RSA-2048 X.509 certificate pair via API
+    gen_res = auth_client.post(
+        "/api/orgs/generate-certificate",
+        json={"common_name": "Dev-Sandbox-Guard", "validity_days": 365},
+    )
+    assert gen_res.status_code == 200, gen_res.text
+    bundle = gen_res.json()
+    assert "-----BEGIN CERTIFICATE-----" in bundle["cert_pem"]
+    assert "-----BEGIN PRIVATE KEY-----" in bundle["private_key_pem"]
+    assert len(bundle["thumbprint"]) == 40
+    assert bundle["expires_at"] is not None
+
+    # 2. Reject mismatched certificate and private key
+    gen_other = auth_client.post("/api/orgs/generate-certificate", json={"validity_days": 365}).json()
+    bad_res = auth_client.post(
+        "/api/orgs",
+        json={
+            "name": "Mismatched Cert Org",
+            "cloud_env": "global",
+            "tenant_id": "11111111-1111-1111-1111-111111111111",
+            "client_id": "22222222-2222-2222-2222-222222222222",
+            "auth_type": "certificate",
+            "cert_pem": bundle["cert_pem"],
+            "cert_private_key": gen_other["private_key_pem"],
+        },
+    )
+    assert bad_res.status_code == 400
+    assert "不匹配" in bad_res.json()["detail"]
+
+    # 3. Create certificate-authenticated organization
+    create_res = auth_client.post(
+        "/api/orgs",
+        json={
+            "name": "EDU Cert Tenant",
+            "cloud_env": "global",
+            "tenant_id": "11111111-1111-1111-1111-111111111111",
+            "client_id": "22222222-2222-2222-2222-222222222222",
+            "auth_type": "certificate",
+            "cert_pem": bundle["cert_pem"],
+            "cert_private_key": bundle["private_key_pem"],
+            "notes": "EDU A1P Certificate Auth",
+        },
+    )
+    assert create_res.status_code == 200, create_res.text
+    org_data = create_res.json()
+    assert org_data["auth_type"] == "certificate"
+    assert org_data["has_certificate"] is True
+    assert org_data["cert_thumbprint"] == bundle["thumbprint"]
+    # API response must never leak private key or encrypted blob
+    serialized_str = json.dumps(org_data)
+    assert "BEGIN PRIVATE KEY" not in serialized_str
+    assert "cert_private_key" not in org_data
+    assert "client_secret" not in org_data
+
+    # 4. Verify private key is encrypted at rest in SQLite via Fernet
+    with db_session() as db:
+        row = db.get(Organization, org_data["id"])
+        assert row is not None
+        assert row.auth_type == "certificate"
+        assert row.cert_private_key_enc is not None
+        assert "BEGIN PRIVATE KEY" not in row.cert_private_key_enc
+        decrypted_key = cipher.decrypt(row.cert_private_key_enc)
+        assert "-----BEGIN PRIVATE KEY-----" in decrypted_key
+
+    # 5. Download public .cer file for uploading to Entra ID
+    cer_res = auth_client.get(f"/api/orgs/{org_data['id']}/certificate.cer")
+    assert cer_res.status_code == 200
+    assert cer_res.headers["content-type"].startswith("application/x-x509-ca-cert")
+    cer_text = cer_res.content.decode("utf-8")
+    assert "-----BEGIN CERTIFICATE-----" in cer_text
+    assert "PRIVATE KEY" not in cer_text
+
+
+def test_graph_client_certificate_client_assertion_rs256_verification(auth_client):
+    bundle = auth_client.post(
+        "/api/orgs/generate-certificate",
+        json={"common_name": "GraphAssertionTest", "validity_days": 365},
+    ).json()
+
+    captured_forms: List[Dict[str, str]] = []
+    captured_urls: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        parsed = dict(urllib.parse.parse_qsl(request.content.decode("utf-8")))
+        captured_forms.append(parsed)
+        return httpx.Response(200, json={"access_token": "cert-issued-access-token", "expires_in": 3600})
+
+    async def _run() -> None:
+        local_gc = GraphClient()
+        local_gc._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            creds = GraphCredentials(
+                org_id="org-cert-1",
+                tenant_id="11111111-1111-1111-1111-111111111111",
+                client_id="22222222-2222-2222-2222-222222222222",
+                cloud_env="china",
+                auth_type="certificate",
+                cert_pem=bundle["cert_pem"],
+                cert_private_key=bundle["private_key_pem"],
+                cert_thumbprint=bundle["thumbprint"],
+            )
+            token = await local_gc.get_access_token(creds)
+            assert token == "cert-issued-access-token"
+            # Cached peek should return without network hit
+            assert local_gc.peek_cached_token(creds) == "cert-issued-access-token"
+        finally:
+            await local_gc.close()
+
+    asyncio.run(_run())
+
+    assert len(captured_forms) == 1
+    form = captured_forms[0]
+    assert "login.chinacloudapi.cn" in captured_urls[0]
+    assert form["grant_type"] == "client_credentials"
+    assert form["client_id"] == "22222222-2222-2222-2222-222222222222"
+    assert form["client_assertion_type"] == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    assert "client_secret" not in form
+
+    assertion = form["client_assertion"]
+    h_b64, p_b64, s_b64 = assertion.split(".")
+    header = json.loads(base64.urlsafe_b64decode(h_b64 + "=" * (-len(h_b64) % 4)))
+    claims = json.loads(base64.urlsafe_b64decode(p_b64 + "=" * (-len(p_b64) % 4)))
+    sig_bytes = base64.urlsafe_b64decode(s_b64 + "=" * (-len(s_b64) % 4))
+
+    cert_obj = x509.load_pem_x509_certificate(bundle["cert_pem"].encode("utf-8"))
+    der = cert_obj.public_bytes(serialization.Encoding.DER)
+    expected_x5t = base64.urlsafe_b64encode(hashlib.sha1(der).digest()).rstrip(b"=").decode("ascii")
+    expected_x5t_s256 = base64.urlsafe_b64encode(hashlib.sha256(der).digest()).rstrip(b"=").decode("ascii")
+
+    assert header["alg"] == "RS256"
+    assert header["typ"] == "JWT"
+    assert header["x5t"] == expected_x5t
+    assert header["x5t#S256"] == expected_x5t_s256
+
+    assert claims["iss"] == "22222222-2222-2222-2222-222222222222"
+    assert claims["sub"] == "22222222-2222-2222-2222-222222222222"
+    assert claims["aud"] == captured_urls[0]
+    assert claims["exp"] > claims["nbf"]
+    assert len(claims["jti"]) >= 16
+
+    # Cryptographically verify RS256 signature with the public X.509 certificate
+    cert_obj.public_key().verify(
+        sig_bytes,
+        f"{h_b64}.{p_b64}".encode("ascii"),
+        padding.PKCS1v15(),
+        hashes.SHA256(),
+    )
+
+
+def test_certificate_org_masked_and_authenticated_export_reimport(auth_client):
+    bundle = auth_client.post("/api/orgs/generate-certificate", json={"validity_days": 180}).json()
+    created = auth_client.post(
+        "/api/orgs",
+        json={
+            "name": "Dev Sandbox Backup Test",
+            "cloud_env": "global",
+            "tenant_id": "33333333-3333-3333-3333-333333333333",
+            "client_id": "44444444-4444-4444-4444-444444444444",
+            "auth_type": "certificate",
+            "cert_pem": bundle["cert_pem"],
+            "cert_private_key": bundle["private_key_pem"],
+        },
+    ).json()
+
+    # Masked JSON export must scrub cert_private_key
+    masked_res = auth_client.post("/api/orgs/export", json={"fmt": "json", "include_secrets": False})
+    assert masked_res.status_code == 200
+    masked_items = json.loads(masked_res.content.decode("utf-8"))
+    assert masked_items[0]["auth_type"] == "certificate"
+    assert masked_items[0]["cert_private_key"] == "********"
+
+    # Full authenticated JSON + CSV export
+    full_json_res = auth_client.post(
+        "/api/orgs/export",
+        json={"fmt": "json", "include_secrets": True, "password": "Test-Workspace#18"},
+    )
+    assert full_json_res.status_code == 200
+    full_csv_res = auth_client.post(
+        "/api/orgs/export",
+        json={"fmt": "csv", "include_secrets": True, "password": "Test-Workspace#18"},
+    )
+    assert full_csv_res.status_code == 200
+
+    # Delete original org
+    assert auth_client.delete(f"/api/orgs/{created['id']}").status_code == 200
+
+    # Importing masked backup must reject placeholder private key
+    imp_masked = auth_client.post(
+        "/api/orgs/import",
+        files={"file": ("masked.json", masked_res.content, "application/json")},
+    )
+    assert imp_masked.status_code == 200
+    assert imp_masked.json()["added"] == 0
+    assert any("脱敏" in e for e in imp_masked.json()["errors"])
+
+    # Importing authenticated CSV backup restores the certificate org losslessly
+    imp_full = auth_client.post(
+        "/api/orgs/import",
+        files={"file": ("full.csv", full_csv_res.content, "text/csv")},
+    )
+    assert imp_full.status_code == 200
+    assert imp_full.json()["added"] == 1
+    assert imp_full.json()["errors"] == []
+
+    orgs_after = auth_client.get("/api/orgs").json()
+    assert len(orgs_after) == 1
+    assert orgs_after[0]["auth_type"] == "certificate"
+    assert orgs_after[0]["cert_thumbprint"] == bundle["thumbprint"]
+    assert orgs_after[0]["has_certificate"] is True
+
+
+def test_least_privilege_safe_mode_vs_full_admin_and_role_gating(auth_client, create_sample_org, monkeypatch):
+    org = create_sample_org(name="Least Privilege EDU Org")
+    org_id = org["id"]
+
+    least_priv_roles = [
+        "User.ReadWrite.All",
+        "User.DeleteRestore.All",
+        "Directory.Read.All",
+        "RoleManagement.Read.Directory",
+        "Organization.Read.All",
+        "Domain.Read.All",
+    ]
+    fake_lp_token = _make_fake_jwt(least_priv_roles)
+
+    async def fake_get_token(creds, force_refresh=False):
+        graph_client._token_cache[graph_client._cache_key(creds)] = (fake_lp_token, time.monotonic() + 3600)
+        return fake_lp_token
+
+    calls: List[str] = []
+
+    async def fake_request(creds, method, endpoint, params=None, **kwargs):
+        calls.append(f"{method} {endpoint}")
+        if endpoint == "/organization":
+            return {"value": [{"id": "t-edu", "displayName": "EDU Safe Tenant", "countryLetterCode": "HK"}]}
+        if endpoint == "/servicePrincipals":
+            return {"value": [{"id": "sp-edu-1"}]}
+        if endpoint == "/applications":
+            return {"value": []}
+        if endpoint == "/users/$count":
+            return "42"
+        if endpoint == "/roleManagement/directory/roleAssignments" and method == "POST":
+            from app.services.graph_client import GraphAPIError
+
+            raise GraphAPIError(
+                "Insufficient privileges to complete the operation.",
+                status_code=403,
+                error_code="Authorization_RequestDenied",
+            )
+        if endpoint == "/roleManagement/directory/roleAssignments" and method == "GET":
+            return {"value": []}
+        return {"value": []}
+
+    async def fake_pages(creds, endpoint, params=None, **kwargs):
+        calls.append(f"PAGES {endpoint}")
+        if endpoint == "/servicePrincipals":
+            return [{"id": "sp-edu-1"}]
+        if endpoint == "/roleManagement/directory/roleAssignments":
+            # Only User Administrator granted (NO Privileged Role Administrator / Global Administrator)
+            return [{"roleDefinition": {"displayName": "User Administrator"}}]
+        if endpoint == "/domains":
+            return [{"id": "edu.example.org", "isVerified": True, "isDefault": True, "isInitial": False}]
+        if endpoint == "/subscribedSkus":
+            return [
+                {
+                    "skuId": "sku-a1",
+                    "skuPartNumber": "STANDARDWOFFPACK_STUDENT",
+                    "capabilityStatus": "Enabled",
+                    "consumedUnits": 10,
+                    "prepaidUnits": {"enabled": 1000, "warning": 0, "suspended": 0},
+                }
+            ]
+        if endpoint == "/directoryRoles":
+            return [{"id": "r-ua", "roleTemplateId": "fe930be7-5e62-47db-91af-98c3a49a38b1", "displayName": "User Administrator"}]
+        return []
+
+    monkeypatch.setattr(graph_client, "get_access_token", fake_get_token)
+    monkeypatch.setattr(graph_client, "request", fake_request)
+    monkeypatch.setattr(graph_client, "get_all_pages", fake_pages)
+
+    # 1. Check permissions -> recognized as full least_privilege!
+    perm_res = auth_client.post(f"/api/orgs/{org_id}/check-permissions")
+    assert perm_res.status_code == 200, perm_res.text
+    pdata = perm_res.json()
+    assert pdata["ok"] is True
+    assert pdata["fully_authorized"] is True
+    assert pdata["status"] == "full"
+    assert pdata["privilege_mode"] == "least_privilege"
+    assert pdata["can_manage_roles"] is False
+    assert pdata["missing_required"] == []
+
+    # 2. Warm summary, then call /meta -> must return can_manage_roles=False with 0 extra Graph API calls
+    assert auth_client.get(f"/api/orgs/{org_id}/summary").status_code == 200
+    calls_before_meta = len(calls)
+    meta_res = auth_client.get(f"/api/orgs/{org_id}/meta")
+    assert meta_res.status_code == 200
+    assert meta_res.json()["can_manage_roles"] is False
+    assert len(calls) == calls_before_meta
+
+    # 3. Dashboard reflects least_priv_count
+    dash = auth_client.get("/api/dashboard").json()
+    assert dash["org_stats"]["least_priv_count"] >= 1
+
+    # 4. Attempting role mutation under least-privilege returns friendly explanation
+    role_mut = auth_client.put(
+        f"/api/orgs/{org_id}/users/11111111-2222-3333-4444-555555555555/roles",
+        json={"role_definition_ids": ["fe930be7-5e62-47db-91af-98c3a49a38b1"]},
+    )
+    assert role_mut.status_code == 400
+    assert "最小权限安全模式" in role_mut.json()["detail"]
+    assert "RoleManagement.ReadWrite.Directory" in role_mut.json()["detail"]
+
+    # 5. Legacy high-privilege permissions remain backwards-compatible as full_admin
+    fake_full_token = _make_fake_jwt(
+        [
+            "User.ReadWrite.All",
+            "Directory.ReadWrite.All",
+            "RoleManagement.ReadWrite.Directory",
+            "Organization.Read.All",
+            "Domain.Read.All",
+        ]
+    )
+
+    async def fake_get_full_token(creds, force_refresh=False):
+        graph_client._token_cache[graph_client._cache_key(creds)] = (fake_full_token, time.monotonic() + 3600)
+        return fake_full_token
+
+    monkeypatch.setattr(graph_client, "get_access_token", fake_get_full_token)
+    full_perm = auth_client.post(f"/api/orgs/{org_id}/check-permissions").json()
+    assert full_perm["fully_authorized"] is True
+    assert full_perm["privilege_mode"] == "full_admin"
+    assert full_perm["can_manage_roles"] is True
+    delete_restore_item = next(p for p in full_perm["app_permissions"] if p["name"] == "User.DeleteRestore.All")
+    assert delete_restore_item["granted"] is True
+    assert delete_restore_item["matched_permission"] == "Directory.ReadWrite.All"
+
+
+def test_gentle_rate_mode_defaults_live_update_and_cancel_aware_pacing(auth_client, create_sample_org, monkeypatch):
+    # 1. Verify gentle defaults in system settings
+    s_res = auth_client.get("/api/settings")
+    assert s_res.status_code == 200
+    settings_map = s_res.json()
+    assert settings_map["default_concurrency"] == "2"
+    assert settings_map["default_task_delay_ms"] == "600"
+
+    # 2. Bounds validation on default_task_delay_ms (0..15000)
+    assert (
+        auth_client.put("/api/settings", json={"settings": {"default_task_delay_ms": "20000"}}).status_code == 400
+    )
+    assert (
+        auth_client.put("/api/settings", json={"settings": {"default_task_delay_ms": "-10"}}).status_code == 400
+    )
+    assert (
+        auth_client.put("/api/settings", json={"settings": {"default_task_delay_ms": "750"}}).status_code == 200
+    )
+
+    # 3. Create pending batch task -> defaults to concurrency=2 and supports live interval updates
+    org = create_sample_org(name="Paced Dev Org")
+    t_res = auth_client.post(
+        "/api/tasks",
+        json={
+            "name": "Gentle Enable Task",
+            "org_id": org["id"],
+            "task_type": "batch_status",
+            "config": {"account_enabled": True, "request_interval_ms": 120},
+            "upn_text": "u1@dev.example.com\nu2@dev.example.com\nu3@dev.example.com",
+            "auto_start": False,
+        },
+    )
+    assert t_res.status_code == 200, t_res.text
+    task_obj = t_res.json()
+    assert task_obj["concurrency"] == 2
+    assert task_obj["request_interval_ms"] == 120
+    assert task_obj["config"]["request_interval_ms"] == 120
+
+    upd_res = auth_client.put(
+        f"/api/tasks/{task_obj['id']}",
+        json={"concurrency": 1, "request_interval_ms": 110},
+    )
+    assert upd_res.status_code == 200, upd_res.text
+    assert upd_res.json()["concurrency"] == 1
+    assert upd_res.json()["request_interval_ms"] == 110
+
+    # 4. Run the 3-item task with concurrency=1 and request_interval_ms=110 -> verify gentle pacing sleep occurs
+    async def fake_request(creds, method, endpoint, **kwargs):
+        return {}
+
+    monkeypatch.setattr(graph_client, "request", fake_request)
+
+    t0 = time.monotonic()
+    start_res = auth_client.post(f"/api/tasks/{task_obj['id']}/start")
+    assert start_res.status_code == 200
+
+    # Poll task completion inside TestClient
+    final_task: Dict[str, Any] = {}
+    for _ in range(60):
+        final_task = auth_client.get(f"/api/tasks/{task_obj['id']}").json()
+        if final_task["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(0.03)
+
+    elapsed = time.monotonic() - t0
+    assert final_task["status"] == "completed"
+    assert final_task["success_count"] == 3
+    # 2 inter-item sleeps at 110ms * (1 - 0.30 min jitter) = >= ~0.14s minimum
+    assert elapsed >= 0.14
+
+    # 5. Verify _paced_sleep wakes up immediately when cancel_event is triggered
+    async def _check_cancel_wakeup() -> float:
+        ev = asyncio.Event()
+        t_start = time.monotonic()
+
+        async def _trigger():
+            await asyncio.sleep(0.03)
+            ev.set()
+
+        asyncio.create_task(_trigger())
+        await task_engine._paced_sleep(ev, 5000)
+        return time.monotonic() - t_start
+
+    wake_elapsed = asyncio.run(_check_cancel_wakeup())
+    assert wake_elapsed < 0.3

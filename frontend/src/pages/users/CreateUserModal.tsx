@@ -30,6 +30,7 @@ export function CreateUserModal({
   defaultDomain,
   skus,
   allRoles,
+  canManageRoles = true,
   ensureAllRoles,
   onClose,
   onCreated,
@@ -41,6 +42,7 @@ export function CreateUserModal({
   defaultDomain: string
   skus: SkuInfo[]
   allRoles: RoleSummary[]
+  canManageRoles?: boolean
   ensureAllRoles: () => void
   onClose: () => void
   onCreated: (created?: {
@@ -76,9 +78,9 @@ export function CreateUserModal({
   const [form, setForm] = useState(makeInitial)
 
   useEffect(() => {
-    if (open) ensureAllRoles()
+    if (open && canManageRoles) ensureAllRoles()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open])
+  }, [open, canManageRoles])
 
   useEffect(() => {
     if (!result || !reveal) return
@@ -367,12 +369,12 @@ export function CreateUserModal({
           </div>
 
           <CollapsibleSection
-            title="更多选项与角色"
-            onExpand={ensureAllRoles}
+            title={canManageRoles ? '更多选项与角色' : '更多选项'}
+            onExpand={canManageRoles ? ensureAllRoles : undefined}
             summary={[
               form.force_change_password ? '首次登录改密' : '不强制改密',
               form.usage_location ? `地区 ${form.usage_location}` : '自动地区',
-              form.role_definition_ids.length ? `${form.role_definition_ids.length} 个角色` : '',
+              canManageRoles && form.role_definition_ids.length ? `${form.role_definition_ids.length} 个角色` : '',
             ]
               .filter(Boolean)
               .join(' · ')}
@@ -399,48 +401,54 @@ export function CreateUserModal({
               onChange={(e) => setForm({ ...form, force_change_password: e.target.checked })}
               label="首次登录须修改密码"
             />
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-xs font-medium text-slate-700 shrink-0 whitespace-nowrap">
-                  目录角色 {form.role_definition_ids.length > 0 && `(${form.role_definition_ids.length})`}
-                </span>
-                {allRoles.length > 6 && (
-                  <Input
-                    value={roleSearch}
-                    onChange={(e) => setRoleSearch(e.target.value)}
-                    placeholder="搜索角色…"
-                    className="h-8 w-44 text-xs"
-                  />
+            {canManageRoles ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-medium text-slate-700 shrink-0 whitespace-nowrap">
+                    目录角色 {form.role_definition_ids.length > 0 && `(${form.role_definition_ids.length})`}
+                  </span>
+                  {allRoles.length > 6 && (
+                    <Input
+                      value={roleSearch}
+                      onChange={(e) => setRoleSearch(e.target.value)}
+                      placeholder="搜索角色…"
+                      className="h-8 w-44 text-xs"
+                    />
+                  )}
+                </div>
+                {allRoles.length === 0 ? (
+                  <div className="border border-dashed border-slate-200 rounded-lg py-3 text-center text-xs text-slate-400">
+                    正在读取目录角色…
+                  </div>
+                ) : (
+                  <div className="max-h-36 overflow-y-auto border border-slate-200 rounded-lg grid grid-cols-1 sm:grid-cols-2 p-1.5 gap-0.5 scrollbar-thin">
+                    {filteredRoles.map((r) => (
+                      <label
+                        key={r.id}
+                        className="flex items-center gap-2 px-2 py-1.5 text-xs rounded hover:bg-slate-50 cursor-pointer min-w-0"
+                      >
+                        <Checkbox
+                          checked={form.role_definition_ids.includes(r.id)}
+                          onChange={(e) =>
+                            setForm((prev) => ({
+                              ...prev,
+                              role_definition_ids: e.target.checked
+                                ? [...prev.role_definition_ids, r.id]
+                                : prev.role_definition_ids.filter((id) => id !== r.id),
+                            }))
+                          }
+                        />
+                        <span className="truncate">{r.display_name}</span>
+                      </label>
+                    ))}
+                  </div>
                 )}
               </div>
-              {allRoles.length === 0 ? (
-                <div className="border border-dashed border-slate-200 rounded-lg py-3 text-center text-xs text-slate-400">
-                  正在读取目录角色…
-                </div>
-              ) : (
-                <div className="max-h-36 overflow-y-auto border border-slate-200 rounded-lg grid grid-cols-1 sm:grid-cols-2 p-1.5 gap-0.5 scrollbar-thin">
-                  {filteredRoles.map((r) => (
-                    <label
-                      key={r.id}
-                      className="flex items-center gap-2 px-2 py-1.5 text-xs rounded hover:bg-slate-50 cursor-pointer min-w-0"
-                    >
-                      <Checkbox
-                        checked={form.role_definition_ids.includes(r.id)}
-                        onChange={(e) =>
-                          setForm((prev) => ({
-                            ...prev,
-                            role_definition_ids: e.target.checked
-                              ? [...prev.role_definition_ids, r.id]
-                              : prev.role_definition_ids.filter((id) => id !== r.id),
-                          }))
-                        }
-                      />
-                      <span className="truncate">{r.display_name}</span>
-                    </label>
-                  ))}
-                </div>
-              )}
-            </div>
+            ) : (
+              <div className="text-xs text-emerald-800 bg-emerald-50/70 border border-emerald-200 rounded-lg px-3 py-2">
+                当前组织处于<strong>最小权限安全模式</strong>，新建用户默认为普通成员，如需分配管理员角色请在微软 Entra 管理中心操作。
+              </div>
+            )}
           </CollapsibleSection>
         </form>
       )}

@@ -91,7 +91,8 @@ export function SettingsPage() {
     license_expiry_warning_days: '30',
     secret_expiry_warning_days: '30',
     credential_retention_hours: '72',
-    default_concurrency: '8',
+    default_concurrency: '2',
+    default_task_delay_ms: '600',
     timezone: 'Asia/Shanghai',
   })
   const [saved, setSaved] = useState<Record<string, string> | null>(null)
@@ -464,7 +465,7 @@ export function SettingsPage() {
                       onChange={(e) => setSysSettings({ ...sysSettings, license_expiry_warning_days: e.target.value })}
                     />
                   </Field>
-                  <Field label="应用密钥到期提前预警（天）" hint="Entra 客户端密钥到期前提醒">
+                  <Field label="应用密钥/证书到期预警（天）" hint="Entra 客户端密钥或证书到期前提醒">
                     <Input
                       type="number" required
                       min={0}
@@ -473,13 +474,23 @@ export function SettingsPage() {
                       onChange={(e) => setSysSettings({ ...sysSettings, secret_expiry_warning_days: e.target.value })}
                     />
                   </Field>
-                  <Field label="默认批量并发数（1-20）" hint="新建批量任务的初始线程数">
+                  <Field label="默认批量并发数（1-20）" hint="开发版/教育版建议保持 1-3 的温和并发">
                     <Input
                       type="number" required
                       min={1}
                       max={20}
-                      value={sysSettings.default_concurrency ?? '8'}
+                      value={sysSettings.default_concurrency ?? '2'}
                       onChange={(e) => setSysSettings({ ...sysSettings, default_concurrency: e.target.value })}
+                    />
+                  </Field>
+                  <Field label="默认单步操作间隔（毫秒）" hint="附带 ±30% 随机抖动错峰，开发版/教育版推荐 500-1500ms">
+                    <Input
+                      type="number" required
+                      min={0}
+                      max={15000}
+                      step={100}
+                      value={sysSettings.default_task_delay_ms ?? '600'}
+                      onChange={(e) => setSysSettings({ ...sysSettings, default_task_delay_ms: e.target.value })}
                     />
                   </Field>
                   <Field label="任务账密留存时长（小时）" hint="超时自动擦除加密密码，0 为不自动擦除">

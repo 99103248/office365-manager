@@ -3,8 +3,10 @@ import base64
 import csv
 import io
 import json
+import random
 import time
 import uuid
+import weakref
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,6 +18,7 @@ from app.core.security import (
     encode_graph_ref,
     odata_quote,
     sanitize_spreadsheet_cell,
+    validate_and_parse_certificate_pair,
     validate_tenant_or_client_id,
 )
 from app.db.database import db_session
@@ -59,7 +62,7 @@ def get_secret_warning_days(db: Session) -> int:
 
 
 def serialize_org(org: Organization, secret_warn_days: int = 30) -> Dict[str, Any]:
-    """Serialize an organization without ever exposing client_secret."""
+    """Serialize an organization without ever exposing client_secret or cert_private_key."""
     perm_missing: List[str] = []
     if org.perm_missing_json:
         try:
@@ -80,6 +83,10 @@ def serialize_org(org: Organization, secret_warn_days: int = 30) -> Dict[str, An
         secret_expired = secret_days_remaining < 0
         secret_expiring_soon = secret_days_remaining <= secret_warn_days
 
+    auth_type = (org.auth_type or "secret").strip().lower()
+    if auth_type not in ("secret", "certificate"):
+        auth_type = "secret"
+
     return {
         "id": org.id,
         "name": org.name,
@@ -87,12 +94,17 @@ def serialize_org(org: Organization, secret_warn_days: int = 30) -> Dict[str, An
         "cloud_env_label": "世纪互联" if org.cloud_env == "china" else "国际版",
         "tenant_id": org.tenant_id,
         "client_id": org.client_id,
+        "auth_type": auth_type,
+        "auth_type_label": "X.509 证书" if auth_type == "certificate" else "客户端密钥",
+        "cert_thumbprint": org.cert_thumbprint,
+        "has_certificate": bool(org.cert_pem and org.cert_private_key_enc),
         "notes": org.notes or "",
         "api_status": org.api_status,
         "api_last_error": org.api_last_error,
         "api_latency_ms": org.api_latency_ms,
         "api_checked_at": to_utc_iso(org.api_checked_at),
         "perm_status": org.perm_status,
+        "privilege_mode": org.privilege_mode,
         "perm_missing": perm_missing,
         "perm_checked_at": to_utc_iso(org.perm_checked_at),
         "secret_expires_at": to_utc_iso(org.secret_expires_at),
@@ -107,20 +119,36 @@ def serialize_org(org: Organization, secret_warn_days: int = 30) -> Dict[str, An
 
 
 def get_org_credentials(org_id: str) -> Tuple[GraphCredentials, str]:
-    """Load and decrypt organization credentials in a short-lived DB session."""
+    """Load and decrypt organization credentials (secret or X.509 certificate) in a short-lived DB session."""
     with db_session() as db:
         org = db.get(Organization, org_id)
         if not org:
             raise ValueError("未找到指定组织")
-        secret = cipher.decrypt(org.client_secret_enc)
+        auth_type = (org.auth_type or "secret").strip().lower()
+        secret = cipher.decrypt(org.client_secret_enc) if org.client_secret_enc else ""
+        cert_key = cipher.decrypt(org.cert_private_key_enc) if org.cert_private_key_enc else None
         creds = GraphCredentials(
             org_id=org.id,
             cloud_env=org.cloud_env,
             tenant_id=org.tenant_id,
             client_id=org.client_id,
             client_secret=secret,
+            auth_type="certificate" if auth_type == "certificate" else "secret",
+            cert_pem=org.cert_pem,
+            cert_private_key=cert_key,
+            cert_thumbprint=org.cert_thumbprint,
         )
         return creds, org.name
+
+
+def get_org_certificate_pem(db: Session, org_id: str) -> Tuple[str, str, str]:
+    """Return (org_name, thumbprint, public_cert_pem) for public .cer download without exposing private key."""
+    org = db.get(Organization, org_id)
+    if not org:
+        raise LookupError("未找到指定组织")
+    if not org.cert_pem:
+        raise ValueError("该组织尚未配置 X.509 公钥证书")
+    return org.name, (org.cert_thumbprint or "cert"), org.cert_pem
 
 
 def get_alert_settings(db: Session) -> Dict[str, int]:
@@ -153,18 +181,24 @@ def create_organization(
     cloud_env: str,
     tenant_id: str,
     client_id: str,
-    client_secret: str,
+    client_secret: Optional[str] = None,
     notes: str = "",
     secret_expires_at: Optional[str] = None,
+    auth_type: str = "secret",
+    cert_pem: Optional[str] = None,
+    cert_private_key: Optional[str] = None,
 ) -> Organization:
     name = name.strip()
     tenant_id = (tenant_id or "").strip()
     client_id = (client_id or "").strip()
     cloud_env = (cloud_env or "global").strip().lower()
+    mode = (auth_type or "secret").strip().lower()
     if cloud_env not in ("global", "china"):
         raise ValueError("cloud_env 仅支持 global 或 china")
-    if not all([name, tenant_id, client_id, client_secret]):
-        raise ValueError("组织名称、Tenant ID、Client ID 和 Client Secret 均为必填")
+    if mode not in ("secret", "certificate"):
+        raise ValueError("auth_type 仅支持 secret 或 certificate")
+    if not all([name, tenant_id, client_id]):
+        raise ValueError("组织名称、Tenant ID 和 Client ID 均为必填")
     tenant_id = validate_tenant_or_client_id(tenant_id, "Tenant ID")
     client_id = validate_tenant_or_client_id(client_id, "Client ID")
 
@@ -172,7 +206,23 @@ def create_organization(
     if secret_expires_at and secret_expires_at.strip():
         exp_dt = _parse_iso_dt(secret_expires_at)
         if exp_dt is None:
-            raise ValueError("密钥到期日期格式无效，请使用 YYYY-MM-DD")
+            raise ValueError("凭证到期日期格式无效，请使用 YYYY-MM-DD")
+
+    norm_cert: Optional[str] = None
+    norm_key_enc: Optional[str] = None
+    thumbprint: Optional[str] = None
+    secret_clean = (client_secret or "").strip()
+
+    if mode == "certificate":
+        norm_cert, norm_key, thumbprint, cert_exp_dt = validate_and_parse_certificate_pair(
+            cert_pem or "", cert_private_key or ""
+        )
+        norm_key_enc = cipher.encrypt(norm_key)
+        if exp_dt is None:
+            exp_dt = cert_exp_dt
+    else:
+        if not secret_clean:
+            raise ValueError("组织名称、Tenant ID、Client ID 和 Client Secret 均为必填")
 
     existing = db.scalar(select(Organization).where(Organization.name == name))
     if existing:
@@ -184,7 +234,11 @@ def create_organization(
         cloud_env=cloud_env,
         tenant_id=tenant_id,
         client_id=client_id,
-        client_secret_enc=cipher.encrypt(client_secret),
+        auth_type=mode,
+        client_secret_enc=cipher.encrypt(secret_clean),
+        cert_pem=norm_cert,
+        cert_private_key_enc=norm_key_enc,
+        cert_thumbprint=thumbprint,
         notes=notes.strip() if notes else "",
         api_status="untested",
         secret_expires_at=exp_dt,
@@ -205,6 +259,9 @@ def update_organization(
     client_secret: Optional[str] = None,
     notes: Optional[str] = None,
     secret_expires_at: Optional[str] = None,
+    auth_type: Optional[str] = None,
+    cert_pem: Optional[str] = None,
+    cert_private_key: Optional[str] = None,
 ) -> Organization:
     org = db.get(Organization, org_id)
     if not org:
@@ -237,19 +294,52 @@ def update_organization(
         if clean_cid != org.client_id:
             org.client_id = clean_cid
             creds_changed = True
-    if client_secret is not None and client_secret.strip():
-        org.client_secret_enc = cipher.encrypt(client_secret.strip())
+
+    target_mode = (auth_type or org.auth_type or "secret").strip().lower()
+    if target_mode not in ("secret", "certificate"):
+        raise ValueError("auth_type 仅支持 secret 或 certificate")
+    if target_mode != (org.auth_type or "secret"):
+        org.auth_type = target_mode
         creds_changed = True
-    if notes is not None:
-        org.notes = notes.strip()
+
+    explicit_exp_provided = False
     if secret_expires_at is not None:
         if not secret_expires_at.strip():
             org.secret_expires_at = None
         else:
             exp_dt = _parse_iso_dt(secret_expires_at)
             if exp_dt is None:
-                raise ValueError("密钥到期日期格式无效，请使用 YYYY-MM-DD")
+                raise ValueError("凭证到期日期格式无效，请使用 YYYY-MM-DD")
             org.secret_expires_at = exp_dt
+            explicit_exp_provided = True
+
+    if target_mode == "certificate":
+        has_new_cert = bool((cert_pem and cert_pem.strip()) or (cert_private_key and cert_private_key.strip()))
+        if has_new_cert:
+            eff_cert = (cert_pem or "").strip() or (org.cert_pem or "")
+            eff_key = (cert_private_key or "").strip()
+            norm_cert, norm_key, thumbprint, cert_exp_dt = validate_and_parse_certificate_pair(eff_cert, eff_key)
+            org.cert_pem = norm_cert
+            org.cert_private_key_enc = cipher.encrypt(norm_key)
+            org.cert_thumbprint = thumbprint
+            if not explicit_exp_provided:
+                org.secret_expires_at = cert_exp_dt
+            creds_changed = True
+        elif not org.cert_pem or not org.cert_private_key_enc:
+            raise ValueError("切换为 X.509 证书认证时，请先生成或粘贴公钥证书与私钥")
+        if client_secret is not None and client_secret.strip():
+            org.client_secret_enc = cipher.encrypt(client_secret.strip())
+    else:
+        if client_secret is not None and client_secret.strip():
+            org.client_secret_enc = cipher.encrypt(client_secret.strip())
+            creds_changed = True
+        else:
+            existing_sec = cipher.decrypt(org.client_secret_enc) if org.client_secret_enc else ""
+            if not existing_sec:
+                raise ValueError("切换为客户端密钥认证时，请填写有效的 Client Secret")
+
+    if notes is not None:
+        org.notes = notes.strip()
 
     if creds_changed:
         check_org_tasks(db, org_id)
@@ -258,6 +348,7 @@ def update_organization(
         org.api_latency_ms = None
         org.api_checked_at = None
         org.perm_status = None
+        org.privilege_mode = None
         org.perm_missing_json = None
         org.perm_checked_at = None
         graph_client.invalidate_org_token(org.id)
@@ -331,25 +422,61 @@ async def test_credentials(
     client_id: str,
     client_secret: Optional[str] = None,
     org_id: Optional[str] = None,
+    auth_type: str = "secret",
+    cert_pem: Optional[str] = None,
+    cert_private_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     env = (cloud_env or "global").strip().lower()
     if env not in ("global", "china"):
         raise ValueError("cloud_env 仅支持 global 或 china")
+    mode = (auth_type or "secret").strip().lower()
+    if mode not in ("secret", "certificate"):
+        raise ValueError("auth_type 仅支持 secret 或 certificate")
     tid = (tenant_id or "").strip()
     cid = (client_id or "").strip()
     secret = (client_secret or "").strip()
+    raw_cert = (cert_pem or "").strip()
+    raw_key = (cert_private_key or "").strip()
+    thumbprint: Optional[str] = None
+
     if not tid or tid.lower() == "none" or not cid:
         raise ValueError("Tenant ID 和 Client ID 为必填")
     tid = validate_tenant_or_client_id(tid, "Tenant ID")
     cid = validate_tenant_or_client_id(cid, "Client ID")
-    if not secret:
-        if not org_id:
-            raise ValueError("Client Secret 为必填")
-        with db_session() as db:
-            org = db.get(Organization, org_id)
-            if not org:
-                raise LookupError("未找到指定组织")
-            secret = cipher.decrypt(org.client_secret_enc)
+
+    if mode == "certificate":
+        if raw_cert or raw_key:
+            if not raw_cert and org_id:
+                with db_session() as db:
+                    org = db.get(Organization, org_id)
+                    if not org:
+                        raise LookupError("未找到指定组织")
+                    raw_cert = org.cert_pem or ""
+            norm_cert, norm_key, thumbprint, _ = validate_and_parse_certificate_pair(raw_cert, raw_key)
+            raw_cert, raw_key = norm_cert, norm_key
+        else:
+            if not org_id:
+                raise ValueError("请提供 X.509 证书与对应的私钥")
+            with db_session() as db:
+                org = db.get(Organization, org_id)
+                if not org:
+                    raise LookupError("未找到指定组织")
+                if not org.cert_pem or not org.cert_private_key_enc:
+                    raise ValueError("该组织尚未保存 X.509 证书与私钥")
+                raw_cert = org.cert_pem
+                raw_key = cipher.decrypt(org.cert_private_key_enc)
+                thumbprint = org.cert_thumbprint
+    else:
+        if not secret:
+            if not org_id:
+                raise ValueError("Client Secret 为必填")
+            with db_session() as db:
+                org = db.get(Organization, org_id)
+                if not org:
+                    raise LookupError("未找到指定组织")
+                secret = cipher.decrypt(org.client_secret_enc) if org.client_secret_enc else ""
+            if not secret:
+                raise ValueError("Client Secret 为必填")
 
     probe_id = f"probe:{uuid.uuid4()}"
     creds = GraphCredentials(
@@ -358,6 +485,10 @@ async def test_credentials(
         tenant_id=tid,
         client_id=cid,
         client_secret=secret,
+        auth_type=mode,
+        cert_pem=raw_cert or None,
+        cert_private_key=raw_key or None,
+        cert_thumbprint=thumbprint,
     )
     start = time.monotonic()
     try:
@@ -372,42 +503,77 @@ async def test_credentials(
 
 
 async def test_all_organizations() -> Dict[str, Any]:
+    """Check all organizations using gentle low-concurrency staggered scheduling (safe for Dev/EDU tenants)."""
     with db_session() as db:
         org_ids = list(db.scalars(select(Organization.id)).all())
 
     if not org_ids:
         return {"total": 0, "ok": 0, "error": 0, "results": []}
 
-    sem = asyncio.Semaphore(10)
+    sem = asyncio.Semaphore(2)
+    apply_stagger = len(org_ids) > 2
 
-    async def _run_one(oid: str) -> Dict[str, Any]:
+    async def _run_one(idx: int, oid: str) -> Dict[str, Any]:
         async with sem:
+            if apply_stagger and idx > 0:
+                await asyncio.sleep(random.uniform(0.15, 0.35))
             return await test_organization(oid)
 
-    results = await asyncio.gather(*[_run_one(oid) for oid in org_ids], return_exceptions=False)
+    results = await asyncio.gather(*[_run_one(idx, oid) for idx, oid in enumerate(org_ids)], return_exceptions=False)
     ok_count = sum(1 for r in results if r["api_status"] == "ok")
     err_count = sum(1 for r in results if r["api_status"] != "ok")
     return {"total": len(results), "ok": ok_count, "error": err_count, "results": results}
 
 
 REQUIRED_GRAPH_APP_PERMISSIONS: List[Dict[str, Any]] = [
-    {"name": "User.ReadWrite.All", "label": "用户读写（增删改/启停/许可）", "required": True},
-    {"name": "Directory.ReadWrite.All", "label": "目录与回收站读写", "required": True},
-    {"name": "RoleManagement.ReadWrite.Directory", "label": "目录角色读写与管理员保护", "required": True},
-    {"name": "Organization.Read.All", "label": "租户信息与国家代码读取", "required": True},
-    {"name": "Domain.Read.All", "label": "已验证域名读取", "required": True},
+    {
+        "name": "User.ReadWrite.All",
+        "label": "用户与许可证读写（增删改/启停/分许可）",
+        "required": True,
+        "satisfied_by": ("User.ReadWrite.All",),
+    },
+    {
+        "name": "User.DeleteRestore.All",
+        "label": "用户回收站恢复与彻底删除（兼容 Directory.ReadWrite.All）",
+        "required": True,
+        "satisfied_by": ("User.DeleteRestore.All", "Directory.ReadWrite.All"),
+    },
+    {
+        "name": "Directory.Read.All",
+        "label": "目录与群组成员只读（最小权限推荐，兼容 Directory.ReadWrite.All）",
+        "required": True,
+        "satisfied_by": ("Directory.Read.All", "Directory.ReadWrite.All"),
+    },
+    {
+        "name": "RoleManagement.Read.Directory",
+        "label": "目录角色只读与管理员防误删保护（最小权限推荐，兼容 ReadWrite）",
+        "required": True,
+        "satisfied_by": ("RoleManagement.Read.Directory", "RoleManagement.ReadWrite.Directory"),
+    },
+    {
+        "name": "Organization.Read.All",
+        "label": "租户信息与订阅配额读取",
+        "required": True,
+        "satisfied_by": ("Organization.Read.All",),
+    },
+    {
+        "name": "Domain.Read.All",
+        "label": "已验证域名读取",
+        "required": True,
+        "satisfied_by": ("Domain.Read.All", "Domain.ReadWrite.All"),
+    },
 ]
 
 REQUIRED_DIRECTORY_ROLES: List[Dict[str, Any]] = [
     {
         "name": "User Administrator",
-        "label": "用户管理员（应用级重置密码必填）",
+        "label": "用户管理员（应用级重置普通用户密码必填，无法篡改全局管理员）",
         "required": True,
         "satisfied_by": ("User Administrator", "Global Administrator", "Password Administrator"),
     },
     {
         "name": "Privileged Role Administrator",
-        "label": "特权角色管理员（管理角色推荐）",
+        "label": "特权角色管理员（最小权限模式无需分配；仅面板内任免角色需要）",
         "required": False,
         "satisfied_by": ("Privileged Role Administrator", "Global Administrator"),
     },
@@ -429,22 +595,66 @@ def _decode_jwt_claims(token: str) -> Dict[str, Any]:
         return {}
 
 
+def can_org_manage_roles(org_id: str, creds: Optional[GraphCredentials] = None) -> bool:
+    """Zero-network-cost check of whether the organization's app registration holds role-assignment write permission."""
+    try:
+        eff_creds = creds or get_org_credentials(org_id)[0]
+        cached_token = graph_client.peek_cached_token(eff_creds)
+        if cached_token:
+            claims = _decode_jwt_claims(cached_token)
+            raw_roles = claims.get("roles")
+            if isinstance(raw_roles, list) and raw_roles:
+                role_set = {str(r).strip() for r in raw_roles if str(r).strip()}
+                return "RoleManagement.ReadWrite.Directory" in role_set
+    except Exception:
+        pass
+
+    with db_session() as db:
+        org = db.get(Organization, org_id)
+        if org and org.privilege_mode == "least_privilege":
+            return False
+    return True
+
+
 async def _probe_app_secret_expiry(creds: GraphCredentials) -> Optional[datetime]:
-    """Best-effort lookup of the Entra Application's nearest future/active passwordCredential expiry."""
+    """Best-effort lookup of the Entra Application's nearest future/active secret or certificate expiry."""
     try:
         safe_cid = odata_quote(creds.client_id, "Client ID")
         resp = await graph_client.request(
             creds,
             "GET",
             "/applications",
-            params={"$filter": f"appId eq {safe_cid}", "$select": "id,passwordCredentials"},
+            params={"$filter": f"appId eq {safe_cid}", "$select": "id,passwordCredentials,keyCredentials"},
         )
         vals = resp.get("value") if isinstance(resp, dict) else None
         if not isinstance(vals, list) or not vals:
             return None
-        creds_list = vals[0].get("passwordCredentials")
+
+        is_cert = (creds.auth_type or "secret").strip().lower() == "certificate"
+        creds_list = vals[0].get("keyCredentials" if is_cert else "passwordCredentials")
         if not isinstance(creds_list, list) or not creds_list:
             return None
+
+        if is_cert and creds.cert_thumbprint:
+            want_hex = creds.cert_thumbprint.strip().upper()
+            matched_dts: List[datetime] = []
+            for item in creds_list:
+                if not isinstance(item, dict):
+                    continue
+                kid_b64 = str(item.get("customKeyIdentifier") or "").strip()
+                if kid_b64:
+                    try:
+                        pad = "=" * (-len(kid_b64) % 4)
+                        kid_hex = base64.b64decode(kid_b64 + pad).hex().upper()
+                        if kid_hex == want_hex:
+                            dt = _parse_iso_dt(item.get("endDateTime"))
+                            if dt is not None:
+                                matched_dts.append(dt)
+                    except Exception:
+                        pass
+            if matched_dts:
+                return max(matched_dts)
+
         parsed = [_parse_iso_dt(c.get("endDateTime")) for c in creds_list if isinstance(c, dict)]
         valid_dts = [d for d in parsed if d is not None]
         if not valid_dts:
@@ -457,7 +667,7 @@ async def _probe_app_secret_expiry(creds: GraphCredentials) -> Optional[datetime
 
 
 async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
-    """Verify Graph connectivity, granted app permissions (JWT roles), Entra directory roles, and secret expiry."""
+    """Verify Graph connectivity, granted app permissions (least-privilege vs full), directory roles, and credential expiry."""
     creds, org_name = get_org_credentials(org_id)
     start = time.monotonic()
     api_status = "error"
@@ -533,15 +743,19 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
         err_msg = str(exc)
 
     granted_app_set = set(granted_app_perms)
-    app_permissions = [
-        {
-            "name": p["name"],
-            "label": p["label"],
-            "required": bool(p["required"]),
-            "granted": p["name"] in granted_app_set,
-        }
-        for p in REQUIRED_GRAPH_APP_PERMISSIONS
-    ]
+    app_permissions = []
+    for p in REQUIRED_GRAPH_APP_PERMISSIONS:
+        satisfied_by = tuple(p.get("satisfied_by") or (p["name"],))
+        matched_perm = next((cand for cand in satisfied_by if cand in granted_app_set), None)
+        app_permissions.append(
+            {
+                "name": p["name"],
+                "label": p["label"],
+                "required": bool(p["required"]),
+                "granted": bool(matched_perm),
+                "matched_permission": matched_perm,
+            }
+        )
 
     granted_dir_set = set(granted_dir_roles)
     directory_roles = []
@@ -573,6 +787,22 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
     fully_authorized = api_status == "ok" and not missing_required and not dir_roles_unknown
     status_key = "error" if api_status != "ok" else ("full" if fully_authorized else "partial")
 
+    can_manage_roles = "RoleManagement.ReadWrite.Directory" in granted_app_set
+    has_high_privilege = (
+        ("RoleManagement.ReadWrite.Directory" in granted_app_set)
+        or ("Directory.ReadWrite.All" in granted_app_set)
+        or ("Privileged Role Administrator" in granted_dir_set)
+        or ("Global Administrator" in granted_dir_set)
+    )
+    if api_status != "ok":
+        privilege_mode = "error"
+    elif not fully_authorized:
+        privilege_mode = "partial"
+    elif not has_high_privilege:
+        privilege_mode = "least_privilege"
+    else:
+        privilege_mode = "full_admin"
+
     now = utcnow()
     with db_session() as db:
         warn_days = get_secret_warning_days(db)
@@ -583,6 +813,7 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
             org.api_latency_ms = latency_ms
             org.api_checked_at = now
             org.perm_status = status_key
+            org.privilege_mode = privilege_mode
             org.perm_missing_json = json.dumps(missing_required, ensure_ascii=False)
             org.perm_checked_at = now
             if detected_secret_exp is not None:
@@ -598,6 +829,8 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
         "organization": org_serialized,
         "ok": api_status == "ok",
         "status": status_key,
+        "privilege_mode": privilege_mode,
+        "can_manage_roles": bool(can_manage_roles),
         "fully_authorized": fully_authorized,
         "latency_ms": latency_ms,
         "error": err_msg,
@@ -609,32 +842,51 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
         "directory_roles_error": dir_roles_error,
         "missing_required": missing_required,
         "missing_recommended": missing_recommended,
-        "secret_expires_at": to_utc_iso(detected_secret_exp) if detected_secret_exp else (org_serialized or {}).get("secret_expires_at"),
+        "secret_expires_at": to_utc_iso(detected_secret_exp)
+        if detected_secret_exp
+        else (org_serialized or {}).get("secret_expires_at"),
         "checked_at": to_utc_iso(now),
     }
 
 
 async def check_all_organizations_permissions() -> Dict[str, Any]:
+    """Check permissions across all organizations with gentle staggered concurrency (Semaphore 2)."""
     with db_session() as db:
         org_ids = list(db.scalars(select(Organization.id).order_by(Organization.name.asc())).all())
     if not org_ids:
-        return {"total": 0, "ok": 0, "full": 0, "partial": 0, "error": 0, "results": []}
+        return {
+            "total": 0,
+            "ok": 0,
+            "full": 0,
+            "least_privilege": 0,
+            "full_admin": 0,
+            "partial": 0,
+            "error": 0,
+            "results": [],
+        }
 
-    sem = asyncio.Semaphore(8)
+    sem = asyncio.Semaphore(2)
+    apply_stagger = len(org_ids) > 2
 
-    async def _run(oid: str) -> Dict[str, Any]:
+    async def _run(idx: int, oid: str) -> Dict[str, Any]:
         async with sem:
+            if apply_stagger and idx > 0:
+                await asyncio.sleep(random.uniform(0.15, 0.35))
             return await check_organization_permissions(oid)
 
-    results = await asyncio.gather(*[_run(oid) for oid in org_ids], return_exceptions=False)
+    results = await asyncio.gather(*[_run(idx, oid) for idx, oid in enumerate(org_ids)], return_exceptions=False)
     ok_count = sum(1 for r in results if r["ok"])
     full_count = sum(1 for r in results if r["status"] == "full")
+    least_priv_count = sum(1 for r in results if r.get("privilege_mode") == "least_privilege")
+    full_admin_count = sum(1 for r in results if r.get("privilege_mode") == "full_admin")
     partial_count = sum(1 for r in results if r["status"] == "partial")
     err_count = sum(1 for r in results if r["status"] == "error")
     return {
         "total": len(results),
         "ok": ok_count,
         "full": full_count,
+        "least_privilege": least_priv_count,
+        "full_admin": full_admin_count,
         "partial": partial_count,
         "error": err_count,
         "results": results,
@@ -642,7 +894,7 @@ async def check_all_organizations_permissions() -> Dict[str, Any]:
 
 
 def org_csv_template() -> str:
-    return "name,cloud_env,client_id,tenant_id,client_secret,notes,secret_expires_at\n"
+    return "name,cloud_env,client_id,tenant_id,client_secret,notes,secret_expires_at,auth_type,cert_pem,cert_private_key\n"
 
 
 def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -656,15 +908,18 @@ def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str,
         cloud_env = str(rec.get("cloud_env") or "global").strip().lower() or "global"
         client_id = str(rec.get("client_id") or "").strip()
         tenant_id = str(rec.get("tenant_id") or "").strip()
+        auth_type = str(rec.get("auth_type") or "secret").strip().lower() or "secret"
         client_secret = str(rec.get("client_secret") or "").strip()
+        cert_pem = str(rec.get("cert_pem") or "").strip()
+        cert_private_key = str(rec.get("cert_private_key") or "").strip()
         notes = str(rec.get("notes") or "").strip()
         secret_exp_raw = str(rec.get("secret_expires_at") or "").strip()
 
-        if not all([name, client_id, tenant_id, client_secret]):
+        if not all([name, client_id, tenant_id]):
             errors.append(f"{label}缺少必填字段")
             continue
-        if client_secret == "********":
-            errors.append(f"{label}包含脱敏占位密钥 ********，请使用完整密钥备份导入")
+        if auth_type not in ("secret", "certificate"):
+            errors.append(f"{label}认证类型无效，请填 secret 或 certificate")
             continue
         if cloud_env not in ("global", "china"):
             errors.append(f"{label}云环境无效，请填 global 或 china")
@@ -675,11 +930,41 @@ def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str,
         except ValueError as exc:
             errors.append(f"{label} {exc}")
             continue
+
+        norm_cert: Optional[str] = None
+        norm_key_enc: Optional[str] = None
+        thumbprint: Optional[str] = None
+        exp_dt = _parse_iso_dt(secret_exp_raw) if secret_exp_raw else None
+
+        if auth_type == "certificate":
+            if not cert_pem or not cert_private_key:
+                errors.append(f"{label}证书模式缺少 cert_pem 或 cert_private_key")
+                continue
+            if cert_private_key == "********":
+                errors.append(f"{label}包含脱敏占位私钥 ********，请使用完整备份导入")
+                continue
+            try:
+                norm_cert, norm_key, thumbprint, cert_exp_dt = validate_and_parse_certificate_pair(
+                    cert_pem, cert_private_key
+                )
+                norm_key_enc = cipher.encrypt(norm_key)
+                if exp_dt is None:
+                    exp_dt = cert_exp_dt
+            except ValueError as exc:
+                errors.append(f"{label} {exc}")
+                continue
+        else:
+            if not client_secret:
+                errors.append(f"{label}缺少必填字段 client_secret")
+                continue
+            if client_secret == "********":
+                errors.append(f"{label}包含脱敏占位密钥 ********，请使用完整密钥备份导入")
+                continue
+
         if name in existing_names:
             errors.append(f"{label}组织名称「{name}」已存在")
             continue
 
-        exp_dt = _parse_iso_dt(secret_exp_raw) if secret_exp_raw else None
         db.add(
             Organization(
                 id=str(uuid.uuid4()),
@@ -687,7 +972,11 @@ def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str,
                 cloud_env=cloud_env,
                 tenant_id=tenant_id,
                 client_id=client_id,
-                client_secret_enc=cipher.encrypt(client_secret),
+                auth_type=auth_type,
+                client_secret_enc=cipher.encrypt(client_secret if auth_type == "secret" else ""),
+                cert_pem=norm_cert,
+                cert_private_key_enc=norm_key_enc,
+                cert_thumbprint=thumbprint,
                 notes=notes,
                 secret_expires_at=exp_dt,
                 api_status="untested",
@@ -702,7 +991,7 @@ def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str,
 
 
 def import_orgs_csv(db: Session, raw_bytes: bytes) -> Dict[str, Any]:
-    """Import organizations from legacy 4-column CSV or new 6/7-column CSV."""
+    """Import organizations from legacy 4-column CSV or new 7/10-column CSV."""
     try:
         text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -765,9 +1054,28 @@ def export_orgs_csv(db: Session, include_secrets: bool = False) -> str:
     orgs = db.scalars(select(Organization).order_by(Organization.name.asc())).all()
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["name", "cloud_env", "client_id", "tenant_id", "client_secret", "notes", "secret_expires_at"])
+    writer.writerow([
+        "name",
+        "cloud_env",
+        "client_id",
+        "tenant_id",
+        "client_secret",
+        "notes",
+        "secret_expires_at",
+        "auth_type",
+        "cert_pem",
+        "cert_private_key",
+    ])
     for o in orgs:
-        secret = (cipher.decrypt(o.client_secret_enc) if o.client_secret_enc else "") if include_secrets else "********"
+        mode = (o.auth_type or "secret").strip().lower()
+        if mode == "certificate":
+            secret = ""
+            cert_pem = o.cert_pem or ""
+            cert_key = (cipher.decrypt(o.cert_private_key_enc) if o.cert_private_key_enc else "") if include_secrets else "********"
+        else:
+            secret = (cipher.decrypt(o.client_secret_enc) if o.client_secret_enc else "") if include_secrets else "********"
+            cert_pem = ""
+            cert_key = ""
         writer.writerow([
             sanitize_spreadsheet_cell(o.name),
             o.cloud_env,
@@ -776,6 +1084,9 @@ def export_orgs_csv(db: Session, include_secrets: bool = False) -> str:
             secret,
             sanitize_spreadsheet_cell(o.notes or ""),
             to_utc_iso(o.secret_expires_at) or "",
+            mode,
+            cert_pem,
+            cert_key,
         ])
     return "\ufeff" + buf.getvalue()
 
@@ -783,18 +1094,32 @@ def export_orgs_csv(db: Session, include_secrets: bool = False) -> str:
 def export_orgs_json(db: Session, include_secrets: bool = False) -> str:
     """Export organization configuration as JSON (sanitized by default unless include_secrets=True)."""
     orgs = db.scalars(select(Organization).order_by(Organization.name.asc())).all()
-    payload = [
-        {
-            "name": o.name,
-            "cloud_env": o.cloud_env,
-            "client_id": o.client_id,
-            "tenant_id": o.tenant_id,
-            "client_secret": (cipher.decrypt(o.client_secret_enc) if o.client_secret_enc else "") if include_secrets else "********",
-            "notes": o.notes or "",
-            "secret_expires_at": to_utc_iso(o.secret_expires_at),
-        }
-        for o in orgs
-    ]
+    payload = []
+    for o in orgs:
+        mode = (o.auth_type or "secret").strip().lower()
+        if mode == "certificate":
+            secret_val = ""
+            cert_pem_val = o.cert_pem or ""
+            cert_key_val = (cipher.decrypt(o.cert_private_key_enc) if o.cert_private_key_enc else "") if include_secrets else "********"
+        else:
+            secret_val = (cipher.decrypt(o.client_secret_enc) if o.client_secret_enc else "") if include_secrets else "********"
+            cert_pem_val = None
+            cert_key_val = None
+        payload.append(
+            {
+                "name": o.name,
+                "cloud_env": o.cloud_env,
+                "client_id": o.client_id,
+                "tenant_id": o.tenant_id,
+                "auth_type": mode,
+                "client_secret": secret_val,
+                "cert_thumbprint": o.cert_thumbprint,
+                "cert_pem": cert_pem_val,
+                "cert_private_key": cert_key_val,
+                "notes": o.notes or "",
+                "secret_expires_at": to_utc_iso(o.secret_expires_at),
+            }
+        )
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -994,12 +1319,24 @@ async def get_org_skus(org_id: str, force_refresh: bool = False) -> List[Dict[st
 
 
 _SUMMARY_COUNTED_ROLES = {"Global Administrator", "Privileged Role Administrator"}
+_SUMMARY_LOOP_SEMS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_summary_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _SUMMARY_LOOP_SEMS.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        _SUMMARY_LOOP_SEMS[loop] = sem
+    return sem
 
 
 async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[str, Any]:
     cache_key = f"{org_id}:summary"
 
-    async def _load() -> Dict[str, Any]:
+    async def _load_inner() -> Dict[str, Any]:
         creds, org_name = get_org_credentials(org_id)
         start = time.monotonic()
 
@@ -1162,5 +1499,9 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
             "alerts_count": alerts_count,
             "alert_settings": alert_cfg,
         }
+
+    async def _load() -> Dict[str, Any]:
+        async with _get_summary_semaphore():
+            return await _load_inner()
 
     return await get_or_load_async(org_cache, cache_key, 180.0, _load, force_refresh=force_refresh)

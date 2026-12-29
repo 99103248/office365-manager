@@ -15,7 +15,8 @@ DEFAULT_SETTINGS: Dict[str, str] = {
     "license_expiry_warning_days": "30",
     "secret_expiry_warning_days": "30",
     "credential_retention_hours": "72",
-    "default_concurrency": "8",
+    "default_concurrency": "2",
+    "default_task_delay_ms": "600",
     "timezone": settings.timezone,
 }
 
@@ -25,7 +26,12 @@ _SCHEMA_MIGRATIONS: Dict[str, List[Tuple[str, str]]] = {
         ("totp_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
     ],
     "organizations": [
-        ("perm_status", " VARCHAR(16)"),
+        ("auth_type", "VARCHAR(16) NOT NULL DEFAULT 'secret'"),
+        ("cert_pem", "TEXT"),
+        ("cert_private_key_enc", "TEXT"),
+        ("cert_thumbprint", "VARCHAR(64)"),
+        ("perm_status", "VARCHAR(16)"),
+        ("privilege_mode", "VARCHAR(24)"),
         ("perm_missing_json", "TEXT"),
         ("perm_checked_at", "DATETIME"),
         ("secret_expires_at", "DATETIME"),

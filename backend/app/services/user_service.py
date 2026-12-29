@@ -704,10 +704,13 @@ async def global_search_users(query: str, limit_per_org: int = 5) -> List[Dict[s
     if not orgs:
         return []
 
-    sem = asyncio.Semaphore(6)
+    sem = asyncio.Semaphore(2)
+    apply_stagger = len(orgs) > 2
 
-    async def _search_one(oid: str, oname: str, env: str) -> List[Dict[str, Any]]:
+    async def _search_one(idx: int, oid: str, oname: str, env: str) -> List[Dict[str, Any]]:
         async with sem:
+            if apply_stagger and idx > 0:
+                await asyncio.sleep(random.uniform(0.08, 0.2))
             try:
                 page_data = await list_users(oid, search=q, page=1, page_size=10)
                 items = (page_data or {}).get("items") or []
@@ -726,7 +729,7 @@ async def global_search_users(query: str, limit_per_org: int = 5) -> List[Dict[s
             except Exception:
                 return []
 
-    batches = await asyncio.gather(*[_search_one(oid, oname, env) for oid, oname, env in orgs])
+    batches = await asyncio.gather(*[_search_one(idx, oid, oname, env) for idx, (oid, oname, env) in enumerate(orgs)])
     return [hit for batch in batches for hit in batch][:40]
 
 
@@ -1059,12 +1062,27 @@ async def update_user_roles(org_id: str, user_id: str, target_role_ids: List[str
     to_add = list(target_set - current_set)
     to_remove = list(current_set - target_set)
 
-    for rid in to_remove:
-        safe_aid = encode_graph_ref(str(current_map[rid]), "角色分配 ID")
-        await graph_client.request(creds, "DELETE", f"/roleManagement/directory/roleAssignments/{safe_aid}")
+    try:
+        for rid in to_remove:
+            safe_aid = encode_graph_ref(str(current_map[rid]), "角色分配 ID")
+            await graph_client.request(creds, "DELETE", f"/roleManagement/directory/roleAssignments/{safe_aid}")
+    except GraphAPIError as exc:
+        if exc.status_code == 403:
+            raise GraphAPIError(
+                "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
+                status_code=403,
+                error_code=exc.error_code,
+            ) from exc
+        raise
     errs = await assign_roles_with_retry(creds, clean_uid, to_add, attempts=3)
     if errs:
-        raise GraphAPIError("; ".join(errs), status_code=400)
+        joined = "; ".join(errs)
+        if "authorization_requestdenied" in joined.lower() or "insufficient privileges" in joined.lower():
+            raise GraphAPIError(
+                "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
+                status_code=403,
+            )
+        raise GraphAPIError(joined, status_code=400)
     invalidate_org_user_cache(org_id, include_roles=True)
     return {"added": to_add, "removed": to_remove}
 

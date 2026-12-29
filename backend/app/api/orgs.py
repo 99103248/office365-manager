@@ -8,7 +8,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.security import (
+    build_content_disposition,
     cipher,
+    generate_self_signed_certificate,
     get_client_ip,
     get_current_admin,
     login_rate_limiter,
@@ -16,16 +18,18 @@ from app.core.security import (
     verify_totp_code,
 )
 from app.db.database import get_db
-from app.db.models import AdminUser, Organization
+from app.db.models import AdminUser, Organization, to_utc_iso
 from app.services.audit_service import record_audit
 from app.services.graph_client import GraphAPIError
 from app.services.org_service import (
+    can_org_manage_roles,
     check_all_organizations_permissions,
     check_organization_permissions,
     create_organization,
     delete_organization,
     export_orgs_csv,
     export_orgs_json,
+    get_org_certificate_pem,
     get_org_credentials,
     get_org_domains,
     get_org_skus,
@@ -49,7 +53,10 @@ class OrgCreateRequest(BaseModel):
     cloud_env: str = "global"
     tenant_id: str
     client_id: str
-    client_secret: str
+    auth_type: str = "secret"
+    client_secret: Optional[str] = None
+    cert_pem: Optional[str] = None
+    cert_private_key: Optional[str] = None
     notes: str = ""
     secret_expires_at: Optional[str] = None
 
@@ -59,9 +66,17 @@ class OrgUpdateRequest(BaseModel):
     cloud_env: Optional[str] = None
     tenant_id: Optional[str] = None
     client_id: Optional[str] = None
+    auth_type: Optional[str] = None
     client_secret: Optional[str] = None
+    cert_pem: Optional[str] = None
+    cert_private_key: Optional[str] = None
     notes: Optional[str] = None
     secret_expires_at: Optional[str] = None
+
+
+class GenerateCertificateRequest(BaseModel):
+    common_name: str = Field(default="Office365-Manager", max_length=64)
+    validity_days: int = Field(default=365, ge=1, le=1825)
 
 
 class OrgExportRequest(BaseModel):
@@ -75,7 +90,10 @@ class TestCredentialsRequest(BaseModel):
     cloud_env: str = "global"
     tenant_id: str
     client_id: str
+    auth_type: str = "secret"
     client_secret: Optional[str] = None
+    cert_pem: Optional[str] = None
+    cert_private_key: Optional[str] = None
     org_id: Optional[str] = None
 
 
@@ -84,6 +102,33 @@ def list_orgs(admin: str = Depends(get_current_admin), db: Session = Depends(get
     warn_days = get_secret_warning_days(db)
     orgs = db.scalars(select(Organization).order_by(Organization.name.asc())).all()
     return [serialize_org(o, secret_warn_days=warn_days) for o in orgs]
+
+
+@router.post("/generate-certificate")
+def generate_org_certificate(
+    payload: GenerateCertificateRequest,
+    request: Request,
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    cert_bundle = generate_self_signed_certificate(
+        common_name=payload.common_name,
+        validity_days=payload.validity_days,
+    )
+    record_audit(
+        "organization",
+        "生成 X.509 自签名证书密钥对",
+        actor=admin,
+        detail=f"thumbprint={cert_bundle['thumbprint']}, days={payload.validity_days}",
+        ip_address=get_client_ip(request),
+        db=db,
+    )
+    return {
+        "cert_pem": cert_bundle["cert_pem"],
+        "private_key_pem": cert_bundle["private_key_pem"],
+        "thumbprint": cert_bundle["thumbprint"],
+        "expires_at": to_utc_iso(cert_bundle["expires_at"]),
+    }
 
 
 @router.post("")
@@ -103,6 +148,9 @@ def create_org(
             client_secret=payload.client_secret,
             notes=payload.notes,
             secret_expires_at=payload.secret_expires_at,
+            auth_type=payload.auth_type,
+            cert_pem=payload.cert_pem,
+            cert_private_key=payload.cert_private_key,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -113,7 +161,7 @@ def create_org(
         actor=admin,
         org_id=org.id,
         org_name=org.name,
-        detail=f"cloud_env={org.cloud_env}",
+        detail=f"cloud_env={org.cloud_env}, auth_type={org.auth_type}",
         ip_address=get_client_ip(request),
         db=db,
     )
@@ -246,6 +294,9 @@ async def test_org_credentials(
             client_id=payload.client_id,
             client_secret=payload.client_secret,
             org_id=payload.org_id,
+            auth_type=payload.auth_type,
+            cert_pem=payload.cert_pem,
+            cert_private_key=payload.cert_private_key,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -274,10 +325,33 @@ async def check_permissions_all(request: Request, admin: str = Depends(get_curre
         "批量检测组织连接与权限",
         status="success" if res["error"] == 0 and res["partial"] == 0 else "warning",
         actor=admin,
-        detail=f"共 {res['total']} 个，完整 {res['full']}，缺权 {res['partial']}，异常 {res['error']}",
+        detail=(
+            f"共 {res['total']} 个，就绪 {res['full']}（最小权限 {res.get('least_privilege', 0)} / "
+            f"高权 {res.get('full_admin', 0)}），缺权 {res['partial']}，异常 {res['error']}"
+        ),
         ip_address=get_client_ip(request),
     )
     return res
+
+
+@router.get("/{org_id}/certificate.cer")
+def download_org_public_certificate(
+    org_id: str,
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Response:
+    try:
+        org_name, thumb, cert_pem = get_org_certificate_pem(db, org_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    filename = f"{org_name}_{thumb[:12]}.cer"
+    return Response(
+        content=cert_pem.encode("ascii"),
+        media_type="application/x-x509-ca-cert",
+        headers={"Content-Disposition": build_content_disposition(filename)},
+    )
 
 
 @router.put("/{org_id}")
@@ -299,6 +373,9 @@ def edit_org(
             client_secret=payload.client_secret,
             notes=payload.notes,
             secret_expires_at=payload.secret_expires_at,
+            auth_type=payload.auth_type,
+            cert_pem=payload.cert_pem,
+            cert_private_key=payload.cert_private_key,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -309,6 +386,7 @@ def edit_org(
         actor=admin,
         org_id=org.id,
         org_name=org.name,
+        detail=f"auth_type={org.auth_type}",
         ip_address=get_client_ip(request),
         db=db,
     )
@@ -365,8 +443,9 @@ async def check_one_permissions(org_id: str, request: Request, admin: str = Depe
         res = await check_organization_permissions(org_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    mode_label = "最小权限安全就绪" if res.get("privilege_mode") == "least_privilege" else "全量授权完整"
     detail = res.get("error") or (
-        "授权完整"
+        mode_label
         if res["fully_authorized"]
         else f"缺失必填项: {', '.join(res['missing_required']) or '角色未核实'}"
     )
@@ -390,7 +469,7 @@ async def org_meta(
     admin: str = Depends(get_current_admin),
 ) -> Dict[str, Any]:
     try:
-        get_org_credentials(org_id)
+        creds, _ = get_org_credentials(org_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -420,6 +499,7 @@ async def org_meta(
         "default_domain": (dom_res or {}).get("default_domain"),
         "skus": sku_res or [],
         "roles": role_res or [],
+        "can_manage_roles": can_org_manage_roles(org_id, creds),
         "errors": errors,
     }
 

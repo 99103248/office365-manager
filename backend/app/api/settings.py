@@ -101,6 +101,14 @@ def _validate_setting(key: str, raw_val: str) -> str:
         if not (1 <= v <= 20):
             raise HTTPException(status_code=400, detail="默认并发数需在 1-20 之间")
         return str(v)
+    if key == "default_task_delay_ms":
+        try:
+            v = int(clean_val)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="默认操作间隔必须为整数（毫秒）")
+        if not (0 <= v <= 15000):
+            raise HTTPException(status_code=400, detail="默认操作间隔需在 0-15000 毫秒之间")
+        return str(v)
     if key == "timezone":
         if not clean_val:
             raise HTTPException(status_code=400, detail="时区不能为空")
@@ -126,6 +134,7 @@ def put_settings(
         "secret_expiry_warning_days",
         "credential_retention_hours",
         "default_concurrency",
+        "default_task_delay_ms",
         "timezone",
     }
     validated: Dict[str, str] = {}

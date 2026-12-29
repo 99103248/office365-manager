@@ -24,6 +24,16 @@ export interface GlobalUserSearchHit {
   account_enabled: boolean
 }
 
+export type OrgAuthType = 'secret' | 'certificate'
+export type PrivilegeMode = 'least_privilege' | 'full_admin' | 'partial' | 'error'
+
+export interface GeneratedCertificateBundle {
+  cert_pem: string
+  private_key_pem: string
+  thumbprint: string
+  expires_at: string | null
+}
+
 export interface Organization {
   id: string
   name: string
@@ -31,12 +41,17 @@ export interface Organization {
   cloud_env_label: string
   tenant_id: string
   client_id: string
+  auth_type?: OrgAuthType
+  auth_type_label?: string
+  cert_thumbprint?: string | null
+  has_certificate?: boolean
   notes: string
   api_status: 'untested' | 'ok' | 'error'
   api_last_error: string | null
   api_latency_ms: number | null
   api_checked_at: string | null
   perm_status?: 'untested' | 'full' | 'partial' | 'error'
+  privilege_mode?: PrivilegeMode | null
   perm_missing?: string[]
   perm_checked_at?: string | null
   secret_expires_at?: string | null
@@ -54,6 +69,7 @@ export interface OrgPermissionItem {
   label: string
   required: boolean
   granted: boolean
+  matched_permission?: string | null
 }
 
 export interface OrgDirectoryRoleItem {
@@ -71,6 +87,8 @@ export interface OrgPermissionCheckResult {
   organization: Organization | null
   ok: boolean
   status: 'full' | 'partial' | 'error'
+  privilege_mode?: PrivilegeMode
+  can_manage_roles?: boolean
   fully_authorized: boolean
   latency_ms: number | null
   error: string | null
@@ -89,6 +107,8 @@ export interface BatchPermissionCheckResult {
   total: number
   ok: number
   full: number
+  least_privilege?: number
+  full_admin?: number
   partial: number
   error: number
   results: OrgPermissionCheckResult[]
@@ -294,6 +314,7 @@ export interface OrgMeta {
   default_domain: string | null
   skus: SkuInfo[]
   roles: RoleSummary[]
+  can_manage_roles?: boolean
   errors: {
     domains?: string
     skus?: string
@@ -322,6 +343,8 @@ export interface DashboardData {
     license_alerts_total?: number
     secret_expiring_count?: number
     partial_perm_count?: number
+    least_priv_count?: number
+    cert_auth_count?: number
   }
   task_stats: {
     total: number

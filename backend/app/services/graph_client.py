@@ -69,7 +69,11 @@ class GraphCredentials:
     cloud_env: str
     tenant_id: str
     client_id: str
-    client_secret: str
+    client_secret: str = ""
+    auth_type: str = "secret"  # 'secret' | 'certificate'
+    cert_pem: Optional[str] = None
+    cert_private_key: Optional[str] = None
+    cert_thumbprint: Optional[str] = None
 
 
 class GraphAPIError(Exception):
@@ -108,6 +112,7 @@ class GraphClient:
     """Unified async Microsoft Graph API client supporting Global and China (21Vianet) clouds.
 
     Features:
+    - OAuth 2.0 client_credentials via symmetric client_secret OR X.509 RSA client_assertion (RFC 7523)
     - Tenant-scoped access token caching with per-org asyncio.Lock deduplication
     - Automatic token refresh on expiry (120s safety margin) and HTTP 401
     - Automatic retry with Retry-After support and exponential backoff on 429/5xx
@@ -124,7 +129,11 @@ class GraphClient:
         if self._http is None or self._http.is_closed:
             limits = httpx.Limits(max_connections=100, max_keepalive_connections=40)
             timeout = httpx.Timeout(connect=15.0, read=45.0, write=30.0, pool=15.0)
-            self._http = httpx.AsyncClient(limits=limits, timeout=timeout)
+            self._http = httpx.AsyncClient(
+                limits=limits,
+                timeout=timeout,
+                headers={"User-Agent": "MicrosoftGraph-EnterpriseAdmin/2.6"},
+            )
 
     async def close(self) -> None:
         if self._http is not None and not self._http.is_closed:
@@ -155,21 +164,38 @@ class GraphClient:
                 self._token_locks.pop(k, None)
 
     def _cache_key(self, creds: GraphCredentials) -> str:
-        return f"{creds.org_id}:{creds.cloud_env}:{creds.tenant_id}:{creds.client_id}"
+        mode = (creds.auth_type or "secret").strip().lower()
+        thumb = (creds.cert_thumbprint or "").strip().upper()
+        return f"{creds.org_id}:{creds.cloud_env}:{creds.tenant_id}:{creds.client_id}:{mode}:{thumb}"
+
+    def peek_cached_token(self, creds: GraphCredentials) -> Optional[str]:
+        """Inspect cached access token in memory without performing any network call."""
+        cached = self._token_cache.get(self._cache_key(creds))
+        if cached and cached[1] > time.monotonic():
+            return cached[0]
+        return None
 
     async def get_access_token(self, creds: GraphCredentials, force_refresh: bool = False) -> str:
-        from app.core.security import validate_tenant_or_client_id
+        from app.core.security import build_client_assertion_jwt, validate_tenant_or_client_id
 
         try:
             validate_tenant_or_client_id(creds.tenant_id, "Tenant ID")
         except ValueError:
             raise GraphAPIError("租户 ID 无效", status_code=400, error_code="InvalidTenantId")
-        if not creds.client_id or not creds.client_secret:
-            raise GraphAPIError("缺少 Client ID 或 Client Secret", status_code=400, error_code="MissingCredentials")
+        if not creds.client_id:
+            raise GraphAPIError("缺少 Client ID", status_code=400, error_code="MissingCredentials")
         try:
             validate_tenant_or_client_id(creds.client_id, "Client ID")
         except ValueError:
             raise GraphAPIError("Client ID 格式无效", status_code=400, error_code="InvalidClientId")
+
+        auth_mode = (creds.auth_type or "secret").strip().lower()
+        if auth_mode == "certificate":
+            if not creds.cert_pem or not creds.cert_private_key:
+                raise GraphAPIError("缺少 X.509 证书或私钥配置", status_code=400, error_code="MissingCertificate")
+        else:
+            if not creds.client_secret:
+                raise GraphAPIError("缺少 Client ID 或 Client Secret", status_code=400, error_code="MissingCredentials")
 
         cache_key = self._cache_key(creds)
         now = time.monotonic()
@@ -189,12 +215,30 @@ class GraphClient:
 
             cloud = get_cloud_config(creds.cloud_env)
             token_url = f"{cloud['authority']}/{creds.tenant_id.strip()}/oauth2/v2.0/token"
-            form_data = {
-                "client_id": creds.client_id.strip(),
-                "client_secret": creds.client_secret,
-                "scope": cloud["scope"],
-                "grant_type": "client_credentials",
-            }
+            if auth_mode == "certificate":
+                try:
+                    assertion = build_client_assertion_jwt(
+                        client_id=creds.client_id.strip(),
+                        token_url=token_url,
+                        cert_pem=creds.cert_pem or "",
+                        private_key_pem=creds.cert_private_key or "",
+                    )
+                except Exception as exc:
+                    raise GraphAPIError(f"生成证书签名断言失败: {exc}", status_code=400, error_code="InvalidCertificate") from exc
+                form_data = {
+                    "client_id": creds.client_id.strip(),
+                    "scope": cloud["scope"],
+                    "grant_type": "client_credentials",
+                    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    "client_assertion": assertion,
+                }
+            else:
+                form_data = {
+                    "client_id": creds.client_id.strip(),
+                    "client_secret": creds.client_secret,
+                    "scope": cloud["scope"],
+                    "grant_type": "client_credentials",
+                }
             try:
                 resp = await self._client().post(token_url, data=form_data)
             except httpx.HTTPError as exc:

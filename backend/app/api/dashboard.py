@@ -36,6 +36,8 @@ def get_dashboard(admin: str = Depends(get_current_admin), db: Session = Depends
         "license_alerts_total": license_alerts_total,
         "secret_expiring_count": len(secret_expiring_orgs),
         "partial_perm_count": sum(1 for o in orgs if o.perm_status == "partial"),
+        "least_priv_count": sum(1 for o in orgs if o.privilege_mode == "least_privilege"),
+        "cert_auth_count": sum(1 for o in orgs if (o.auth_type or "secret") == "certificate"),
     }
 
     recent_tasks = list(db.scalars(select(BatchTask).order_by(desc(BatchTask.created_at)).limit(6)).all())

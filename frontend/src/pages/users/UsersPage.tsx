@@ -216,6 +216,7 @@ function TenantUsers() {
         defaultDomain={defaultDomain}
         skus={meta?.skus || []}
         allRoles={allRoles}
+        canManageRoles={meta?.can_manage_roles !== false}
         ensureAllRoles={ensureAllRoles}
         onClose={() => setCreateOpen(false)}
         onCreated={(created) => {
@@ -251,6 +252,7 @@ function TenantUsers() {
         initialUser={drawerSeed}
         skus={meta?.skus || []}
         allRoles={allRoles}
+        canManageRoles={meta?.can_manage_roles !== false}
         ensureAllRoles={ensureAllRoles}
         onClose={() => {
           setDrawerUserId(null)

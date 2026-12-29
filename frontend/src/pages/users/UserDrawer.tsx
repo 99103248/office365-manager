@@ -23,6 +23,7 @@ export function UserDrawer({
   initialUser,
   skus,
   allRoles,
+  canManageRoles = true,
   ensureAllRoles,
   onClose,
   onChanged,
@@ -34,6 +35,7 @@ export function UserDrawer({
   initialUser?: UserRow | null
   skus: SkuInfo[]
   allRoles: RoleSummary[]
+  canManageRoles?: boolean
   ensureAllRoles: () => void
   onClose: () => void
   onChanged: () => void
@@ -548,44 +550,67 @@ export function UserDrawer({
 
             {tab === 'roles' && (
               <div className="space-y-3">
+                {!canManageRoles && (
+                  <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                    当前组织处于<strong>最小权限安全模式</strong>（未授予 <code className="font-mono">RoleManagement.ReadWrite.Directory</code>），仅展示只读角色，全局管理员与角色任免受微软云端底层保护。
+                  </div>
+                )}
                 {detail.roles_unknown && (
                   <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
                     当前角色信息未核实，已暂停修改。
                   </div>
                 )}
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <Input
-                    value={roleSearch}
-                    onChange={(e) => setRoleSearch(e.target.value)}
-                    placeholder="搜索目录角色…"
-                    className="pl-8 h-8 text-xs"
-                  />
-                </div>
-                <div className="border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-1 p-2 max-h-[58vh] overflow-y-auto scrollbar-thin">
-                  {sortedRoles.map((r) => {
-                    const checked = selectedRoleIds.includes(r.id)
-                    return (
-                      <label
-                        key={r.id}
-                        className={`flex items-center gap-2 px-2.5 py-2 text-xs rounded-lg cursor-pointer transition-colors ${
-                          checked ? 'bg-blue-50 text-blue-800 font-medium' : 'hover:bg-slate-50 text-slate-700'
-                        }`}
-                      >
-                        <Checkbox
-                          checked={checked}
-                          disabled={detail.roles_unknown}
-                          onChange={(e) =>
-                            setSelectedRoleIds((prev) =>
-                              e.target.checked ? [...prev, r.id] : prev.filter((id) => id !== r.id),
-                            )
-                          }
-                        />
-                        <span className="truncate">{r.display_name}</span>
-                      </label>
-                    )
-                  })}
-                </div>
+                {!canManageRoles ? (
+                  detail.roles.length === 0 ? (
+                    <div className="border border-slate-200 rounded-xl py-8 text-center text-xs text-slate-400">
+                      该用户为普通成员，未分配任何管理员目录角色
+                    </div>
+                  ) : (
+                    <div className="border border-slate-200 rounded-xl p-3 flex flex-wrap gap-1.5 bg-slate-50/40">
+                      {detail.roles.map((r) => (
+                        <Badge key={r.id} tone="primary">
+                          {r.display_name}
+                        </Badge>
+                      ))}
+                    </div>
+                  )
+                ) : (
+                  <>
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <Input
+                        value={roleSearch}
+                        onChange={(e) => setRoleSearch(e.target.value)}
+                        placeholder="搜索目录角色…"
+                        className="pl-8 h-8 text-xs"
+                      />
+                    </div>
+                    <div className="border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-1 p-2 max-h-[58vh] overflow-y-auto scrollbar-thin">
+                      {sortedRoles.map((r) => {
+                        const checked = selectedRoleIds.includes(r.id)
+                        return (
+                          <label
+                            key={r.id}
+                            className={`flex items-center gap-2 px-2.5 py-2 text-xs rounded-lg cursor-pointer transition-colors ${
+                              checked ? 'bg-blue-50 text-blue-800 font-medium' : 'hover:bg-slate-50 text-slate-700'
+                            }`}
+                          >
+                            <Checkbox
+                              checked={checked}
+                              disabled={detail.roles_unknown || !canManageRoles}
+                              onChange={(e) =>
+                                setSelectedRoleIds((prev) =>
+                                  e.target.checked ? [...prev, r.id] : prev.filter((id) => id !== r.id),
+                                )
+                              }
+                            />
+                            <span className="truncate">{r.display_name}</span>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </fieldset>

@@ -55,7 +55,11 @@ class Organization(Base):
     cloud_env: Mapped[str] = mapped_column(String(16), default="global", nullable=False)  # 'global' | 'china'
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     client_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    client_secret_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    auth_type: Mapped[str] = mapped_column(String(16), default="secret", nullable=False)  # 'secret' | 'certificate'
+    client_secret_enc: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    cert_pem: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    cert_private_key_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    cert_thumbprint: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default="")
 
     api_status: Mapped[str] = mapped_column(String(16), default="untested", nullable=False)  # untested | ok | error
@@ -63,8 +67,9 @@ class Organization(Base):
     api_latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     api_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    # Decoupled permission health, client secret expiry & lightweight dashboard KPI snapshots
+    # Decoupled permission health, privilege mode, credential expiry & lightweight dashboard KPI snapshots
     perm_status: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)  # full | partial | error
+    privilege_mode: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)  # least_privilege | full_admin | partial | error
     perm_missing_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     perm_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     secret_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -109,7 +114,7 @@ class BatchTask(Base):
     processed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     fail_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    concurrency: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
+    concurrency: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
 
     task_dir: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

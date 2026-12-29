@@ -107,28 +107,33 @@ m365.example.com {
 
 ## 所需 Microsoft Entra 应用权限与目录角色
 
-### 1. 应用程序权限（Application Permissions，均需授予管理员同意）
+### 1. 最小权限安全模式（强烈推荐：E5 开发版 / 教育版多全局托管）
 
-在 Microsoft Entra 管理中心 → **应用注册** → 选择对应应用 → **API 权限** → 添加以下 Microsoft Graph **应用程序权限** 并点击「授予管理员同意」：
+由于 E5 开发版与教育版租户默认不包含 Entra Workload ID Premium（无法配置服务主体 IP 条件访问），推荐仅授予以下 **6 项应用程序权限** + **1 项目录角色**，从微软云端底层硬件级隔离全局管理员（即使凭证泄露也无法提权或篡改管理员）：
 
-| 权限名称 | 用途说明 |
-| :--- | :--- |
-| `User.ReadWrite.All` | 创建/编辑/删除用户、启用与禁用、撤销登录会话、分配与回收许可证 |
-| `Directory.ReadWrite.All` | 目录对象与回收站恢复/永久清除、读取角色成员 |
-| `RoleManagement.ReadWrite.Directory` | 读取/分配/移除目录角色，以及删除前的管理员保护核验 |
-| `Organization.Read.All` | 读取租户名称、国家/地区代码（自动填充 `usageLocation`）与订阅概况 |
-| `Domain.Read.All` | 读取已验证域名与默认域名 |
+| 权限名称 | 类型 | 用途说明 |
+| :--- | :--- | :--- |
+| `User.ReadWrite.All` | Application | 创建/编辑/删除普通用户、启用与禁用、撤销登录会话、分配与回收许可证 |
+| `User.DeleteRestore.All` | Application | 用户 30 天回收站恢复与永久清除（无需 `Directory.ReadWrite.All` 全目录写权） |
+| `Directory.Read.All` | Application | 目录与群组成员只读扫描 |
+| `RoleManagement.Read.Directory` | Application | 目录角色只读核验（支撑删除前的管理员防误删保护，无需角色写权） |
+| `Organization.Read.All` | Application | 读取租户名称、国家/地区代码（自动填充 `usageLocation`）与订阅概况 |
+| `Domain.Read.All` | Application | 读取已验证域名与默认域名 |
+
+> **兼容全量管理模式**：若确实需要通过本面板直接任免管理员角色，可额外授予 `RoleManagement.ReadWrite.Directory`（及 `Directory.ReadWrite.All`）；未授予时面板会自动隐藏并锁定角色变更入口，权限检测将标记为 **「最小权限安全就绪」**。
 
 ### 2. 目录角色（Directory Roles，**重置密码必填**）
 
 > 仅授予上述 API 应用权限时，应用级重置普通用户密码会返回 `Insufficient privileges`。请在 Entra 管理中心 → **角色和管理员** 中，将以下角色分配给该应用的**企业应用程序（Service Principal）**：
 
-- **`User Administrator`（用户管理员）** — **必填**：用于应用级重置普通用户密码与管理用户。
-- **`Privileged Role Administrator`（特权角色管理员）** — **推荐**：用于通过平台分配/移除目录角色。
+- **`User Administrator`（用户管理员）** — **必填**：用于应用级重置普通用户密码与管理普通用户（微软 RBAC 硬限制该角色无法重置或删除全局管理员）。
+- **`Privileged Role Administrator`（特权角色管理员）** — **可选高权（最小权限模式请勿分配）**：仅在需要在面板内任免目录角色时分配。
 
-### 3. 关于超长有效期客户端密钥
+### 3. 推荐认证方式：X.509 证书认证 (`client_assertion`) vs 客户端密钥
 
-Microsoft Entra 管理中心网页端创建密钥时最长仅支持 **24 个月**。如需配置更长有效期（具体上限受租户应用管理策略 `appManagementPolicy` 约束），可通过 Microsoft Graph API `POST /v1.0/applications/{objectId}/addPassword` 并传入自定义的 `endDateTime`（例如 `2099-12-31T23:59:59Z` 或 `2299-12-31T23:59:59Z`）创建。建议定期审计并妥善保管密钥（本平台使用 Fernet 加密存储且常规界面永不回显明文）。
+- **X.509 证书认证（推荐）**：新增/编辑组织时切换至「X.509 证书（推荐）」，可一键生成 RSA-2048 自签名证书并下载 `.cer` 公钥上传至 Entra「证书和密码 → 证书」。换取 Token 时采用 RFC 7523 `RS256` 签名 JWT `client_assertion`，网络全程零共享密钥传输，私钥在本地 SQLite 中经 Fernet 加密存储。
+- **温和速率模式（防风控节流）**：面向开发版/教育版多全局场景，系统默认批量并发已调优为 `2`、单条操作间隔 `600 ms`（附带 `±30%` 随机抖动），跨租户连通性/权限巡检与全局搜人默认双路错峰执行，避免触发 Entra / Graph 反滥用限流。
+- **客户端密钥（兼容）**：Entra 网页端创建密钥最长支持 24 个月；如需更长有效期可通过 Graph API `POST /v1.0/applications/{objectId}/addPassword` 创建，建议优先迁移至 X.509 证书认证。
 
 ## 本地开发
 

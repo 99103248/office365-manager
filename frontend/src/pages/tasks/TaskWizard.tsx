@@ -81,6 +81,7 @@ export function TaskWizard({
   const bodyRef = useRef<HTMLFormElement>(null)
   const epoch = useRef(0)
   const concurrencyEdited = useRef(false)
+  const intervalEdited = useRef(false)
   const [confirmOrg, setConfirmOrg] = useState('')
   const submittingRef = useRef(false)
   const requestId = useRef('')
@@ -89,7 +90,8 @@ export function TaskWizard({
   const [taskOrgId, setTaskOrgId] = useState('')
   const [taskType, setTaskType] = useState<BatchTaskType>('batch_create_rule')
   const [taskName, setTaskName] = useState('')
-  const [concurrency, setConcurrency] = useState(8)
+  const [concurrency, setConcurrency] = useState(2)
+  const [intervalMs, setIntervalMs] = useState(600)
   const [domains, setDomains] = useState<DomainInfo[]>([])
   const [skus, setSkus] = useState<SkuInfo[]>([])
   const [metaLoading, setMetaLoading] = useState(false)
@@ -193,10 +195,19 @@ export function TaskWizard({
     setStep(startStep)
     let active = true
     concurrencyEdited.current = false
-    setConcurrency(8)
+    intervalEdited.current = false
+    setConcurrency(2)
+    setIntervalMs(600)
     prefetchQuery('settings', () => api.getSettings(), 300_000)
       .then((s) => {
-        if (active && s && !concurrencyEdited.current) setConcurrency(Math.max(1, Math.min(20, Number(s.default_concurrency) || 8)))
+        if (!active || !s) return
+        if (!concurrencyEdited.current) {
+          setConcurrency(Math.max(1, Math.min(20, Number(s.default_concurrency) || 2)))
+        }
+        if (!intervalEdited.current && s.default_task_delay_ms !== undefined) {
+          const parsedDelay = Number(s.default_task_delay_ms)
+          setIntervalMs(Number.isFinite(parsedDelay) ? Math.max(0, Math.min(15000, parsedDelay)) : 600)
+        }
       })
       .catch(() => {})
     if (startStep === 2) {
@@ -390,7 +401,9 @@ export function TaskWizard({
     submittingRef.current = true
     setSubmitting(true)
     try {
-      const config: Record<string, any> = {}
+      const config: Record<string, any> = {
+        request_interval_ms: Math.max(0, Math.min(15000, Number(intervalMs) || 0)),
+      }
       const payload: Record<string, any> = {
         name: taskName.trim() || autoName,
         request_id: requestId.current,
@@ -1172,20 +1185,35 @@ export function TaskWizard({
 
             <CollapsibleSection
               title="高级设置"
-              summary={`并发 ${concurrency} · ${usageLocation ? `地区 ${usageLocation}` : '自动地区'}${
+              summary={`并发 ${concurrency} · ${intervalMs > 0 ? `间隔 ${intervalMs}ms (±30%抖动)` : '无间隔'} · ${
+                usageLocation ? `地区 ${usageLocation}` : '自动地区'
+              }${
                 isCreate || taskType === 'batch_reset_password'
                   ? `${forceChangePw ? ' · 首次改密' : ' · 不强制改密'}${burnAfterReading ? ' · 阅后即焚' : ''}`
                   : ''
               }`}
             >
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Field label="并发数 (1-20)">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <Field label="并发数 (1-20)" hint="开发版/教育版建议 1-3">
                   <Input
                     type="number"
                     min={1}
                     max={20}
                     value={concurrency}
                     onChange={(e) => { concurrencyEdited.current = true; setConcurrency(Number(e.target.value)) }}
+                  />
+                </Field>
+                <Field label="单次间隔 (毫秒)" hint="±30% 随机抖动，推荐 500-1500">
+                  <Input
+                    type="number"
+                    min={0}
+                    max={15000}
+                    step={100}
+                    value={intervalMs}
+                    onChange={(e) => {
+                      intervalEdited.current = true
+                      setIntervalMs(Math.max(0, Math.min(15000, Number(e.target.value) || 0)))
+                    }}
                   />
                 </Field>
                 {(isCreate || taskType === 'batch_license') && (
@@ -1234,6 +1262,10 @@ export function TaskWizard({
                 { k: '操作', v: typeInfo.label },
                 { k: '任务名', v: taskName.trim() || autoName },
                 { k: '人数', v: <span className="tabular-nums font-semibold">{count} 人</span> },
+                {
+                  k: '速率控制',
+                  v: `并发 ${concurrency} · ${intervalMs > 0 ? `单步间隔 ${intervalMs}ms（±30% 随机抖动）` : '全速无间隔'}`,
+                },
                 ...(taskType === 'batch_status'
                   ? [{ k: '目标状态', v: accountEnabledTarget ? '启用' : revokeSessions ? '禁用并撤销会话' : '禁用' }]
                   : []),

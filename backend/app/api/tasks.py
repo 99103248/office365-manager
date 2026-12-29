@@ -52,7 +52,7 @@ class CreateTaskRequest(BaseModel):
     name: str
     org_id: str
     task_type: str
-    concurrency: int = 8
+    concurrency: int = 2
     config: Dict[str, Any] = {}
     upn_text: Optional[str] = None
     csv_rows: Optional[List[Dict[str, Any]]] = None
@@ -64,6 +64,7 @@ class CreateTaskRequest(BaseModel):
 class UpdateTaskRequest(BaseModel):
     name: Optional[str] = None
     concurrency: Optional[int] = None
+    request_interval_ms: Optional[int] = None
     config: Optional[Dict[str, Any]] = None
 
 
@@ -404,14 +405,20 @@ def edit_task(
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     if task.status not in ("pending", "paused"):
-        raise HTTPException(status_code=400, detail="仅未启动或已暂停的任务可修改名称与并发数")
+        raise HTTPException(status_code=400, detail="仅未启动或已暂停的任务可修改名称、并发数与间隔")
     if payload.config is not None and task.status != "pending":
-        raise HTTPException(status_code=400, detail="任务启动后仅允许调整名称与并发数")
+        raise HTTPException(status_code=400, detail="任务启动后仅允许调整名称、并发数与操作间隔")
 
     if payload.name is not None and payload.name.strip():
         task.name = payload.name.strip()
     if payload.concurrency is not None:
         task.concurrency = max(1, min(int(payload.concurrency), 20))
+    if payload.request_interval_ms is not None:
+        if not (0 <= int(payload.request_interval_ms) <= 15000):
+            raise HTTPException(status_code=400, detail="单次操作间隔需在 0 至 15000 毫秒之间")
+        current_cfg = json.loads(task.config_json or "{}")
+        current_cfg["request_interval_ms"] = int(payload.request_interval_ms)
+        task.config_json = json.dumps(current_cfg, ensure_ascii=False)
     if payload.config is not None:
         if task.task_type == "batch_delete" or any(k.startswith("_") or k.endswith("_enc") for k in payload.config):
             raise HTTPException(400, "删除范围与内部字段不可编辑，请重新预览")
@@ -422,6 +429,14 @@ def edit_task(
                 if not check_password_complexity(str(v))[0]:
                     raise HTTPException(400, "新密码不符合复杂度要求")
                 merged["custom_password_enc"] = cipher.encrypt(str(v))
+            elif k == "request_interval_ms" and v is not None:
+                try:
+                    iv = int(v)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "单次操作间隔必须为整数（毫秒）")
+                if not (0 <= iv <= 15000):
+                    raise HTTPException(400, "单次操作间隔需在 0 至 15000 毫秒之间")
+                merged["request_interval_ms"] = iv
             elif k != "custom_password":
                 merged[k] = v
         if merged.get("password_rule") == "same" and not merged.get("custom_password_enc"):
@@ -438,6 +453,7 @@ def edit_task(
     task.updated_at = utcnow()
     db.commit()
     db.refresh(task)
+    eff_cfg = json.loads(task.config_json or "{}")
     record_audit(
         "task",
         "编辑批量任务配置",
@@ -445,7 +461,7 @@ def edit_task(
         org_id=task.org_id,
         org_name=task.org_name_snapshot,
         target=f"#{task.id} {task.name}",
-        detail=f"concurrency={task.concurrency}",
+        detail=f"concurrency={task.concurrency}, interval_ms={eff_cfg.get('request_interval_ms', 0)}",
         ip_address=get_client_ip(request),
         db=db,
     )

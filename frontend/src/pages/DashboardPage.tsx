@@ -150,6 +150,16 @@ function OrgSummaryCard({
             : status.api_status === 'error' ? '连接异常' : '未检测'}
         </span>
         <span className="border-l border-slate-200 pl-3">{org.cloud_env_label}{summary?.country_code && ' · ' + summary.country_code}</span>
+        {(status.auth_type === 'certificate' || status.privilege_mode === 'least_privilege') && (
+          <span className="border-l border-slate-200 pl-3 text-emerald-700 font-medium">
+            {[
+              status.auth_type === 'certificate' ? '证书' : null,
+              status.privilege_mode === 'least_privilege' ? '最小权限' : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
+        )}
       </div>
       {loading && !summary ? (
         <div className="space-y-4 animate-pulse py-1 min-h-[98px]" aria-label="正在读取组织概况" aria-busy="true">
@@ -501,14 +511,17 @@ export function DashboardPage() {
               tone={expiringSecretOrgs.some((o) => o.secret_expired) ? 'danger' : 'warning'}
               action={
                 <Button size="xs" variant="secondary" onClick={() => navigate('/orgs')}>
-                  前往轮换密钥
+                  前往轮换凭证
                 </Button>
               }
             >
-              应用密钥预警：
+              应用凭证预警：
               {expiringSecretOrgs
                 .slice(0, 4)
-                .map((o) => `${o.name}（${o.secret_expired ? '已过期' : `剩 ${o.secret_days_remaining} 天`}）`)
+                .map((o) => {
+                  const kind = o.auth_type === 'certificate' ? '证书' : '密钥'
+                  return `${o.name}（${o.secret_expired ? `${kind}已过期` : `${kind}剩 ${o.secret_days_remaining} 天`}）`
+                })
                 .join('、')}
               {expiringSecretOrgs.length > 4 ? ` 等 ${expiringSecretOrgs.length} 个组织` : ''}
             </Notice>

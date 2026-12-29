@@ -93,10 +93,11 @@ export function TaskDetailPage() {
   const [check, setCheck] = useState<'start' | 'resume' | 'retry' | null>(null)
   const [busy, setBusy] = useState(false)
 
-  // Edit name / concurrency modal (pending / paused)
+  // Edit name / concurrency / pacing modal (pending / paused)
   const [editOpen, setEditOpen] = useState(false)
   const [editName, setEditName] = useState('')
-  const [editConcurrency, setEditConcurrency] = useState(8)
+  const [editConcurrency, setEditConcurrency] = useState(2)
+  const [editIntervalMs, setEditIntervalMs] = useState(0)
   const [savingEdit, setSavingEdit] = useState(false)
 
   // Claim credentials modal
@@ -188,6 +189,7 @@ export function TaskDetailPage() {
     if (!task) return
     setEditName(task.name)
     setEditConcurrency(task.concurrency)
+    setEditIntervalMs(Number(task.config?.request_interval_ms) || 0)
     setEditOpen(true)
   }
 
@@ -199,6 +201,7 @@ export function TaskDetailPage() {
       await api.updateTask(id, {
         name: editName.trim() || task.name,
         concurrency: Math.max(1, Math.min(20, Number(editConcurrency) || task.concurrency)),
+        request_interval_ms: Math.max(0, Math.min(15000, Number(editIntervalMs) || 0)),
       })
       invalidate('tasks:')
       showToast('任务配置已更新', 'success')
@@ -790,7 +793,7 @@ export function TaskDetailPage() {
               onChange={(e) => setEditName(e.target.value)}
             />
           </Field>
-          <Field label="并发数 (1-20)" hint="并发越高越快，若频繁触发微软 429 限流建议调低至 4-8" required>
+          <Field label="并发数 (1-20)" hint="开发版/教育版建议保持 1-3 的温和并发" required>
             <Input
               type="number"
               min={1}
@@ -798,6 +801,16 @@ export function TaskDetailPage() {
               required
               value={editConcurrency}
               onChange={(e) => setEditConcurrency(Number(e.target.value))}
+            />
+          </Field>
+          <Field label="单次操作间隔（毫秒，0-15000）" hint="附带 ±30% 随机抖动延时，0 为无间隔全速，开发版/教育版推荐 500-1500ms">
+            <Input
+              type="number"
+              min={0}
+              max={15000}
+              step={100}
+              value={editIntervalMs}
+              onChange={(e) => setEditIntervalMs(Math.max(0, Math.min(15000, Number(e.target.value) || 0)))}
             />
           </Field>
         </form>

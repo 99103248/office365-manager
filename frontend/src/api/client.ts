@@ -9,7 +9,9 @@ import type {
   DashboardData,
   DeletedUser,
   DomainInfo,
+  GeneratedCertificateBundle,
   GlobalUserSearchHit,
+  OrgAuthType,
   Organization,
   OrgMeta,
   OrgPermissionCheckResult,
@@ -217,12 +219,22 @@ export const api = {
 
   // Organizations
   listOrgs: () => request<Organization[]>('/api/orgs'),
+  generateOrgCertificate: (common_name = 'Office365-Manager', validity_days = 365) =>
+    request<GeneratedCertificateBundle>('/api/orgs/generate-certificate', {
+      method: 'POST',
+      body: JSON.stringify({ common_name, validity_days }),
+    }),
+  downloadOrgCertificate: (orgId: string, fallbackName = 'organization.cer') =>
+    downloadFile(`/api/orgs/${enc(orgId)}/certificate.cer`, fallbackName),
   createOrg: (body: {
     name: string
     cloud_env: 'global' | 'china'
     tenant_id: string
     client_id: string
-    client_secret: string
+    auth_type?: OrgAuthType
+    client_secret?: string
+    cert_pem?: string
+    cert_private_key?: string
     notes?: string
     secret_expires_at?: string | null
   }) => request<Organization>('/api/orgs', { method: 'POST', body: JSON.stringify(body) }),
@@ -233,7 +245,10 @@ export const api = {
       cloud_env?: 'global' | 'china'
       tenant_id?: string
       client_id?: string
+      auth_type?: OrgAuthType
       client_secret?: string
+      cert_pem?: string
+      cert_private_key?: string
       notes?: string
       secret_expires_at?: string | null
     },
@@ -316,7 +331,10 @@ export const api = {
     cloud_env: 'global' | 'china'
     tenant_id: string
     client_id: string
+    auth_type?: OrgAuthType
     client_secret?: string
+    cert_pem?: string
+    cert_private_key?: string
     org_id?: string
   }) =>
     request<TestCredentialsResult>('/api/orgs/test-credentials', {
