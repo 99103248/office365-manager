@@ -53,7 +53,7 @@ export function LoginPage() {
               <CloudArt />
             </div>
             <div>
-              <h2 className="text-[30px] font-semibold text-slate-900 tracking-tight">
+              <h2 className="text-[26px] font-semibold text-slate-900 tracking-tight">
                 Microsoft 365 管理中心
               </h2>
               <p className="text-sm text-slate-500 mt-1.5 leading-relaxed">
@@ -64,7 +64,7 @@ export function LoginPage() {
 
           <form
             onSubmit={handleSubmit}
-            className="w-full max-w-[440px] mx-auto bg-white border border-slate-200/90 rounded-3xl p-6 sm:p-10 shadow-[0_16px_64px_rgba(42,67,124,0.09)] space-y-7"
+            className="w-full max-w-[440px] mx-auto bg-white border border-slate-200/90 rounded-3xl p-6 sm:p-8 shadow-[0_16px_64px_rgba(42,67,124,0.09)] space-y-5"
           >
             <div>
               <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">
@@ -90,7 +90,7 @@ export function LoginPage() {
                       onChange={(e) => setUsername(e.target.value)}
                       autoComplete="username"
                       required
-                      className="pl-9 h-12"
+                      className="pl-9 h-10"
                     />
                   </div>
                 </Field>
@@ -106,7 +106,7 @@ export function LoginPage() {
                       autoComplete="current-password"
                       required
                       autoFocus
-                      className="pl-9 pr-10 h-12"
+                      className="pl-9 pr-10 h-10"
                       placeholder="输入密码"
                     />
                     <button
@@ -134,7 +134,7 @@ export function LoginPage() {
                       onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                       required
                       autoFocus
-                      className="pl-9 h-12 font-mono tracking-[0.25em] text-base"
+                      className="pl-9 h-10 font-mono tracking-[0.25em] text-base"
                       placeholder="000000"
                     />
                   </div>
@@ -159,7 +159,7 @@ export function LoginPage() {
               variant="primary"
               disabled={loading || (totpRequired && totpCode.length < 6)}
               loading={submitting}
-              className="w-full h-12"
+              className="w-full h-10"
             >
               {submitting ? '验证中…' : totpRequired ? '完成验证并登录' : '登录'}
               {!submitting && <ArrowRight className="w-4 h-4" />}

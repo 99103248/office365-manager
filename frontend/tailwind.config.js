@@ -53,8 +53,12 @@ export default {
   theme: {
     extend: {
       fontSize: {
-        xs: ['0.8375rem', '1.25rem'],
-        sm: ['0.9375rem', '1.45rem'],
+        xs: ['0.78125rem', '1.15rem'],
+        sm: ['0.875rem', '1.3rem'],
+        base: ['0.9375rem', '1.425rem'],
+        lg: ['1.0625rem', '1.5rem'],
+        xl: ['1.1875rem', '1.6rem'],
+        '2xl': ['1.375rem', '1.8rem'],
       },
       colors: {
         ...colors,

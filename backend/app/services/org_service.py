@@ -385,23 +385,32 @@ def delete_organization(db: Session, org_id: str) -> Optional[str]:
 
 async def test_organization(org_id: str) -> Dict[str, Any]:
     creds, _name = get_org_credentials(org_id)
+    with db_session() as db:
+        existing = db.get(Organization, org_id)
+        prev_status = existing.api_status if existing else "untested"
+
     start = time.monotonic()
     api_status = "error"
     err_msg: Optional[str] = None
     latency_ms: Optional[int] = None
 
     try:
-        graph_client.invalidate_org_token(org_id)
-        invalidate_org_cache(org_id)
+        if prev_status != "ok":
+            graph_client.invalidate_org_token(org_id)
+            invalidate_org_cache(org_id)
         await graph_client.request(creds, "GET", "/subscribedSkus", params={"$select": "skuId"})
         latency_ms = int((time.monotonic() - start) * 1000)
         api_status = "ok"
     except GraphAPIError as exc:
         latency_ms = int((time.monotonic() - start) * 1000)
         err_msg = exc.message
+        graph_client.invalidate_org_token(org_id)
+        invalidate_org_cache(org_id)
     except Exception as exc:
         latency_ms = int((time.monotonic() - start) * 1000)
         err_msg = str(exc)
+        graph_client.invalidate_org_token(org_id)
+        invalidate_org_cache(org_id)
 
     with db_session() as db:
         warn_days = get_secret_warning_days(db)
@@ -669,6 +678,10 @@ async def _probe_app_secret_expiry(creds: GraphCredentials) -> Optional[datetime
 async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
     """Verify Graph connectivity, granted app permissions (least-privilege vs full), directory roles, and credential expiry."""
     creds, org_name = get_org_credentials(org_id)
+    with db_session() as db:
+        existing = db.get(Organization, org_id)
+        prev_status = existing.api_status if existing else "untested"
+
     start = time.monotonic()
     api_status = "error"
     err_msg: Optional[str] = None
@@ -680,8 +693,8 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
     detected_secret_exp: Optional[datetime] = None
 
     try:
-        graph_client.invalidate_org_token(org_id)
-        invalidate_org_cache(org_id)
+        if prev_status != "ok":
+            invalidate_org_cache(org_id)
         token = await graph_client.get_access_token(creds, force_refresh=True)
         claims = _decode_jwt_claims(token)
         raw_roles = claims.get("roles")
@@ -738,9 +751,11 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
     except GraphAPIError as exc:
         latency_ms = int((time.monotonic() - start) * 1000)
         err_msg = exc.message
+        invalidate_org_cache(org_id)
     except Exception as exc:
         latency_ms = int((time.monotonic() - start) * 1000)
         err_msg = str(exc)
+        invalidate_org_cache(org_id)
 
     granted_app_set = set(granted_app_perms)
     app_permissions = []
@@ -1294,7 +1309,7 @@ async def get_org_domains(org_id: str, force_refresh: bool = False) -> Dict[str,
                     break
         return {"domains": domains, "default_domain": default_domain}
 
-    return await get_or_load_async(org_cache, cache_key, 180.0, _load, force_refresh=force_refresh)
+    return await get_or_load_async(org_cache, cache_key, 600.0, _load, force_refresh=force_refresh)
 
 
 async def get_org_skus(org_id: str, force_refresh: bool = False) -> List[Dict[str, Any]]:
@@ -1313,9 +1328,15 @@ async def get_org_skus(org_id: str, force_refresh: bool = False) -> List[Dict[st
         with db_session() as db:
             sku_map = get_sku_map(db)
             alert_cfg = get_alert_settings(db)
-        return enrich_skus_with_alerts(skus_raw, subs_list, sku_map, alert_cfg)
+        enriched = enrich_skus_with_alerts(skus_raw, subs_list, sku_map, alert_cfg)
+        org_cache.set(
+            f"{org_id}:sku_names",
+            {s["sku_id"]: s.get("product_name") or s["sku_id"] for s in enriched if s.get("sku_id")},
+            ttl_seconds=600.0,
+        )
+        return enriched
 
-    return await get_or_load_async(org_cache, cache_key, 180.0, _load, force_refresh=force_refresh)
+    return await get_or_load_async(org_cache, cache_key, 300.0, _load, force_refresh=force_refresh)
 
 
 _SUMMARY_COUNTED_ROLES = {"Global Administrator", "Privileged Role Administrator"}
@@ -1383,7 +1404,7 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
                     r["display_name"],
                 )
             )
-            org_cache.set(f"{org_id}:activated_roles", activated_cached, ttl_seconds=180.0)
+            org_cache.set(f"{org_id}:activated_roles", activated_cached, ttl_seconds=300.0)
 
         role_summary: List[Dict[str, Any]] = []
         global_admin_count: Optional[int] = 0
@@ -1455,7 +1476,12 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
         tenant_display_name = org_name
         if isinstance(org_info, dict) and org_info.get("value"):
             org_rec = org_info["value"][0]
-            country_code = org_rec.get("countryLetterCode") or "US"
+            raw_cc = org_rec.get("countryLetterCode")
+            if raw_cc and isinstance(raw_cc, str) and len(raw_cc.strip()) == 2:
+                country_code = raw_cc.strip().upper()
+                org_cache.set(f"{org_id}:country_code", country_code, ttl_seconds=3600.0)
+            else:
+                country_code = "US"
             tenant_display_name = org_rec.get("displayName") or org_name
 
         verified_domains = [
@@ -1504,4 +1530,4 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
         async with _get_summary_semaphore():
             return await _load_inner()
 
-    return await get_or_load_async(org_cache, cache_key, 180.0, _load, force_refresh=force_refresh)
+    return await get_or_load_async(org_cache, cache_key, 300.0, _load, force_refresh=force_refresh)

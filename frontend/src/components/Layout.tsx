@@ -13,6 +13,7 @@ import {
   PanelLeft,
   Search,
   Settings2,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react'
@@ -31,6 +32,7 @@ const MAIN_NAV = [
   { to: '/dashboard', name: '工作台', icon: LayoutGrid },
   { to: '/users', name: '用户管理', icon: Users },
   { to: '/tasks', name: '批量任务', icon: ListChecks },
+  { to: '/self-register', name: '自助注册', icon: UserPlus },
   { to: '/orgs', name: '组织管理', icon: Building2 },
 ]
 
@@ -163,6 +165,21 @@ function OrgSwitcher() {
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
   const wrapRef = useRef<HTMLDivElement>(null)
+  const hoverTimerRef = useRef<number | null>(null)
+  const clearHover = () => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current)
+      hoverTimerRef.current = null
+    }
+  }
+  const scheduleMetaPrefetch = (orgId: string) => {
+    clearHover()
+    hoverTimerRef.current = window.setTimeout(() => {
+      hoverTimerRef.current = null
+      prefetchQuery(`meta:${orgId}`, () => api.getOrgMeta(orgId, false), 300_000)
+    }, 280)
+  }
+  useEffect(() => clearHover, [])
 
   useEffect(() => {
     if (!open) return
@@ -208,7 +225,7 @@ function OrgSwitcher() {
         }}
         aria-haspopup="listbox"
         aria-expanded={open}
-        className="inline-flex items-center gap-2.5 h-10 px-3 bg-white border border-slate-200 hover:border-slate-300 rounded-lg text-sm transition-colors w-full sm:w-auto max-w-full sm:max-w-[320px] cursor-pointer shadow-xs"
+        className="inline-flex items-center gap-2 h-9 px-2.5 bg-white border border-slate-200 hover:border-slate-300 rounded-lg text-sm transition-colors w-full sm:w-auto max-w-full sm:max-w-[300px] cursor-pointer shadow-xs"
       >
         <StatusDot status={activeOrg?.api_status} />
         <span className="font-medium text-slate-900 truncate">{activeOrg?.name || '选择组织'}</span>
@@ -247,15 +264,10 @@ function OrgSwitcher() {
                     type="button"
                     role="option"
                     aria-selected={selected}
-                    onMouseEnter={() => {
-                      prefetchQuery(`meta:${o.id}`, () => api.getOrgMeta(o.id, false), 120_000)
-                      prefetchQuery(
-                        `users:${o.id}:::::1:50`,
-                        (sig) => api.listUsers(o.id, { page: 1, page_size: 50 }, sig),
-                        60_000,
-                      )
-                    }}
+                    onMouseEnter={() => scheduleMetaPrefetch(o.id)}
+                    onMouseLeave={clearHover}
                     onClick={() => {
+                      clearHover()
                       setActiveOrgId(o.id)
                       setOpen(false)
                     }}
@@ -305,6 +317,14 @@ export function Layout() {
   useEffect(() => { window.scrollTo(0, 0) }, [pathname])
   const drawerRef = useRef<HTMLDialogElement>(null)
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false)
+  const hoverTimerRef = useRef<number | null>(null)
+  const clearHover = () => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current)
+      hoverTimerRef.current = null
+    }
+  }
+  useEffect(() => clearHover, [])
 
   const [folded, setFolded] = useState(() => {
     try {
@@ -322,18 +342,32 @@ export function Layout() {
 
   const prefetchNavData = (to: string) => {
     prefetchRoute(to)
-    if (to === '/users' && activeOrgId) {
-      prefetchQuery(`meta:${activeOrgId}`, () => api.getOrgMeta(activeOrgId, false), 120_000)
-      prefetchQuery(
-        `users:${activeOrgId}:::::1:50`,
-        (sig) => api.listUsers(activeOrgId, { page: 1, page_size: 50 }, sig),
-        60_000,
-      )
-    } else if (to === '/tasks') {
-      prefetchQuery('tasks:1::::', (sig) => api.listTasks({ page: 1 }, sig), 30_000)
-    } else if (to === '/settings') {
-      prefetchQuery('settings', () => api.getSettings(), 300_000)
-    }
+    clearHover()
+    hoverTimerRef.current = window.setTimeout(() => {
+      hoverTimerRef.current = null
+      if (to === '/users' && activeOrgId) {
+        prefetchQuery(`meta:${activeOrgId}`, () => api.getOrgMeta(activeOrgId, false), 300_000)
+        prefetchQuery(
+          `users:${activeOrgId}:::::1:50`,
+          (sig) => api.listUsers(activeOrgId, { page: 1, page_size: 50 }, sig),
+          60_000,
+        )
+      } else if (to === '/tasks') {
+        prefetchQuery('tasks:1::::', (sig) => api.listTasks({ page: 1 }, sig), 30_000)
+      } else if (to === '/self-register') {
+        prefetchQuery('sr:campaigns', (sig) => api.selfRegister.listCampaigns(sig), 30_000)
+      } else if (to === '/settings') {
+        prefetchQuery('settings', () => api.getSettings(), 300_000)
+      }
+    }, 280)
+  }
+
+  const scheduleOrgMetaPrefetch = (orgId: string) => {
+    clearHover()
+    hoverTimerRef.current = window.setTimeout(() => {
+      hoverTimerRef.current = null
+      prefetchQuery(`meta:${orgId}`, () => api.getOrgMeta(orgId, false), 300_000)
+    }, 280)
   }
 
   useEffect(() => {
@@ -419,7 +453,7 @@ export function Layout() {
           )}
         </div>
 
-        <nav aria-label="主导航" className="flex-1 overflow-y-auto px-3.5 py-6 space-y-2">
+        <nav aria-label="主导航" className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
           {MAIN_NAV.map(({ to, name, icon: Icon }) => (
             <NavLink
               key={to}
@@ -428,23 +462,24 @@ export function Layout() {
               title={compact ? name : undefined}
               onClick={closeMobile}
               onMouseEnter={() => prefetchNavData(to)}
+              onMouseLeave={clearHover}
               className={({ isActive }) =>
                 cn(
-                  'flex items-center nav-link gap-3.5 h-12 rounded-xl text-base font-medium transition-colors',
-                  compact ? 'justify-center px-0' : 'px-4',
+                  'flex items-center nav-link gap-3 h-10 rounded-lg text-sm font-medium transition-colors',
+                  compact ? 'justify-center px-0' : 'px-3.5',
                   isActive
                     ? 'nav-active'
                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900',
                 )
               }
             >
-              <Icon className="w-5 h-5 shrink-0" />
+              <Icon className="w-[18px] h-[18px] shrink-0" />
               {!compact && <span className="truncate">{name}</span>}
             </NavLink>
           ))}
           {!compact && quickOrgs.length > 0 && (
-            <section className="pt-5">
-              <div className="mx-2 border-t border-slate-100 pt-5 pb-3 px-1.5 flex items-center justify-between text-xs font-medium text-slate-500">
+            <section className="pt-3.5">
+              <div className="mx-2 border-t border-slate-100 pt-3.5 pb-2 px-1 flex items-center justify-between text-xs font-medium text-slate-500">
                 <span>组织快捷入口</span>
                 {orgs.length > 6 && (
                   <Link
@@ -456,21 +491,15 @@ export function Layout() {
                   </Link>
                 )}
               </div>
-              <div className="space-y-1">
+              <div className="space-y-0.5">
                 {quickOrgs.map(org => (
                   <button type="button" key={org.id} title={org.name} onClick={() => {
+                    clearHover()
                     setActiveOrgId(org.id)
                     closeMobile()
                     navigate('/users')
-                  }} onMouseEnter={() => {
-                    prefetchQuery(`meta:${org.id}`, () => api.getOrgMeta(org.id, false), 120_000)
-                    prefetchQuery(
-                      `users:${org.id}:::::1:50`,
-                      (sig) => api.listUsers(org.id, { page: 1, page_size: 50 }, sig),
-                      60_000,
-                    )
-                  }} className={cn(
-                    'flex items-center gap-2.5 w-full text-left rounded-xl px-2.5 py-2 text-sm hover:bg-slate-100/80 transition-colors cursor-pointer',
+                  }} onMouseEnter={() => scheduleOrgMetaPrefetch(org.id)} onMouseLeave={clearHover} className={cn(
+                    'flex items-center gap-2 w-full text-left rounded-lg px-2 py-1.5 text-xs hover:bg-slate-100/80 transition-colors cursor-pointer',
                     activeOrgId === org.id ? 'bg-slate-100/80 text-slate-900 font-semibold' : 'text-slate-600',
                   )}>
                     <OrgMark org={org} small />
@@ -483,7 +512,7 @@ export function Layout() {
           )}
         </nav>
 
-        <div className="shrink-0 border-t border-slate-100 px-3.5 py-4 space-y-2">
+        <div className="shrink-0 border-t border-slate-100 px-3 py-3 space-y-1.5">
           {mobile && <div className="flex items-center justify-between px-3 sm:hidden text-sm text-slate-600">外观 <Appearance /></div>}
           <NavLink
             to="/settings"
@@ -491,17 +520,18 @@ export function Layout() {
             title={compact ? '设置' : undefined}
             onClick={closeMobile}
             onMouseEnter={() => prefetchNavData('/settings')}
+            onMouseLeave={clearHover}
             className={({ isActive }) =>
               cn(
-                'flex items-center nav-link gap-3.5 h-12 rounded-xl text-base font-medium transition-colors',
-                compact ? 'justify-center px-0' : 'px-4',
+                'flex items-center nav-link gap-3 h-10 rounded-lg text-sm font-medium transition-colors',
+                compact ? 'justify-center px-0' : 'px-3.5',
                 isActive
                   ? 'nav-active'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900',
               )
             }
           >
-            <Settings2 className="w-5 h-5 shrink-0" />
+            <Settings2 className="w-[18px] h-[18px] shrink-0" />
             {!compact && <span className="truncate">设置</span>}
           </NavLink>
 
@@ -513,7 +543,7 @@ export function Layout() {
             )}
             trigger={
               <span className={cn('w-full flex items-center gap-2.5 min-w-0', compact && 'justify-center')}>
-                <span className="relative w-10 h-10 rounded-full bg-[var(--primary)] text-white text-xs font-semibold flex items-center justify-center shrink-0">
+                <span className="relative w-8 h-8 rounded-full bg-[var(--primary)] text-white text-xs font-semibold flex items-center justify-center shrink-0">
                   {(user?.username || 'A').slice(0, 1).toUpperCase()}
                   {user?.is_default_password && (
                     <span
@@ -542,7 +572,7 @@ export function Layout() {
                 },
               },
               {
-                label: `版本 v${user?.version || '2.6.4'}`,
+                label: `版本 v${user?.version || '2.7.3'}`,
                 disabled: true,
                 divider: true,
               },
@@ -634,7 +664,7 @@ export function Layout() {
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-[2000px] mx-auto px-4 sm:px-6 xl:px-8 2xl:px-10 py-5 sm:py-7 xl:py-8 space-y-5">
+        <main className="flex-1 w-full max-w-[2000px] mx-auto px-4 sm:px-5 xl:px-7 py-4 sm:py-5 space-y-4">
           {user?.is_default_password && !onSecurityTab && (
             <Notice
               tone="warning"
@@ -647,7 +677,6 @@ export function Layout() {
               安全提醒：当前管理员仍在使用初始默认密码，存在未授权接管风险，请立即修改密码并开启两步验证。
             </Notice>
           )}
-
           {error && (
             <Notice
               tone="danger"

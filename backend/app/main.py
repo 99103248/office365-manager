@@ -8,7 +8,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import auth, dashboard, orgs, settings as settings_api, tasks, users
+from app.api import auth, dashboard, orgs, self_register, settings as settings_api, tasks, users
 from app.config import settings
 from app.db.init_db import init_db
 from app.services.graph_client import graph_client
@@ -21,6 +21,19 @@ _CSP_HEADER = (
     "img-src 'self' data: blob:; "
     "font-src 'self' data:; "
     "connect-src 'self'; "
+    "frame-ancestors 'self'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "object-src 'none'"
+)
+_PUBLIC_REGISTER_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self' https://challenges.cloudflare.com; "
+    "frame-src 'self' https://challenges.cloudflare.com; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' https://challenges.cloudflare.com; "
     "frame-ancestors 'self'; "
     "base-uri 'self'; "
     "form-action 'self'; "
@@ -93,7 +106,8 @@ async def security_and_cache_headers(request: Request, call_next):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", _PERMISSIONS_POLICY)
     if not (settings.enable_api_docs and path in ("/docs", "/redoc")):
-        response.headers.setdefault("Content-Security-Policy", _CSP_HEADER)
+        csp = _PUBLIC_REGISTER_CSP_HEADER if (path == "/r" or path.startswith("/r/")) else _CSP_HEADER
+        response.headers.setdefault("Content-Security-Policy", csp)
     is_https = (
         settings.cookie_secure
         or request.url.scheme == "https"
@@ -117,6 +131,7 @@ app.include_router(dashboard.router)
 app.include_router(orgs.router)
 app.include_router(users.router)
 app.include_router(tasks.router)
+app.include_router(self_register.router)
 app.include_router(settings_api.router)
 
 

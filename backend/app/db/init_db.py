@@ -89,6 +89,12 @@ def init_db() -> None:
                 "ON batch_task_items (task_id, status, processed_at)"
             )
         )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_reg_codes_campaign_code_norm "
+                "ON registration_codes (campaign_id, code_norm)"
+            )
+        )
         for table_name, columns in _SCHEMA_MIGRATIONS.items():
             existing_cols = {
                 str(r[1]) for r in conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()

@@ -475,8 +475,12 @@ export function OrganizationsPage() {
       } else {
         showToast(`${org.name} 异常：${updated.api_last_error}`, 'error')
       }
-      invalidate('dashboard:')
-      invalidate(`summary:${org.id}`)
+      if (org.api_status !== updated.api_status) {
+        invalidate('dashboard:')
+        invalidate(`summary:${org.id}`)
+      } else {
+        invalidate('dashboard:', false, true)
+      }
       await refreshOrgs()
     } catch (err: any) {
       showToast(err.message || '检测失败', 'error')
@@ -493,8 +497,13 @@ export function OrganizationsPage() {
       setPermModalTitle(`${org.name} · 连接与权限检测`)
       setPermModalResults([res])
       setPermModalOpen(true)
-      invalidate('dashboard:')
-      invalidate(`summary:${org.id}`)
+      const nextStatus = res.ok ? 'ok' : 'error'
+      if (org.api_status !== nextStatus) {
+        invalidate('dashboard:')
+        invalidate(`summary:${org.id}`)
+      } else {
+        invalidate('dashboard:', false, true)
+      }
       await refreshOrgs()
     } catch (err: any) {
       showToast(err.message || '权限检测失败', 'error')
@@ -506,15 +515,21 @@ export function OrganizationsPage() {
   const handleTestAll = async () => {
     setTestingAll(true)
     try {
+      const prevStatusById = new Map(orgs.map((o) => [o.id, o.api_status]))
       const res = await api.checkAllOrgsPermissions()
       const nextMap: Record<string, OrgPermissionCheckResult> = {}
-      for (const item of res.results) nextMap[item.org_id] = item
+      for (const item of res.results) {
+        nextMap[item.org_id] = item
+        const nextStatus = item.ok ? 'ok' : 'error'
+        if (prevStatusById.get(item.org_id) !== nextStatus) {
+          invalidate(`summary:${item.org_id}`)
+        }
+      }
       setPermMap((prev) => ({ ...prev, ...nextMap }))
       const lpSuffix = res.least_privilege ? ` · 最小权限 ${res.least_privilege}` : ''
       setPermModalTitle(`全部组织 · 连接与权限检测（就绪 ${res.full}/${res.total}${lpSuffix}）`)
       setPermModalResults(res.results)
       setPermModalOpen(true)
-      invalidate('summary:')
       showToast(
         `检测完成：就绪 ${res.full}（最小权限 ${res.least_privilege ?? 0}），缺权 ${res.partial}，异常 ${res.error}`,
         res.error > 0 || res.partial > 0 ? 'warning' : 'success',

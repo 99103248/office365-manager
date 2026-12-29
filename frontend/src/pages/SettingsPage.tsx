@@ -152,18 +152,78 @@ export function SettingsPage() {
   const [totpCode, setTotpCode] = useState('')
   const [totpSetupData, setTotpSetupData] = useState<TotpSetupData | null>(null)
   const [totpBusy, setTotpBusy] = useState(false)
-
   const [revokingSessions, setRevokingSessions] = useState(false)
+
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState('')
+  const [turnstileSecretInput, setTurnstileSecretInput] = useState('')
+  const [turnstileSecretConfigured, setTurnstileSecretConfigured] = useState(false)
+  const [showTurnstileSecret, setShowTurnstileSecret] = useState(false)
+  const [turnstileLoaded, setTurnstileLoaded] = useState(false)
+  const [savingTurnstile, setSavingTurnstile] = useState(false)
 
   useEffect(() => {
     if (tab !== 'security') {
       setShowPw(false)
+      setShowTurnstileSecret(false)
+      setTurnstileSecretInput('')
       setPwForm({ current_password: '', new_password: '', confirm_password: '' })
       setTotpPassword('')
       setTotpCode('')
       setTotpSetupData(null)
+      return
+    }
+    let active = true
+    api
+      .getTurnstileSettings()
+      .then((res) => {
+        if (!active) return
+        setTurnstileSiteKey(res.site_key || '')
+        setTurnstileSecretConfigured(Boolean(res.secret_configured))
+        setTurnstileLoaded(true)
+      })
+      .catch(() => {
+        if (active) setTurnstileLoaded(true)
+      })
+    return () => {
+      active = false
     }
   }, [tab])
+
+  const handleSaveTurnstile = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setSavingTurnstile(true)
+    try {
+      const res = await api.updateTurnstileSettings({
+        site_key: turnstileSiteKey.trim(),
+        secret_key: turnstileSecretInput.trim() || undefined,
+      })
+      setTurnstileSiteKey(res.site_key || '')
+      setTurnstileSecretConfigured(Boolean(res.secret_configured))
+      setTurnstileSecretInput('')
+      showToast('Turnstile 配置已保存', 'success')
+    } catch (err: any) {
+      showToast(err.message || '保存失败', 'error')
+    } finally {
+      setSavingTurnstile(false)
+    }
+  }
+
+  const handleClearTurnstileSecret = async () => {
+    setSavingTurnstile(true)
+    try {
+      const res = await api.updateTurnstileSettings({
+        site_key: turnstileSiteKey.trim(),
+        clear_secret: true,
+      })
+      setTurnstileSecretConfigured(Boolean(res.secret_configured))
+      setTurnstileSecretInput('')
+      showToast('Turnstile Secret Key 已清除', 'success')
+    } catch (err: any) {
+      showToast(err.message || '清除失败', 'error')
+    } finally {
+      setSavingTurnstile(false)
+    }
+  }
   const pwStrength = getPasswordStrength(pwForm.new_password)
   const pwMismatch = Boolean(pwForm.confirm_password && pwForm.new_password !== pwForm.confirm_password)
 
@@ -405,8 +465,8 @@ export function SettingsPage() {
   )
 
   return (
-    <div className="space-y-5 animate-fade-in">
-      <PageHeader title="系统设置" meta={`已托管 ${orgs.length} 个租户 · v${user?.version || '2.6.4'}`} />
+    <div className="space-y-3.5 animate-fade-in">
+      <PageHeader title="系统设置" meta={`已托管 ${orgs.length} 个租户 · v${user?.version || '2.7.3'}`} />
       <div className="border-b border-slate-200">
         <Tabs
           value={tab}
@@ -561,13 +621,13 @@ export function SettingsPage() {
       )}
 
       {tab === 'security' && (
-        <div className="max-w-2xl space-y-5">
+        <div className="max-w-2xl space-y-4">
           {/* Password Card */}
           <Card>
-            <form onSubmit={handleChangePassword} className="space-y-4">
+            <form onSubmit={handleChangePassword} className="space-y-3.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
-                  <h2 className="text-base font-semibold text-slate-900">修改管理员密码</h2>
+                  <h2 className="text-sm font-semibold text-slate-900">修改管理员密码</h2>
                   {user?.is_default_password && <Badge tone="warning">仍在使用默认密码</Badge>}
                 </div>
                 <button
@@ -633,18 +693,18 @@ export function SettingsPage() {
           </Card>
 
           {/* TOTP 2FA Card */}
-          <Card className="space-y-4">
+          <Card className="space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <ShieldCheck className="w-5 h-5 text-blue-600" />
-                <h2 className="text-base font-semibold text-slate-900">两步验证 (TOTP)</h2>
+                <ShieldCheck className="w-4 h-4 text-blue-600" />
+                <h2 className="text-sm font-semibold text-slate-900">两步验证 (TOTP)</h2>
               </div>
               <Badge tone={user?.totp_enabled ? 'success' : 'neutral'}>
                 {user?.totp_enabled ? '已启用' : '未启用'}
               </Badge>
             </div>
             <p className="text-xs text-slate-500 leading-relaxed">
-              开启后，管理员登录、导出组织完整密钥备份以及领取批量任务账密时均需校验 Microsoft Authenticator / Google Authenticator / 1Password 中的 6 位动态口令。
+              开启后，管理员登录、导出组织完整凭证备份以及领取批量任务账密时均需校验身份验证器应用中的 6 位动态口令。
             </p>
 
             {user?.totp_enabled ? (
@@ -773,6 +833,75 @@ export function SettingsPage() {
             >
               吊销其他终端会话
             </Button>
+          </Card>
+
+          {/* Cloudflare Turnstile Card */}
+          <Card>
+            <form onSubmit={handleSaveTurnstile} className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">Cloudflare Turnstile 人机验证</h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    用于公开自助注册页防刷保护，各注册入口可单独启用或关闭。
+                  </p>
+                </div>
+                <Badge tone={turnstileSiteKey && turnstileSecretConfigured ? 'success' : 'neutral'}>
+                  {turnstileSiteKey && turnstileSecretConfigured ? '已就绪' : '未启用'}
+                </Badge>
+              </div>
+
+              <Field label="Site Key（站点公钥）">
+                <Input
+                  value={turnstileSiteKey}
+                  onChange={(e) => setTurnstileSiteKey(e.target.value)}
+                  placeholder="例如：0x4AAAAAAA..."
+                  className="font-mono text-xs"
+                  disabled={!turnstileLoaded}
+                />
+              </Field>
+
+              <Field
+                label="Secret Key（服务端密钥）"
+                hint={turnstileSecretConfigured ? '已加密保存，留空保存可保持不变' : '密钥使用 Fernet 加密存储，永不回显明文'}
+              >
+                <div className="relative">
+                  <Input
+                    type={showTurnstileSecret ? 'text' : 'password'}
+                    value={turnstileSecretInput}
+                    onChange={(e) => setTurnstileSecretInput(e.target.value)}
+                    placeholder={turnstileSecretConfigured ? '已配置，如需更换请输入新密钥' : '输入 Cloudflare Turnstile Secret Key'}
+                    className="font-mono text-xs pr-9"
+                    disabled={!turnstileLoaded}
+                    autoComplete="off"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowTurnstileSecret((v) => !v)}
+                    aria-label={showTurnstileSecret ? '隐藏密钥' : '显示密钥'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    {showTurnstileSecret ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </Field>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Button type="submit" variant="primary" size="sm" loading={savingTurnstile} disabled={!turnstileLoaded}>
+                  保存配置
+                </Button>
+                {turnstileSecretConfigured && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={savingTurnstile}
+                    onClick={handleClearTurnstileSecret}
+                  >
+                    清除密钥
+                  </Button>
+                )}
+              </div>
+            </form>
           </Card>
         </div>
       )}

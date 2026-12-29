@@ -2,6 +2,7 @@ import asyncio
 import random
 import re
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -123,6 +124,11 @@ class GraphClient:
         self._http: Optional[httpx.AsyncClient] = None
         self._token_cache: Dict[str, Tuple[str, float]] = {}
         self._token_locks: Dict[str, asyncio.Lock] = {}
+        self._tenant_cooldown_until: Dict[str, float] = {}
+        self._tenant_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Semaphore]]" = (
+            weakref.WeakKeyDictionary()
+        )
+        self._max_concurrent_per_tenant: int = 6
         self._max_retries = max_retries
 
     def start(self) -> None:
@@ -132,7 +138,7 @@ class GraphClient:
             self._http = httpx.AsyncClient(
                 limits=limits,
                 timeout=timeout,
-                headers={"User-Agent": "MicrosoftGraph-EnterpriseAdmin/2.6"},
+                headers={"User-Agent": "MicrosoftGraph-EnterpriseAdmin/2.7"},
             )
 
     async def close(self) -> None:
@@ -153,6 +159,34 @@ class GraphClient:
             self._token_locks[cache_key] = lock
         return lock
 
+    def _get_tenant_semaphore(self, org_id: str) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        per_loop = self._tenant_semaphores.get(loop)
+        if per_loop is None:
+            per_loop = {}
+            self._tenant_semaphores[loop] = per_loop
+        sem = per_loop.get(org_id)
+        if sem is None:
+            sem = asyncio.Semaphore(self._max_concurrent_per_tenant)
+            per_loop[org_id] = sem
+        return sem
+
+    def _note_tenant_cooldown(self, org_id: str, wait_s: float) -> None:
+        clamped = max(0.0, min(float(wait_s or 0.0), 60.0))
+        if clamped <= 0:
+            return
+        until = time.monotonic() + clamped
+        prev = self._tenant_cooldown_until.get(org_id, 0.0)
+        if until > prev:
+            self._tenant_cooldown_until[org_id] = until
+
+    async def _wait_tenant_cooldown(self, org_id: str) -> None:
+        while True:
+            remaining = self._tenant_cooldown_until.get(org_id, 0.0) - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(remaining, 60.0))
+
     def invalidate_org_token(self, org_id: str) -> None:
         keys_to_drop = [k for k in self._token_cache.keys() if k == org_id or k.startswith(f"{org_id}:")]
         for k in keys_to_drop:
@@ -162,6 +196,9 @@ class GraphClient:
             lock = self._token_locks.get(k)
             if lock is not None and not lock.locked():
                 self._token_locks.pop(k, None)
+        self._tenant_cooldown_until.pop(org_id, None)
+        for per_loop in self._tenant_semaphores.values():
+            per_loop.pop(org_id, None)
 
     def _cache_key(self, creds: GraphCredentials) -> str:
         mode = (creds.auth_type or "secret").strip().lower()
@@ -331,13 +368,15 @@ class GraphClient:
                 headers.update(extra_headers)
 
             try:
-                resp = await self._client().request(
-                    method.upper(),
-                    url,
-                    headers=headers,
-                    params=params if not endpoint.startswith("http") else None,
-                    json=json_body,
-                )
+                await self._wait_tenant_cooldown(creds.org_id)
+                async with self._get_tenant_semaphore(creds.org_id):
+                    resp = await self._client().request(
+                        method.upper(),
+                        url,
+                        headers=headers,
+                        params=params if not endpoint.startswith("http") else None,
+                        json=json_body,
+                    )
             except httpx.HTTPError as exc:
                 if method.upper() not in ("GET", "HEAD"):
                     raise GraphAPIError("写入结果待核实，请先核对目录状态", error_code="WriteUncertain") from exc
@@ -357,6 +396,12 @@ class GraphClient:
             # Retry on throttling / transient server errors
             if method.upper() not in ("GET", "HEAD") and resp.status_code >= 500:
                 raise GraphAPIError("写入结果待核实，请先核对目录状态", status_code=resp.status_code, error_code="WriteUncertain")
+            if resp.status_code == 429:
+                wait_s = self._parse_retry_after(resp, attempt)
+                self._note_tenant_cooldown(creds.org_id, wait_s)
+                if attempt < self._max_retries:
+                    await asyncio.sleep(wait_s)
+                    continue
             if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < self._max_retries:
                 wait_s = self._parse_retry_after(resp, attempt)
                 await asyncio.sleep(wait_s)
@@ -519,6 +564,12 @@ class GraphClient:
 
                     if not throttled:
                         return
+                    if any(
+                        int(sub.get("status") or 0) == 429
+                        for sub in resp["responses"]
+                        if isinstance(sub, dict)
+                    ):
+                        self._note_tenant_cooldown(creds.org_id, max_wait)
                     pending = throttled
                     await asyncio.sleep(max_wait)
 
