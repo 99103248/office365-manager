@@ -454,3 +454,217 @@ def test_gentle_rate_mode_defaults_live_update_and_cancel_aware_pacing(auth_clie
 
     wake_elapsed = asyncio.run(_check_cancel_wakeup())
     assert wake_elapsed < 0.3
+
+
+def test_bootstrap_multi_orgs_script_end_to_end_and_ps51_pkcs1_compat(auth_client, tmp_path):
+    import os
+    import stat
+    import subprocess
+    from pathlib import Path
+    from app.core.security import build_client_assertion_jwt, generate_self_signed_certificate
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    script_path = repo_root / "scripts" / "bootstrap-multi-orgs.sh"
+    assert script_path.exists()
+
+    # Create a mocked `az` CLI executable to simulate 2 consecutive global tenants (Global + 21Vianet China)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    state_file = tmp_path / "az_state.json"
+    state_file.write_text(json.dumps({"login_count": 0, "az_dirs": [], "app_posts": [], "role_grants": []}), encoding="utf-8")
+
+    fake_az = fake_bin / "az"
+    fake_az.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+state_path = Path({str(state_file)!r})
+state = json.loads(state_path.read_text(encoding="utf-8"))
+args = sys.argv[1:]
+
+if args[:2] == ["cloud", "set"]:
+    sys.exit(0)
+if args[:1] == ["logout"]:
+    sys.exit(0)
+if args[:1] == ["login"]:
+    state["login_count"] += 1
+    state["az_dirs"].append(os.environ.get("AZURE_CONFIG_DIR", ""))
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if args[:1] == ["rest"]:
+    method = args[args.index("--method") + 1]
+    url = args[args.index("--url") + 1]
+    body = None
+    if "--body" in args:
+        b_arg = args[args.index("--body") + 1]
+        if b_arg.startswith("@"):
+            body = json.loads(Path(b_arg[1:]).read_text(encoding="utf-8"))
+        else:
+            body = json.loads(b_arg)
+
+    round_no = state["login_count"]
+    if "/organization" in url:
+        if round_no == 1:
+            print(json.dumps({{"value": [{{"id": "55555555-5555-5555-5555-555555555555", "displayName": "Contoso Dev", "verifiedDomains": [{{"name": "contosodev.onmicrosoft.com", "isDefault": True}}]}}]}}))
+        else:
+            print(json.dumps({{"value": [{{"id": "77777777-7777-7777-7777-777777777777", "displayName": "Edu China", "verifiedDomains": [{{"name": "educhina.partner.onmschina.cn", "isDefault": True}}]}}]}}))
+        sys.exit(0)
+
+    if "/servicePrincipals" in url and "00000003-0000-0000-c000-000000000000" in url:
+        roles = [
+            {{"id": f"00000000-0000-0000-0000-00000000000{{i}}", "value": name, "allowedMemberTypes": ["Application"]}}
+            for i, name in enumerate([
+                "User.ReadWrite.All",
+                "User.DeleteRestore.All",
+                "Directory.Read.All",
+                "RoleManagement.Read.Directory",
+                "Organization.Read.All",
+                "Domain.Read.All",
+                "RoleManagement.ReadWrite.Directory",
+                "Directory.ReadWrite.All",
+            ], start=1)
+        ]
+        print(json.dumps({{"value": [{{"id": "graph-sp-obj-id", "appId": "00000003-0000-0000-c000-000000000000", "appRoles": roles}}]}}))
+        sys.exit(0)
+
+    if "/applications" in url and method == "GET":
+        print(json.dumps({{"value": []}}))
+        sys.exit(0)
+
+    if "/applications" in url and method == "POST":
+        state["app_posts"].append(body)
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        cid = "66666666-6666-6666-6666-666666666666" if round_no == 1 else "88888888-8888-8888-8888-888888888888"
+        print(json.dumps({{"id": f"app-obj-{{round_no}}", "appId": cid}}))
+        sys.exit(0)
+
+    if url.endswith("/servicePrincipals") and method == "POST":
+        print(json.dumps({{"id": f"sp-obj-{{round_no}}"}}))
+        sys.exit(0)
+
+    if "/servicePrincipals?" in url and method == "GET":
+        print(json.dumps({{"value": []}}))
+        sys.exit(0)
+
+    if "/appRoleAssignments" in url and method == "GET":
+        print(json.dumps({{"value": []}}))
+        sys.exit(0)
+
+    if "/appRoleAssignments" in url and method == "POST":
+        state["role_grants"].append(body["appRoleId"])
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        print(json.dumps({{"id": "grant-ok"}}))
+        sys.exit(0)
+
+    if "/roleDefinitions" in url:
+        print(json.dumps({{"value": [{{"id": "fe930be7-5e62-47db-91af-98c3a49a38b1", "displayName": "User Administrator"}}]}}))
+        sys.exit(0)
+
+    if "/roleAssignments" in url and method == "GET":
+        print(json.dumps({{"value": []}}))
+        sys.exit(0)
+
+    if "/roleAssignments" in url and method == "POST":
+        print(json.dumps({{"id": "ua-assigned"}}))
+        sys.exit(0)
+
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_az.chmod(0o755)
+
+    out_json = tmp_path / "o365_orgs_import.json"
+    # Interactive stdin sequence for 2 globals:
+    # Global 1: cloud="1", name="" (accept suggested), notes="E5 Dev #1", continue="" (Enter)
+    # Global 2: cloud="2", name="某高校教育版", notes="A1P", continue="q" (exit)
+    user_input = "1\n\nE5 Dev #1\n\n2\n某高校教育版\nA1P\nq\n"
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+    proc = subprocess.run(
+        [str(script_path), "--output", str(out_json), "--days", "365"],
+        input=user_input,
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    assert "本次共处理 2 个全局" in proc.stdout
+
+    # Verify 0600 file mode on output JSON
+    mode = stat.S_IMODE(out_json.stat().st_mode)
+    assert mode == 0o600
+
+    # Verify isolated AZURE_CONFIG_DIR per round and complete cleanup
+    final_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert final_state["login_count"] == 2
+    assert len(final_state["az_dirs"]) == 2
+    assert final_state["az_dirs"][0] != final_state["az_dirs"][1]
+    assert not Path(final_state["az_dirs"][0]).exists()
+    assert not Path(final_state["az_dirs"][1]).exists()
+
+    # Verify strictly 6 least-privilege permissions per tenant (no high-privilege ReadWrite roles requested)
+    assert len(final_state["app_posts"]) == 2
+    for app_body in final_state["app_posts"]:
+        req_roles = app_body["requiredResourceAccess"][0]["resourceAccess"]
+        assert len(req_roles) == 6
+        req_ids = {r["id"] for r in req_roles}
+        assert "00000000-0000-0000-0000-000000000007" not in req_ids  # RoleManagement.ReadWrite.Directory excluded
+        assert "00000000-0000-0000-0000-000000000008" not in req_ids  # Directory.ReadWrite.All excluded
+    assert len(final_state["role_grants"]) == 12  # 6 per tenant
+
+    # Verify distinct per-tenant X.509 certificates and lossless panel import
+    exported_records = json.loads(out_json.read_text(encoding="utf-8"))
+    assert len(exported_records) == 2
+    assert exported_records[0]["cloud_env"] == "global"
+    assert exported_records[1]["cloud_env"] == "china"
+    assert exported_records[0]["cert_thumbprint"] != exported_records[1]["cert_thumbprint"]
+
+    imp_res = auth_client.post(
+        "/api/orgs/import",
+        files={"file": ("o365_orgs_import.json", out_json.read_bytes(), "application/json")},
+    )
+    assert imp_res.status_code == 200, imp_res.text
+    assert imp_res.json() == {"added": 2, "errors": []}
+
+    # Also verify Windows PowerShell 5.1 PKCS#1 (-----BEGIN RSA PRIVATE KEY-----) compatibility
+    b_ps51 = generate_self_signed_certificate("PS51-Compat", 365)
+    priv_obj = serialization.load_pem_private_key(b_ps51["private_key_pem"].encode("utf-8"), password=None)
+    pkcs1_pem = priv_obj.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.TraditionalOpenSSL,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    assert "-----BEGIN RSA PRIVATE KEY-----" in pkcs1_pem
+
+    ps51_json = json.dumps(
+        [
+            {
+                "name": "PS51 PKCS1 Cert Org",
+                "cloud_env": "global",
+                "tenant_id": "99999999-9999-9999-9999-999999999999",
+                "client_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "auth_type": "certificate",
+                "cert_pem": b_ps51["cert_pem"],
+                "cert_private_key": pkcs1_pem,
+            }
+        ]
+    ).encode("utf-8")
+    imp_ps51 = auth_client.post(
+        "/api/orgs/import",
+        files={"file": ("ps51.json", ps51_json, "application/json")},
+    )
+    assert imp_ps51.status_code == 200
+    assert imp_ps51.json() == {"added": 1, "errors": []}
+    jwt_token = build_client_assertion_jwt(
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        "https://login.microsoftonline.com/99999999-9999-9999-9999-999999999999/oauth2/v2.0/token",
+        b_ps51["cert_pem"],
+        pkcs1_pem,
+    )
+    assert len(jwt_token.split(".")) == 3
+

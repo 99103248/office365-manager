@@ -135,6 +135,25 @@ m365.example.com {
 - **温和速率模式（防风控节流）**：面向开发版/教育版多全局场景，系统默认批量并发已调优为 `2`、单条操作间隔 `600 ms`（附带 `±30%` 随机抖动），跨租户连通性/权限巡检与全局搜人默认双路错峰执行，避免触发 Entra / Graph 反滥用限流。
 - **客户端密钥（兼容）**：Entra 网页端创建密钥最长支持 24 个月；如需更长有效期可通过 Graph API `POST /v1.0/applications/{objectId}/addPassword` 创建，建议优先迁移至 X.509 证书认证。
 
+### 4. 多全局本地一键批量初始化脚本（免手点网页、防串号关联）
+
+当需要接入多个开发版 / 教育版全局时，可在**你自己的本地电脑**运行仓库自带的交互式批量初始化脚本（基于微软官方 Azure CLI `az login --use-device-code`），无需逐个去 Entra 网页后台手动点选：
+
+- **跨环境物理隔离**：采用设备码模式，可在每个全局各自独立的指纹浏览器窗口或无痕窗口确认授权（零浏览器 Cookie 混用、全局管理员账密绝不经过云服务器机房 IP），每完成 1 个全局立即彻底销毁临时 `AZURE_CONFIG_DIR` 令牌缓存。
+- **一户一证 + 最小权限**：为每个全局独立生成全新 RSA-2048 X.509 证书，自动创建应用注册、上传公钥、授予上述 **6 项最小应用权限**管理员同意并分配 **`User Administrator`** 角色，增量汇总至同一个 `o365_orgs_import.json`（仅当前系统用户可读）。
+
+```powershell
+# Windows (支持 Windows PowerShell 5.1 与 PowerShell 7+，仅需安装 Azure CLI: winget install -e --id Microsoft.AzureCLI)
+powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap-multi-orgs.ps1
+```
+
+```bash
+# macOS / Linux (需安装 az、openssl、python3)
+./scripts/bootstrap-multi-orgs.sh
+```
+
+全部全局循环跑完后，将生成的 `o365_orgs_import.json` 拖入面板 **「组织管理 → 导入 / 导出 → 导入配置」** 即可一次性加密入库（导入后请及时删除或加密归档本地 JSON 文件）。
+
 ## 本地开发
 
 ```bash
