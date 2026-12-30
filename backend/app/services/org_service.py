@@ -10,7 +10,7 @@ import weakref
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.security import (
@@ -175,6 +175,40 @@ def get_alert_settings(db: Session) -> Dict[str, int]:
     }
 
 
+class DuplicateTenantWarningError(ValueError):
+    """Raised when saving another org with the same tenant_id in the same cloud without explicit confirmation."""
+
+
+def _check_duplicate_org_credentials(
+    db: Session,
+    cloud_env: str,
+    tenant_id: str,
+    client_id: str,
+    exclude_org_id: Optional[str] = None,
+    allow_duplicate_tenant: bool = False,
+) -> None:
+    stmt = select(Organization).where(
+        Organization.cloud_env == cloud_env,
+        func.lower(Organization.tenant_id) == tenant_id.strip().lower(),
+    )
+    if exclude_org_id:
+        stmt = stmt.where(Organization.id != exclude_org_id)
+    same_tenant_orgs = list(db.scalars(stmt).all())
+    if not same_tenant_orgs:
+        return
+
+    norm_cid = client_id.strip().lower()
+    for other in same_tenant_orgs:
+        if other.client_id.strip().lower() == norm_cid:
+            raise ValueError(f"相同的 API 配置（Tenant ID + Client ID）已存在于组织「{other.name}」，请勿重复添加")
+
+    if not allow_duplicate_tenant:
+        names = "、".join(o.name for o in same_tenant_orgs[:3])
+        raise DuplicateTenantWarningError(
+            f"相同租户（Tenant ID）已存在于组织「{names}」，如确认需使用不同应用凭证接入请勾选确认后重试"
+        )
+
+
 def create_organization(
     db: Session,
     name: str,
@@ -187,6 +221,7 @@ def create_organization(
     auth_type: str = "secret",
     cert_pem: Optional[str] = None,
     cert_private_key: Optional[str] = None,
+    allow_duplicate_tenant: bool = False,
 ) -> Organization:
     name = name.strip()
     tenant_id = (tenant_id or "").strip()
@@ -228,6 +263,14 @@ def create_organization(
     if existing:
         raise ValueError(f"组织名称「{name}」已存在")
 
+    _check_duplicate_org_credentials(
+        db,
+        cloud_env=cloud_env,
+        tenant_id=tenant_id,
+        client_id=client_id,
+        allow_duplicate_tenant=allow_duplicate_tenant,
+    )
+
     org = Organization(
         id=str(uuid.uuid4()),
         name=name,
@@ -262,12 +305,14 @@ def update_organization(
     auth_type: Optional[str] = None,
     cert_pem: Optional[str] = None,
     cert_private_key: Optional[str] = None,
+    allow_duplicate_tenant: bool = False,
 ) -> Organization:
     org = db.get(Organization, org_id)
     if not org:
         raise ValueError("未找到指定组织")
 
     creds_changed = False
+    identity_changed = False
     if name is not None:
         clean_name = name.strip()
         if not clean_name:
@@ -284,14 +329,19 @@ def update_organization(
         if env != org.cloud_env:
             org.cloud_env = env
             creds_changed = True
+            identity_changed = True
     if tenant_id is not None:
         clean_tid = validate_tenant_or_client_id(tenant_id, "Tenant ID")
         if clean_tid != org.tenant_id:
+            if clean_tid.lower() != org.tenant_id.lower():
+                identity_changed = True
             org.tenant_id = clean_tid
             creds_changed = True
     if client_id is not None:
         clean_cid = validate_tenant_or_client_id(client_id, "Client ID")
         if clean_cid != org.client_id:
+            if clean_cid.lower() != org.client_id.lower():
+                identity_changed = True
             org.client_id = clean_cid
             creds_changed = True
 
@@ -340,6 +390,16 @@ def update_organization(
 
     if notes is not None:
         org.notes = notes.strip()
+
+    if identity_changed:
+        _check_duplicate_org_credentials(
+            db,
+            cloud_env=org.cloud_env,
+            tenant_id=org.tenant_id,
+            client_id=org.client_id,
+            exclude_org_id=org.id,
+            allow_duplicate_tenant=allow_duplicate_tenant,
+        )
 
     if creds_changed:
         check_org_tasks(db, org_id)
@@ -700,6 +760,7 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
     dir_roles_unknown = False
     dir_roles_error: Optional[str] = None
     detected_secret_exp: Optional[datetime] = None
+    active_core_licenses: List[Dict[str, Any]] = []
 
     try:
         if prev_status != "ok":
@@ -710,9 +771,53 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
         if isinstance(raw_roles, list):
             granted_app_perms = sorted({str(r).strip() for r in raw_roles if str(r).strip()})
 
-        await graph_client.request(creds, "GET", "/subscribedSkus", params={"$select": "skuId"})
+        skus_resp = await graph_client.request(
+            creds,
+            "GET",
+            "/subscribedSkus",
+            params={"$select": "skuId,skuPartNumber,capabilityStatus,prepaidUnits,consumedUnits"},
+        )
         latency_ms = int((time.monotonic() - start) * 1000)
         api_status = "ok"
+
+        skus_raw = skus_resp.get("value") if isinstance(skus_resp, dict) and isinstance(skus_resp.get("value"), list) else []
+        if skus_raw:
+            with db_session() as db:
+                sku_map = get_sku_map(db)
+            for sku in skus_raw:
+                if not isinstance(sku, dict):
+                    continue
+                capability = sku.get("capabilityStatus") or "Unknown"
+                if capability not in ("Enabled", "Warning"):
+                    continue
+                sku_id = sku.get("skuId") or ""
+                sku_part = sku.get("skuPartNumber") or ""
+                prepaid = sku.get("prepaidUnits") or {}
+                enabled = int(prepaid.get("enabled") or 0)
+                warning = int(prepaid.get("warning") or 0)
+                suspended = int(prepaid.get("suspended") or 0)
+                total = enabled + warning + suspended
+                if total <= 0:
+                    continue
+                product_name = sku_map.get(sku_part) or sku_part.replace("_", " ").title()
+                if is_free_or_viral_sku(sku_part, product_name):
+                    continue
+                used = int(sku.get("consumedUnits") or 0)
+                active_seats = enabled if capability == "Enabled" else enabled + warning
+                available = max(active_seats - used, 0)
+                active_core_licenses.append(
+                    {
+                        "sku_id": sku_id,
+                        "sku_part_number": sku_part,
+                        "product_name": product_name,
+                        "capability_status": capability,
+                        "status_label": CAPABILITY_STATUS_LABELS.get(capability, capability),
+                        "total": total,
+                        "used": used,
+                        "available": available,
+                    }
+                )
+            active_core_licenses.sort(key=lambda x: (-x["total"], x["product_name"]))
 
         sp_oid = str(claims.get("oid") or "").strip()
         if not sp_oid:
@@ -866,6 +971,8 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
         "directory_roles_error": dir_roles_error,
         "missing_required": missing_required,
         "missing_recommended": missing_recommended,
+        "has_active_core_licenses": bool(active_core_licenses),
+        "active_core_licenses": active_core_licenses,
         "secret_expires_at": to_utc_iso(detected_secret_exp)
         if detected_secret_exp
         else (org_serialized or {}).get("secret_expires_at"),
@@ -886,6 +993,7 @@ async def check_all_organizations_permissions() -> Dict[str, Any]:
             "full_admin": 0,
             "partial": 0,
             "error": 0,
+            "with_active_licenses": 0,
             "results": [],
         }
 
@@ -918,6 +1026,8 @@ async def check_all_organizations_permissions() -> Dict[str, Any]:
                     "directory_roles_error": str(exc),
                     "missing_required": [],
                     "missing_recommended": [],
+                    "has_active_core_licenses": False,
+                    "active_core_licenses": [],
                     "checked_at": to_utc_iso(utcnow()),
                 }
 
@@ -928,6 +1038,7 @@ async def check_all_organizations_permissions() -> Dict[str, Any]:
     full_admin_count = sum(1 for r in results if r.get("privilege_mode") == "full_admin")
     partial_count = sum(1 for r in results if r["status"] == "partial")
     err_count = sum(1 for r in results if r["status"] == "error")
+    with_active_licenses = sum(1 for r in results if r.get("has_active_core_licenses"))
     return {
         "total": len(results),
         "ok": ok_count,
@@ -936,6 +1047,7 @@ async def check_all_organizations_permissions() -> Dict[str, Any]:
         "full_admin": full_admin_count,
         "partial": partial_count,
         "error": err_count,
+        "with_active_licenses": with_active_licenses,
         "results": results,
     }
 
@@ -947,7 +1059,16 @@ def org_csv_template() -> str:
 def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str, Any]:
     added = 0
     errors: List[str] = []
-    existing_names = set(db.scalars(select(Organization.name)).all())
+    existing_rows = list(db.scalars(select(Organization)).all())
+    existing_names = {o.name for o in existing_rows}
+    existing_apis = {
+        (o.cloud_env, o.tenant_id.strip().lower(), o.client_id.strip().lower()): o.name
+        for o in existing_rows
+    }
+    existing_tenants = {
+        (o.cloud_env, o.tenant_id.strip().lower()): o.name
+        for o in existing_rows
+    }
 
     for idx, rec in enumerate(records, start=1):
         label = rec.get("_label") or f"第 {idx} 条"
@@ -1012,6 +1133,15 @@ def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str,
             errors.append(f"{label}组织名称「{name}」已存在")
             continue
 
+        api_key = (cloud_env, tenant_id.lower(), client_id.lower())
+        tenant_key = (cloud_env, tenant_id.lower())
+        if api_key in existing_apis:
+            errors.append(f"{label}相同的 API 配置已存在于组织「{existing_apis[api_key]}」，已跳过")
+            continue
+        if tenant_key in existing_tenants:
+            errors.append(f"{label}相同租户（Tenant ID）已存在于组织「{existing_tenants[tenant_key]}」，已跳过以防重复添加")
+            continue
+
         db.add(
             Organization(
                 id=str(uuid.uuid4()),
@@ -1030,6 +1160,8 @@ def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str,
             )
         )
         existing_names.add(name)
+        existing_apis[api_key] = name
+        existing_tenants[tenant_key] = name
         added += 1
 
     if added > 0:
@@ -1187,6 +1319,8 @@ _FREE_OR_VIRAL_EXACT = {
 }
 
 _CORE_SKU_PREFIXES = (
+    "DEVELOPERPACK",
+    "M365EDU_",
     "ENTERPRISEPACK",
     "ENTERPRISEPREMIUM",
     "SPE_E",

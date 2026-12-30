@@ -1,27 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   Building2,
-  ShieldCheck,
+  ChevronRight,
   CreditCard,
   FileClock,
-  ChevronRight,
-  Activity,
   KeyRound,
   ListChecks,
   LogIn,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Upload,
   Users,
   UsersRound,
 } from 'lucide-react'
 import { api } from '../api/client'
-import type { DashboardData, Organization, TenantSummary } from '../api/types'
-import { OrgMark } from '../components/OrgMark'
+import type {
+  BatchTaskType,
+  DashboardData,
+  Organization,
+  OrgPermissionCheckResult,
+  TenantSummary,
+} from '../api/types'
 import { CloudArt } from '../components/CloudArt'
+import { OrgMark } from '../components/OrgMark'
+import { OrgFormModal, OrgImportModal, OrgPermissionModal, OrgSummaryModal } from '../components/OrgModals'
 import { useToast } from '../components/Toast'
 import { useOrg } from '../context/OrgContext'
 import { useOrgOptimistic } from '../lib/optimistic'
@@ -31,7 +38,6 @@ import {
   Button,
   Card,
   CardGridSkeleton,
-  EmptyState,
   InlineProgress,
   Notice,
   PageHeader,
@@ -42,10 +48,11 @@ import {
 import {
   AUDIT_CATEGORY_LABELS,
   AUDIT_STATUS_LABELS,
+  classifyLicenseAlerts,
   formatDateTime,
   isFreeOrViralSku,
-  isUnlimitedSkuCap,
 } from '../utils/format'
+import { TaskWizard } from './tasks/TaskWizard'
 
 const STATUS_TONE: Record<string, 'neutral' | 'primary' | 'warning' | 'success' | 'danger'> = {
   pending: 'neutral',
@@ -59,9 +66,13 @@ const STATUS_TONE: Record<string, 'neutral' | 'primary' | 'warning' | 'success' 
 function OrgSummaryCard({
   org,
   onSummary,
+  onOpenSummary,
+  onNewTask,
 }: {
   org: Organization
   onSummary: (orgId: string, summary: TenantSummary | null) => void
+  onOpenSummary: (org: Organization) => void
+  onNewTask: (org: Organization) => void
 }) {
   const navigate = useNavigate()
   const { setActiveOrgId, mergeOrgStatus } = useOrg()
@@ -93,37 +104,31 @@ function OrgSummaryCard({
     if (core.length === 0) {
       return { kind: 'onlyFree' as const, freeCount: free.length }
     }
-    const finite = core.filter((l) => (l.total || 0) > 0 && !isUnlimitedSkuCap(l.total || 0))
-    if (finite.length > 0) {
+    const withSeats = core.filter((l) => (l.total || 0) > 0)
+    if (withSeats.length > 0) {
       let used = 0
       let total = 0
-      for (const l of finite) {
+      let available = 0
+      for (const l of withSeats) {
         used += l.used || 0
         total += l.total || 0
+        available += l.available || 0
       }
       return {
         kind: 'finite' as const,
         used,
         total,
+        available,
         percent: total > 0 ? Math.round((used / total) * 100) : 0,
       }
     }
-    const totalUsed = core.reduce((acc, l) => acc + (l.used || 0), 0)
-    const soonest = core
-      .filter((l) => l.days_until_renewal !== null && l.days_until_renewal !== undefined && l.is_expiring_soon)
-      .sort((a, b) => (a.days_until_renewal ?? 999) - (b.days_until_renewal ?? 999))[0]
-    return {
-      kind: 'unlimited' as const,
-      label: core.length === 1 ? core[0].product_name : `${core.length} 项正式订阅`,
-      used: totalUsed,
-      renewalDays: soonest?.days_until_renewal ?? null,
-    }
+    return null
   }, [summary])
 
   const primaryDomain =
     summary?.verified_domains?.find((d) => d.is_default)?.id || summary?.verified_domains?.[0]?.id
 
-  const openDetail = () => navigate(`/orgs?summary=${encodeURIComponent(org.id)}`)
+  const openDetail = () => onOpenSummary(org)
   const hoverTimerRef = useRef<number | null>(null)
   const clearHover = () => {
     if (hoverTimerRef.current !== null) {
@@ -132,32 +137,74 @@ function OrgSummaryCard({
     }
   }
   useEffect(() => clearHover, [])
-  const status = summary?.organization && (summary.organization.api_checked_at || '') > (org.api_checked_at || '')
-    ? summary.organization : org
+  const status =
+    summary?.organization && (summary.organization.api_checked_at || '') > (org.api_checked_at || '')
+      ? summary.organization
+      : org
+
   return (
     <Card className="relative flex flex-col gap-2.5 min-w-0 overflow-hidden">
       <InlineProgress active={fetching} />
       <div className="flex items-center gap-2.5">
         <OrgMark org={org} />
         <div className="flex-1 min-w-0">
-          <button type="button" className="block text-left font-semibold text-lg truncate max-w-full hover:text-blue-600" title={org.name} onClick={openDetail}>
+          <button
+            type="button"
+            className="block text-left font-semibold text-lg truncate max-w-full hover:text-blue-600"
+            title={org.name}
+            onClick={openDetail}
+          >
             {org.name}
           </button>
-          <p className="text-xs text-slate-500 truncate" title={primaryDomain}>{primaryDomain || (loading ? '正在读取域名…' : '未获取到域名')}</p>
+          <p className="text-xs text-slate-500 truncate" title={primaryDomain}>
+            {primaryDomain || (loading ? '正在读取域名…' : '未获取到域名')}
+          </p>
         </div>
-        {summary && summary.alerts_count > 0 && (
-          <button type="button" className="shrink-0" title="查看许可预警" onClick={openDetail}>
-            <Badge tone="warning"><AlertTriangle className="w-3.5 h-3.5" />{summary.alerts_count} 预警</Badge>
-          </button>
-        )}
+        {summary &&
+          (() => {
+            const { seriousCount, renewalCount, soonestRenewalDays } = classifyLicenseAlerts(summary.licenses)
+            if (seriousCount > 0) {
+              return (
+                <button type="button" className="shrink-0" title="查看许可预警" onClick={openDetail}>
+                  <Badge tone="warning">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    {seriousCount} 预警
+                  </Badge>
+                </button>
+              )
+            }
+            if (renewalCount > 0) {
+              return (
+                <button
+                  type="button"
+                  className="shrink-0 text-[12px] text-slate-400 hover:text-slate-600 bg-slate-100/80 px-2 py-0.5 rounded-full transition-colors cursor-pointer"
+                  title="查看订阅续期信息"
+                  onClick={openDetail}
+                >
+                  {soonestRenewalDays === 0
+                    ? '今日续期'
+                    : soonestRenewalDays !== null
+                      ? `${soonestRenewalDays} 天后续期`
+                      : '近期续期'}
+                </button>
+              )
+            }
+            return null
+          })()}
       </div>
       <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500 items-center">
         <span className="inline-flex gap-1.5 items-center">
           <StatusDot status={status.api_status} />
-          {status.api_status === 'ok' ? `正常${status.api_latency_ms ? ' · ' + status.api_latency_ms + ' ms' : ''}`
-            : status.api_status === 'error' ? '连接异常' : '未检测'}
+          {status.api_status === 'ok'
+            ? `正常${status.api_latency_ms ? ' · ' + status.api_latency_ms + ' ms' : ''}`
+            : status.api_status === 'error'
+              ? '连接异常'
+              : '未检测'}
         </span>
-        <span className="border-l border-slate-200 pl-3">{org.cloud_env_label}{summary?.country_code && ' · ' + summary.country_code}</span>
+        <span className="border-l border-slate-200 pl-3">
+          {org.cloud_env_label}
+          {summary?.country_code && ' · ' + summary.country_code}
+        </span>
         {(status.auth_type === 'certificate' || status.privilege_mode === 'least_privilege') && (
           <span className="border-l border-slate-200 pl-3 text-emerald-700 font-medium">
             {[
@@ -177,11 +224,14 @@ function OrgSummaryCard({
       ) : summary && !error ? (
         <div className="space-y-2">
           <div className="flex items-baseline gap-2 text-sm text-slate-500">
-            <strong className="text-[22px] text-slate-900 tabular-nums leading-tight">{summary.total_users ?? '—'}</strong>
+            <strong className="text-[22px] text-slate-900 tabular-nums leading-tight">
+              {summary.total_users ?? '—'}
+            </strong>
             <span>用户</span>
             {optimistic.isSyncing && <Badge tone="primary">同步中</Badge>}
             <span className="ml-auto inline-flex gap-1.5 items-center text-xs tabular-nums">
-              <ShieldCheck className="w-4 h-4" />全局管理员 {summary.global_admin_count ?? '—'}
+              <ShieldCheck className="w-4 h-4" />
+              全局管理员 {summary.global_admin_count ?? '—'}
             </span>
           </div>
           {licStats ? (
@@ -189,23 +239,14 @@ function OrgSummaryCard({
               <div className="rounded-lg bg-slate-50/80 border border-slate-100 px-2.5 py-1.5 h-[42px] flex items-center text-xs text-slate-500">
                 免费或试用订阅 ({licStats.freeCount})
               </div>
-            ) : licStats.kind === 'unlimited' ? (
-              <div className="rounded-lg bg-slate-50/80 border border-slate-100 px-2.5 py-1.5 h-[42px] flex items-center justify-between gap-2 text-xs">
-                <span className="text-slate-700 font-medium truncate">{licStats.label}</span>
-                <span className="text-slate-500 shrink-0 tabular-nums">
-                  {licStats.used > 0 ? `已用 ${licStats.used.toLocaleString('zh-CN')}` : '充足'}
-                  {licStats.renewalDays !== null && (
-                    <span className={licStats.renewalDays <= 15 ? 'text-amber-600 font-medium ml-1' : 'ml-1'}>
-                      · {licStats.renewalDays > 0 ? `${licStats.renewalDays} 天后到期` : licStats.renewalDays === 0 ? '今天到期' : '已到期'}
-                    </span>
-                  )}
-                </span>
-              </div>
             ) : (
-              <div className="rounded-lg bg-slate-50/80 border border-slate-100 px-2.5 py-1.5 h-[42px] flex flex-col justify-center gap-1">
-                <div className="flex items-center justify-between text-xs text-slate-500 tabular-nums">
-                  <span>许可使用率</span>
-                  <span>
+              <div
+                className="rounded-lg bg-slate-50/80 border border-slate-100 px-2.5 py-1.5 h-[42px] flex flex-col justify-center gap-1"
+                title={`已用 ${licStats.used.toLocaleString('zh-CN')} / 总计 ${licStats.total.toLocaleString('zh-CN')} · 可用 ${licStats.available.toLocaleString('zh-CN')}`}
+              >
+                <div className="flex items-center justify-between text-xs text-slate-500 tabular-nums gap-2">
+                  <span className="shrink-0">许可使用率</span>
+                  <span className="truncate">
                     {licStats.used.toLocaleString('zh-CN')} / {licStats.total.toLocaleString('zh-CN')} ({licStats.percent}%)
                   </span>
                 </div>
@@ -224,7 +265,9 @@ function OrgSummaryCard({
       ) : (
         <div className="flex items-center gap-3 text-xs text-amber-700 min-h-[74px]">
           概况读取失败
-          <Button size="xs" loading={fetching} onClick={() => refetch()}>重试</Button>
+          <Button size="xs" loading={fetching} onClick={() => refetch()}>
+            重试
+          </Button>
         </div>
       )}
 
@@ -253,12 +296,7 @@ function OrgSummaryCard({
         >
           用户管理
         </Button>
-        <Button
-          size="xs"
-          variant="secondary"
-          className="flex-1"
-          onClick={() => navigate(`/orgs?summary=${encodeURIComponent(org.id)}`)}
-        >
+        <Button size="xs" variant="secondary" className="flex-1" onClick={openDetail}>
           租户概况
         </Button>
         <Button
@@ -267,7 +305,7 @@ function OrgSummaryCard({
           title="为该组织新建批量任务"
           aria-label={`为 ${org.name} 新建批量任务`}
           className="px-2.5 shrink-0"
-          onClick={() => navigate(`/tasks?new=1&org=${encodeURIComponent(org.id)}`)}
+          onClick={() => onNewTask(org)}
         >
           <Plus className="w-3.5 h-3.5" />
         </Button>
@@ -276,8 +314,18 @@ function OrgSummaryCard({
   )
 }
 
-function Metric({ label, value, detail, icon, onClick }: {
-  label: string; value: React.ReactNode; detail: React.ReactNode; icon: React.ReactNode; onClick?: () => void
+function Metric({
+  label,
+  value,
+  detail,
+  icon,
+  onClick,
+}: {
+  label: string
+  value: React.ReactNode
+  detail: React.ReactNode
+  icon: React.ReactNode
+  onClick?: () => void
 }) {
   const Tag = onClick ? 'button' : 'div'
   return (
@@ -297,10 +345,53 @@ function Metric({ label, value, detail, icon, onClick }: {
 export function DashboardPage() {
   const navigate = useNavigate()
   const { showToast } = useToast()
-  const { orgs, activeOrg, refreshOrgs } = useOrg()
+  const { orgs, activeOrg, setActiveOrgId, mergeOrgStatus, refreshOrgs } = useOrg()
   const [testingAll, setTestingAll] = useState(false)
   const [summaries, setSummaries] = useState<Partial<Record<string, TenantSummary | null>>>({})
   const [alertsOnly, setAlertsOnly] = useState(false)
+  const [showAllOrgs, setShowAllOrgs] = useState(false)
+
+  // In-place modals (closing returns right back to Dashboard)
+  const [summaryOrg, setSummaryOrg] = useState<Organization | null>(null)
+  const [checkingPermId, setCheckingPermId] = useState<string | null>(null)
+  const [permModal, setPermModal] = useState<{ open: boolean; title: string; results: OrgPermissionCheckResult[] }>({
+    open: false,
+    title: '连接与权限检测结果',
+    results: [],
+  })
+  const [orgFormOpen, setOrgFormOpen] = useState(false)
+  const [orgImportOpen, setOrgImportOpen] = useState(false)
+  const [taskWizard, setTaskWizard] = useState<{
+    open: boolean
+    orgId: string
+    kind?: BatchTaskType
+    step?: 1 | 2
+  }>({ open: false, orgId: '' })
+
+  const handleCheckOrgPermissions = async (org: Organization) => {
+    setCheckingPermId(org.id)
+    try {
+      const res = await api.checkOrgPermissions(org.id)
+      if (res.organization) mergeOrgStatus(res.organization)
+      setPermModal({
+        open: true,
+        title: `${org.name} · 连接与权限检测`,
+        results: [res],
+      })
+      const nextStatus = res.ok ? 'ok' : 'error'
+      if (org.api_status !== nextStatus) {
+        invalidate('dashboard:')
+        invalidate(`summary:${org.id}`)
+      } else {
+        invalidate('dashboard:', false, true)
+      }
+      await refreshOrgs()
+    } catch (err: any) {
+      showToast(err.message || '权限检测失败', 'error')
+    } finally {
+      setCheckingPermId(null)
+    }
+  }
 
   const handleSummary = useCallback((orgId: string, summary: TenantSummary | null) => {
     setSummaries((prev) => (prev[orgId] === summary ? prev : { ...prev, [orgId]: summary }))
@@ -318,9 +409,14 @@ export function DashboardPage() {
   const handleTestAll = async () => {
     setTestingAll(true)
     try {
+      const prevStatusById = new Map(orgs.map((o) => [o.id, o.api_status]))
       const res = await api.testAllOrgs()
       showToast(`检测完成：可用 ${res.ok}，异常 ${res.error}`, res.error > 0 ? 'warning' : 'success')
-      invalidate('summary:')
+      for (const item of res.results || []) {
+        if (prevStatusById.get(item.id) !== item.api_status) {
+          invalidate(`summary:${item.id}`)
+        }
+      }
       await Promise.all([refetch(true), refreshOrgs()])
     } catch (err: any) {
       showToast(err.message || '检测失败', 'error')
@@ -329,40 +425,38 @@ export function DashboardPage() {
     }
   }
 
-  const [showAllOrgs, setShowAllOrgs] = useState(false)
-
-  // Merge live summaries with SQLite cached snapshots across ALL organizations so KPIs are never limited to 9 cards
+  // Merge live summaries with SQLite cached snapshots across ALL organizations
   const allOrgMetrics = orgs.map((org) => {
     const s = summaries[org.id]
     const totalUsers = s ? s.total_users : (org.cached_total_users ?? null)
-    const alertsCount = s ? s.alerts_count : (org.cached_alerts_count ?? null)
+    const classified = s ? classifyLicenseAlerts(s.licenses) : null
     const globalAdmins = s ? s.global_admin_count : null
-    return { org, s, totalUsers, alertsCount, globalAdmins }
+    return { org, s, totalUsers, classified, globalAdmins }
   })
 
   const counted = allOrgMetrics.filter((m) => m.totalUsers !== null && m.totalUsers !== undefined)
-  const alertCounted = allOrgMetrics.filter((m) => m.alertsCount !== null && m.alertsCount !== undefined)
+  const loadedMetrics = allOrgMetrics.filter((m) => m.s !== null && m.s !== undefined)
   const users = counted.reduce((n, m) => n + (m.totalUsers || 0), 0)
-  const alerts = alertCounted.reduce((n, m) => n + (m.alertsCount || 0), 0)
-  const affected = allOrgMetrics.filter((m) => (m.alertsCount || 0) > 0).length
+  const seriousAlerts = loadedMetrics.reduce((n, m) => n + (m.classified?.seriousCount || 0), 0)
+  const seriousAffected = loadedMetrics.filter((m) => (m.classified?.seriousCount || 0) > 0).length
+  const renewalAlerts = loadedMetrics.reduce((n, m) => n + (m.classified?.renewalCount || 0), 0)
+  const renewalAffected = loadedMetrics.filter((m) => (m.classified?.renewalCount || 0) > 0).length
+  const hasFilterTarget = seriousAffected > 0 || renewalAffected > 0
   const complete = orgs.length > 0 && counted.length === orgs.length
   const allLoaded = orgs.length > 0 && allOrgMetrics.every((m) => m.s && m.globalAdmins !== null)
   const admins = allOrgMetrics.reduce((n, m) => n + (m.globalAdmins || 0), 0)
 
-  const filtering = alertsOnly && affected > 0
-  const baseOrgs = filtering
-    ? orgs.filter((o) => ((summaries[o.id]?.alerts_count ?? o.cached_alerts_count) || 0) > 0)
-    : orgs
-  const visibleOrgs = showAllOrgs || filtering ? baseOrgs : baseOrgs.slice(0, 9)
+  const filtering = alertsOnly && hasFilterTarget
+  const visibleOrgs = showAllOrgs || filtering ? orgs : orgs.slice(0, 9)
   const anyVisiblePending = visibleOrgs.some((o) => summaries[o.id] === undefined)
   const partial = anyVisiblePending ? '同步中' : '已统计'
 
-  const currentStatus = orgs.map(org => {
+  const currentStatus = orgs.map((org) => {
     const latest = summaries[org.id]?.organization
     return latest && (latest.api_checked_at || '') > (org.api_checked_at || '') ? latest : org
   })
-  const problemOrgs = currentStatus.filter(o => o.api_status === 'error')
-  const healthyCount = currentStatus.filter(o => o.api_status === 'ok').length
+  const problemOrgs = currentStatus.filter((o) => o.api_status === 'error')
+  const healthyCount = currentStatus.filter((o) => o.api_status === 'ok').length
   const expiringSecretOrgs = currentStatus.filter((o) => o.secret_expired || o.secret_expiring_soon)
 
   const timeline = useMemo(() => {
@@ -443,7 +537,7 @@ export function DashboardPage() {
                 size="sm"
                 variant="primary"
                 icon={<Plus className="w-3.5 h-3.5" />}
-                onClick={() => navigate('/orgs?add=1')}
+                onClick={() => setOrgFormOpen(true)}
               >
                 新增组织
               </Button>
@@ -475,10 +569,20 @@ export function DashboardPage() {
                 连接租户后即可管理用户、许可与批量任务，支持国际版与世纪互联。
               </p>
               <div className="flex flex-wrap gap-2 pt-1">
-                <Button size="sm" variant="primary" icon={<Plus className="w-3.5 h-3.5" />} onClick={() => navigate('/orgs?add=1')}>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<Plus className="w-3.5 h-3.5" />}
+                  onClick={() => setOrgFormOpen(true)}
+                >
                   新增组织
                 </Button>
-                <Button size="sm" variant="secondary" icon={<Upload className="w-3.5 h-3.5" />} onClick={() => navigate('/orgs?import=1')}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<Upload className="w-3.5 h-3.5" />}
+                  onClick={() => setOrgImportOpen(true)}
+                >
                   导入配置
                 </Button>
               </div>
@@ -491,20 +595,57 @@ export function DashboardPage() {
       ) : (
         <>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <Metric label="托管组织" value={data.org_stats.total}
-              detail={problemOrgs.length ? <span className="text-rose-600">{problemOrgs.length} 个异常</span> : <span className="text-emerald-700">{healthyCount} 个正常</span>}
-              icon={<Building2 className="metric-icon bg-blue-50 text-blue-600" />} onClick={() => navigate('/orgs')} />
-            <Metric label={complete ? '目录用户' : '已统计用户'}
+            <Metric
+              label="托管组织"
+              value={data.org_stats.total}
+              detail={
+                problemOrgs.length ? (
+                  <span className="text-rose-600">{problemOrgs.length} 个异常</span>
+                ) : (
+                  <span className="text-emerald-700">{healthyCount} 个正常</span>
+                )
+              }
+              icon={<Building2 className="metric-icon bg-blue-50 text-blue-600" />}
+              onClick={() => navigate('/orgs')}
+            />
+            <Metric
+              label={complete ? '目录用户' : '已统计用户'}
               value={counted.length ? users.toLocaleString('zh-CN') : (data.org_stats.known_users_total ?? '—')}
               detail={allLoaded ? `全局管理员 ${admins}` : `${partial} · ${counted.length}/${data.org_stats.total} 个组织`}
-              icon={<UsersRound className="metric-icon metric-violet" />} />
-            <Metric label="许可预警" value={alertCounted.length ? alerts : (data.org_stats.license_alerts_total ?? '—')}
-              detail={affected ? <span className="text-amber-700">{filtering ? '显示全部' : `涉及 ${affected} 个组织`}</span> : complete ? '无预警' : partial}
-              icon={<AlertTriangle className="metric-icon bg-amber-50 text-amber-600" />}
-              onClick={affected ? () => setAlertsOnly(!filtering) : undefined} />
-            <Metric label="运行中任务" value={data.task_stats.running}
-              detail={`共 ${data.task_stats.total} 个任务`} icon={<Activity className="metric-icon bg-emerald-50 text-emerald-600" />}
-              onClick={() => navigate('/tasks')} />
+              icon={<UsersRound className="metric-icon metric-violet" />}
+            />
+            <Metric
+              label="许可预警"
+              value={loadedMetrics.length ? seriousAlerts : '—'}
+              detail={
+                seriousAffected ? (
+                  <span className="text-amber-700">{filtering ? '显示全部' : `涉及 ${seriousAffected} 个组织`}</span>
+                ) : renewalAlerts > 0 ? (
+                  <span className="text-slate-500">{filtering ? '显示全部' : `另有 ${renewalAlerts} 项近期续期`}</span>
+                ) : loadedMetrics.length === orgs.length ? (
+                  '无预警'
+                ) : (
+                  partial
+                )
+              }
+              icon={
+                <AlertTriangle
+                  className={
+                    seriousAlerts > 0
+                      ? 'metric-icon bg-amber-50 text-amber-600'
+                      : 'metric-icon bg-slate-100 text-slate-500'
+                  }
+                />
+              }
+              onClick={hasFilterTarget ? () => setAlertsOnly(!filtering) : undefined}
+            />
+            <Metric
+              label="运行中任务"
+              value={data.task_stats.running}
+              detail={`共 ${data.task_stats.total} 个任务`}
+              icon={<Activity className="metric-icon bg-emerald-50 text-emerald-600" />}
+              onClick={() => navigate('/tasks')}
+            />
           </div>
 
           {problemOrgs.length > 0 && (
@@ -545,14 +686,14 @@ export function DashboardPage() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-lg font-semibold">{filtering ? '有预警的组织' : '组织概况'}</h2>
               <div className="flex items-center gap-3">
-                {affected > 0 && (
+                {hasFilterTarget && (
                   <button
                     type="button"
                     className="text-sm text-blue-600 hover:underline cursor-pointer"
                     aria-pressed={filtering}
                     onClick={() => setAlertsOnly(!filtering)}
                   >
-                    {filtering ? '显示全部' : '只看预警'}
+                    {filtering ? '显示全部' : seriousAffected > 0 ? '只看预警' : '只看续期'}
                   </button>
                 )}
                 {!filtering && orgs.length > 9 && (
@@ -575,13 +716,31 @@ export function DashboardPage() {
             </div>
             {!filtering && !showAllOrgs && orgs.length > 9 && (
               <p className="text-xs text-slate-500">
-                当前展示前 9 / {orgs.length} 个组织概况卡片（顶部指标已自动汇总全部已统计租户）。
+                当前展示前 9 / {orgs.length} 个组织概况卡片（顶部用户指标已自动汇总全部已统计租户）。
               </p>
             )}
             <div className="org-grid">
-              {visibleOrgs.map((org) => (
-                <OrgSummaryCard key={org.id} org={org} onSummary={handleSummary} />
-              ))}
+              {visibleOrgs.map((org) => {
+                const orgSummary = summaries[org.id]
+                const orgAlerts = orgSummary ? classifyLicenseAlerts(orgSummary.licenses) : null
+                const hiddenByFilter = filtering
+                  ? orgAlerts
+                    ? seriousAffected > 0
+                      ? orgAlerts.seriousCount === 0
+                      : orgAlerts.renewalCount === 0
+                    : true
+                  : false
+                return (
+                  <div className={hiddenByFilter ? 'hidden' : 'contents'} key={org.id}>
+                    <OrgSummaryCard
+                      org={org}
+                      onSummary={handleSummary}
+                      onOpenSummary={(target) => setSummaryOrg(target)}
+                      onNewTask={(target) => setTaskWizard({ open: true, orgId: target.id, step: 1 })}
+                    />
+                  </div>
+                )
+              })}
             </div>
           </section>
         </>
@@ -611,9 +770,21 @@ export function DashboardPage() {
                     { label: '重置密码', icon: KeyRound, type: 'batch_reset_password' },
                     { label: '分配许可', icon: CreditCard, type: 'batch_license' },
                   ].map(({ label, icon: Icon, type }) => (
-                    <button key={type} type="button" onClick={() => navigate('/tasks?new=' + type)}
-                      className="flex flex-col gap-1.5 items-center bg-slate-50 hover:bg-blue-50 text-sm rounded-lg py-2.5 hover:text-blue-700 transition-colors">
-                      <Icon className="w-4 h-4 text-blue-600" />{label}
+                    <button
+                      key={type}
+                      type="button"
+                      onClick={() =>
+                        setTaskWizard({
+                          open: true,
+                          orgId: activeOrg?.id || orgs[0]?.id || '',
+                          kind: type as BatchTaskType,
+                          step: 2,
+                        })
+                      }
+                      className="flex flex-col gap-1.5 items-center bg-slate-50 hover:bg-blue-50 text-sm rounded-lg py-2.5 hover:text-blue-700 transition-colors cursor-pointer"
+                    >
+                      <Icon className="w-4 h-4 text-blue-600" />
+                      {label}
                     </button>
                   ))}
                 </div>
@@ -634,7 +805,9 @@ export function DashboardPage() {
                       </Badge>
                     </div>
                     <div className="flex items-center gap-2 text-[12.5px] text-slate-500">
-                      <span className="truncate">{t.org_name} · {t.task_type_label}</span>
+                      <span className="truncate">
+                        {t.org_name} · {t.task_type_label}
+                      </span>
                       <span className="ml-auto tabular-nums shrink-0">
                         {t.processed_count}/{t.total_count}
                       </span>
@@ -710,6 +883,74 @@ export function DashboardPage() {
           )}
         </Card>
       </div>
+
+      <OrgSummaryModal
+        open={Boolean(summaryOrg)}
+        org={summaryOrg}
+        initialData={summaryOrg ? summaries[summaryOrg.id] : null}
+        checkingPermissions={Boolean(summaryOrg && checkingPermId === summaryOrg.id)}
+        onClose={() => setSummaryOrg(null)}
+        onCheckPermissions={(target) => void handleCheckOrgPermissions(target)}
+        onRefreshed={(target, next) => handleSummary(target.id, next)}
+        onManageUsers={(target) => {
+          setActiveOrgId(target.id)
+          setSummaryOrg(null)
+          navigate('/users')
+        }}
+      />
+
+      <OrgPermissionModal
+        open={permModal.open}
+        title={permModal.title}
+        results={permModal.results}
+        onClose={() => setPermModal((prev) => ({ ...prev, open: false }))}
+      />
+
+      <OrgFormModal
+        open={orgFormOpen}
+        editingOrg={null}
+        orgs={orgs}
+        onClose={() => setOrgFormOpen(false)}
+        onSaved={(saved, { isCreate, testAfter }) => {
+          void refetch(true)
+          if (isCreate && testAfter) {
+            void api
+              .testOrg(saved.id)
+              .then((updated) => {
+                mergeOrgStatus(updated)
+                if (updated.api_status === 'ok') {
+                  showToast(`${saved.name} 正常 (${updated.api_latency_ms}ms)`, 'success')
+                } else {
+                  showToast(`${saved.name} 异常：${updated.api_last_error}`, 'error')
+                }
+                invalidate(`summary:${saved.id}`)
+                return Promise.all([refetch(true), refreshOrgs()])
+              })
+              .catch(() => {})
+          }
+        }}
+      />
+
+      <OrgImportModal
+        open={orgImportOpen}
+        onClose={() => setOrgImportOpen(false)}
+        onImported={() => void refetch(true)}
+      />
+
+      <TaskWizard
+        open={taskWizard.open}
+        orgs={orgs}
+        initialOrgId={taskWizard.orgId}
+        initialType={taskWizard.kind}
+        initialStep={taskWizard.step}
+        onClose={() => setTaskWizard((prev) => ({ ...prev, open: false }))}
+        onCreated={(created) => {
+          setTaskWizard((prev) => ({ ...prev, open: false }))
+          invalidate('tasks:')
+          invalidate('dashboard:')
+          navigate(`/tasks/${created.id}`)
+        }}
+      />
     </div>
   )
 }

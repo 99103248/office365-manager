@@ -22,6 +22,7 @@ from app.db.models import AdminUser, Organization, to_utc_iso
 from app.services.audit_service import record_audit
 from app.services.graph_client import GraphAPIError
 from app.services.org_service import (
+    DuplicateTenantWarningError,
     can_org_manage_roles,
     check_all_organizations_permissions,
     check_organization_permissions,
@@ -59,6 +60,7 @@ class OrgCreateRequest(BaseModel):
     cert_private_key: Optional[str] = None
     notes: str = ""
     secret_expires_at: Optional[str] = None
+    allow_duplicate_tenant: bool = False
 
 
 class OrgUpdateRequest(BaseModel):
@@ -72,6 +74,7 @@ class OrgUpdateRequest(BaseModel):
     cert_private_key: Optional[str] = None
     notes: Optional[str] = None
     secret_expires_at: Optional[str] = None
+    allow_duplicate_tenant: bool = False
 
 
 class GenerateCertificateRequest(BaseModel):
@@ -151,7 +154,10 @@ def create_org(
             auth_type=payload.auth_type,
             cert_pem=payload.cert_pem,
             cert_private_key=payload.cert_private_key,
+            allow_duplicate_tenant=payload.allow_duplicate_tenant,
         )
+    except DuplicateTenantWarningError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -376,7 +382,10 @@ def edit_org(
             auth_type=payload.auth_type,
             cert_pem=payload.cert_pem,
             cert_private_key=payload.cert_private_key,
+            allow_duplicate_tenant=payload.allow_duplicate_tenant,
         )
+    except DuplicateTenantWarningError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

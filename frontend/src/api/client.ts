@@ -294,6 +294,7 @@ export const api = {
     cert_private_key?: string
     notes?: string
     secret_expires_at?: string | null
+    allow_duplicate_tenant?: boolean
   }) => request<Organization>('/api/orgs', { method: 'POST', body: JSON.stringify(body) }),
   updateOrg: (
     orgId: string,
@@ -308,6 +309,7 @@ export const api = {
       cert_private_key?: string
       notes?: string
       secret_expires_at?: string | null
+      allow_duplicate_tenant?: boolean
     },
   ) => request<Organization>(`/api/orgs/${enc(orgId)}`, { method: 'PUT', body: JSON.stringify(body) }),
   deleteOrg: (orgId: string) => request<{ ok: boolean }>(`/api/orgs/${enc(orgId)}`, { method: 'DELETE' }),

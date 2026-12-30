@@ -24,7 +24,9 @@ import { api, downloadFile } from '../../api/client'
 import type { BatchTaskType, DomainInfo, PaginatedResponse, RoleSummary, SkuInfo, UserRow } from '../../api/types'
 import { CollapsibleSection } from '../../components/CollapsibleSection'
 import { useToast } from '../../components/Toast'
+import { useOrg } from '../../context/OrgContext'
 import { useDebouncedValue } from '../../lib/hooks'
+import { TaskWizard } from '../tasks/TaskWizard'
 import {
   applyPatchToUserRow,
   markUsersDeleted,
@@ -93,7 +95,9 @@ export function UserList({
   hasDefaultDomain: boolean
 }) {
   const { showToast } = useToast()
+  const { orgs } = useOrg()
   const navigate = useNavigate()
+  const [taskWizard, setTaskWizard] = useState<{ open: boolean; kind?: BatchTaskType; upns?: string }>({ open: false })
 
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
@@ -293,12 +297,10 @@ export function UserList({
   }
 
   const sendToTask = (kind: BatchTaskType) => {
-    navigate('/tasks', {
-      state: {
-        orgId,
-        kind,
-        upns: selectedUsers.map((u) => u.user_principal_name),
-      },
+    setTaskWizard({
+      open: true,
+      kind,
+      upns: selectedUsers.map((u) => u.user_principal_name).join('\n'),
     })
   }
 
@@ -1190,7 +1192,13 @@ export function UserList({
                 />
                 <span className="truncate">{s.product_name}</span>
               </span>
-              <Badge tone={s.available > 0 ? 'success' : 'neutral'}>{formatSeatRemaining(s.available, s.total)}</Badge>
+              <Badge
+                tone={s.available > 0 ? 'success' : 'neutral'}
+                className="shrink-0 tabular-nums"
+                title={`已用 ${s.used.toLocaleString('zh-CN')} / 总计 ${s.total.toLocaleString('zh-CN')} · 剩 ${s.available.toLocaleString('zh-CN')}`}
+              >
+                {formatSeatRemaining(s.available, s.total)}
+              </Badge>
             </label>
           )
           return (
@@ -1338,6 +1346,21 @@ export function UserList({
           } else {
             void runQuickBatch(action, failedIds, { skuIds, revoke, title })
           }
+        }}
+      />
+      <TaskWizard
+        open={taskWizard.open}
+        orgs={orgs}
+        initialOrgId={orgId}
+        initialType={taskWizard.kind}
+        initialStep={2}
+        initialUpns={taskWizard.upns}
+        onClose={() => setTaskWizard((prev) => ({ ...prev, open: false }))}
+        onCreated={(created) => {
+          setTaskWizard({ open: false })
+          invalidate('tasks:')
+          invalidate('dashboard:')
+          navigate(`/tasks/${created.id}`)
         }}
       />
     </div>

@@ -704,3 +704,118 @@ def test_bootstrap_ps1_utf8_bom_and_graph_cli_oauth_scopes():
     assert ps1_text.count("(") == ps1_text.count(")")
 
 
+def test_v2710_certificate_duplicate_tenant_and_active_licenses_in_least_privilege(auth_client, monkeypatch):
+    bundle = auth_client.post("/api/orgs/generate-certificate", json={"validity_days": 365}).json()
+    org1 = auth_client.post(
+        "/api/orgs",
+        json={
+            "name": "Cert Tenant Primary",
+            "cloud_env": "global",
+            "tenant_id": "12121212-1212-1212-1212-121212121212",
+            "client_id": "34343434-3434-3434-3434-343434343434",
+            "auth_type": "certificate",
+            "cert_pem": bundle["cert_pem"],
+            "cert_private_key": bundle["private_key_pem"],
+        },
+    )
+    assert org1.status_code == 200, org1.text
+    org1_id = org1.json()["id"]
+
+    # Same tenant + different client_id returns 409 unless allow_duplicate_tenant=True
+    dup_warn = auth_client.post(
+        "/api/orgs",
+        json={
+            "name": "Cert Tenant Secondary App",
+            "cloud_env": "global",
+            "tenant_id": "12121212-1212-1212-1212-121212121212",
+            "client_id": "56565656-5656-5656-5656-565656565656",
+            "auth_type": "certificate",
+            "cert_pem": bundle["cert_pem"],
+            "cert_private_key": bundle["private_key_pem"],
+        },
+    )
+    assert dup_warn.status_code == 409
+
+    dup_confirmed = auth_client.post(
+        "/api/orgs",
+        json={
+            "name": "Cert Tenant Secondary App",
+            "cloud_env": "global",
+            "tenant_id": "12121212-1212-1212-1212-121212121212",
+            "client_id": "56565656-5656-5656-5656-565656565656",
+            "auth_type": "certificate",
+            "cert_pem": bundle["cert_pem"],
+            "cert_private_key": bundle["private_key_pem"],
+            "allow_duplicate_tenant": True,
+        },
+    )
+    assert dup_confirmed.status_code == 200
+
+    # Updating org1 notes while passing its own tenant_id in UPPERCASE must NOT trigger a false 409 against org2
+    same_case_upd = auth_client.put(
+        f"/api/orgs/{org1_id}",
+        json={
+            "tenant_id": "12121212-1212-1212-1212-121212121212".upper(),
+            "notes": "Casing normalization safe update",
+        },
+    )
+    assert same_case_upd.status_code == 200
+
+    # Verify check-permissions returns both least_privilege and active_core_licenses
+    lp_token = _make_fake_jwt(
+        [
+            "User.ReadWrite.All",
+            "User.DeleteRestore.All",
+            "Directory.Read.All",
+            "RoleManagement.Read.Directory",
+            "Organization.Read.All",
+            "Domain.Read.All",
+        ]
+    )
+
+    async def fake_get_token(creds, force_refresh=False):
+        return lp_token
+
+    async def fake_req(creds, method, endpoint, params=None, **kwargs):
+        if endpoint == "/subscribedSkus":
+            return {
+                "value": [
+                    {
+                        "skuId": "sku-e5-dev",
+                        "skuPartNumber": "DEVELOPERPACK_E5",
+                        "capabilityStatus": "Enabled",
+                        "consumedUnits": 3,
+                        "prepaidUnits": {"enabled": 25, "warning": 0, "suspended": 0},
+                    },
+                    {
+                        "skuId": "sku-free",
+                        "skuPartNumber": "FLOW_FREE",
+                        "capabilityStatus": "Enabled",
+                        "consumedUnits": 1,
+                        "prepaidUnits": {"enabled": 10000, "warning": 0, "suspended": 0},
+                    },
+                ]
+            }
+        if endpoint == "/servicePrincipals":
+            return {"value": [{"id": "sp-cert-1"}]}
+        return {"value": []}
+
+    async def fake_pages(creds, endpoint, params=None, **kwargs):
+        if endpoint == "/roleManagement/directory/roleAssignments":
+            return [{"roleDefinition": {"displayName": "User Administrator"}}]
+        return []
+
+    monkeypatch.setattr(graph_client, "get_access_token", fake_get_token)
+    monkeypatch.setattr(graph_client, "request", fake_req)
+    monkeypatch.setattr(graph_client, "get_all_pages", fake_pages)
+
+    batch_perm = auth_client.post("/api/orgs/check-permissions-all")
+    assert batch_perm.status_code == 200
+    bjson = batch_perm.json()
+    assert bjson["total"] == 2
+    assert bjson["least_privilege"] == 2
+    assert bjson["with_active_licenses"] == 2
+    assert bjson["results"][0]["active_core_licenses"][0]["sku_part_number"] == "DEVELOPERPACK_E5"
+    assert bjson["results"][0]["active_core_licenses"][0]["available"] == 22
+
+
