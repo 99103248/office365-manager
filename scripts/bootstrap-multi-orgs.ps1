@@ -41,6 +41,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Net.Http
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
     Write-Host "❌ 未检测到 Azure CLI (az)。请先在终端执行以下命令安装后重开窗口：" -ForegroundColor Red
@@ -206,24 +208,65 @@ function Protect-ImportFileAcl {
     }
 }
 
+$script:graphHttpClient = New-Object System.Net.Http.HttpClient
+$script:graphHttpClient.Timeout = [TimeSpan]::FromSeconds(45)
+$script:currentGraphToken = $null
+
+function Format-GraphIsoDate {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTimeOffset]) {
+        return $Value.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+    if ($Value -is [DateTime]) {
+        return $Value.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+    return [string]$Value
+}
+
 function Invoke-AzGraphRest {
     param(
         [string]$Method,
         [string]$Url,
         [string]$BodyFile = ""
     )
-    $argsList = @("rest", "--method", $Method, "--url", $Url, "--only-show-errors", "-o", "json")
-    if (-not [string]::IsNullOrWhiteSpace($BodyFile)) {
-        $argsList += @("--headers", "Content-Type=application/json", "--body", "@$BodyFile")
+    if ([string]::IsNullOrWhiteSpace($script:currentGraphToken)) {
+        throw "未初始化当前租户的 Microsoft Graph 访问令牌"
     }
-    $rawOut = & az @argsList
-    if ($LASTEXITCODE -ne 0) {
-        throw "az rest $Method 调用失败 ($Url)"
+    $httpMethod = New-Object System.Net.Http.HttpMethod($Method.ToUpperInvariant())
+    $req = New-Object System.Net.Http.HttpRequestMessage($httpMethod, $Url)
+    try {
+        $req.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $script:currentGraphToken)
+        $req.Headers.Accept.Add((New-Object System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json")))
+        if (-not [string]::IsNullOrWhiteSpace($BodyFile)) {
+            $bodyText = [System.IO.File]::ReadAllText($BodyFile, [System.Text.Encoding]::UTF8)
+            $req.Content = New-Object System.Net.Http.StringContent($bodyText, [System.Text.Encoding]::UTF8, "application/json")
+        }
+        $resp = $script:graphHttpClient.SendAsync($req).GetAwaiter().GetResult()
+        try {
+            $respBytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+            $respText = if ($respBytes -and $respBytes.Length -gt 0) {
+                [System.Text.Encoding]::UTF8.GetString($respBytes)
+            }
+            else {
+                ""
+            }
+            if (-not $resp.IsSuccessStatusCode) {
+                $statusCode = [int]$resp.StatusCode
+                throw "Graph API $Method 调用失败 (HTTP $statusCode, $Url): $respText"
+            }
+            if ([string]::IsNullOrWhiteSpace($respText)) {
+                return $null
+            }
+            return ($respText | ConvertFrom-Json)
+        }
+        finally {
+            $resp.Dispose()
+        }
     }
-    if ([string]::IsNullOrWhiteSpace(($rawOut -join ""))) {
-        return $null
+    finally {
+        $req.Dispose()
     }
-    return (($rawOut -join "`n") | ConvertFrom-Json)
 }
 
 $resolvedOut = [System.IO.Path]::GetFullPath($OutputFile)
@@ -247,6 +290,7 @@ $origAzConfigDir = $env:AZURE_CONFIG_DIR
 $activeTmpDir = $null
 
 function Clear-RoundSession {
+    $script:currentGraphToken = $null
     if ($script:activeTmpDir -and (Test-Path -LiteralPath $script:activeTmpDir)) {
         try {
             $env:AZURE_CONFIG_DIR = $script:activeTmpDir
@@ -301,7 +345,8 @@ try {
         }
 
         $azCloudName = if ($cloudEnv -eq "china") { "AzureChinaCloud" } else { "AzureCloud" }
-        $graphBase = if ($cloudEnv -eq "china") { "https://microsoftgraph.chinacloudapi.cn/v1.0" } else { "https://graph.microsoft.com/v1.0" }
+        $graphResource = if ($cloudEnv -eq "china") { "https://microsoftgraph.chinacloudapi.cn" } else { "https://graph.microsoft.com" }
+        $graphBase = "$graphResource/v1.0"
 
         # 创建本轮独立临时 AZURE_CONFIG_DIR，物理隔离跨全局会话缓存
         $activeTmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("o365-bootstrap-" + [Guid]::NewGuid().ToString("N"))
@@ -315,7 +360,7 @@ try {
         Write-Host "   （提示：若独立浏览器窗口已登录该全局管理员，直接确认即可，无需重输密码）" -ForegroundColor DarkGray
         Write-Host ""
 
-        & az login --use-device-code --allow-no-subscriptions --only-show-errors | Out-Null
+        $loginOut = & az login --use-device-code --allow-no-subscriptions --only-show-errors -o json
         if ($LASTEXITCODE -ne 0) {
             Write-Host "❌ 登录已取消或失败，已清理本轮临时会话。" -ForegroundColor Red
             Clear-RoundSession
@@ -325,6 +370,30 @@ try {
         }
 
         try {
+            $loggedTenantId = ""
+            try {
+                $parsedLogin = (($loginOut -join "`n") | ConvertFrom-Json)
+                if ($parsedLogin) {
+                    $firstEntry = @($parsedLogin)[0]
+                    if ($firstEntry.tenantId) { $loggedTenantId = [string]$firstEntry.tenantId }
+                    elseif ($firstEntry.homeTenantId) { $loggedTenantId = [string]$firstEntry.homeTenantId }
+                }
+            }
+            catch {}
+
+            $tokArgs = @("account", "get-access-token", "--resource", $graphResource, "--query", "accessToken", "-o", "tsv", "--only-show-errors")
+            if (-not [string]::IsNullOrWhiteSpace($loggedTenantId)) {
+                $tokArgs += @("--tenant", $loggedTenantId)
+            }
+            $tokOut = & az @tokArgs
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($tokOut -join "").Trim())) {
+                $tokOut = & az account get-access-token --resource-type ms-graph --query accessToken -o tsv --only-show-errors
+            }
+            $script:currentGraphToken = ($tokOut -join "").Trim()
+            if ([string]::IsNullOrWhiteSpace($script:currentGraphToken)) {
+                throw "无法从 Azure CLI 获取 Microsoft Graph 访问令牌"
+            }
+
             Write-Host "⏳ 正在读取租户基本信息..."
             $orgResp = Invoke-AzGraphRest -Method "GET" -Url "$graphBase/organization?`$select=id,displayName,verifiedDomains"
             if (-not $orgResp.value -or $orgResp.value.Count -eq 0) {
@@ -410,15 +479,17 @@ try {
                 $keptCreds = @()
                 if ($appObj.keyCredentials) {
                     foreach ($kc in $appObj.keyCredentials) {
-                        $endStr = if ($kc.endDateTime) { [string]$kc.endDateTime } else { "9999" }
+                        $normEnd = Format-GraphIsoDate -Value $kc.endDateTime
+                        $normStart = Format-GraphIsoDate -Value $kc.startDateTime
+                        $endStr = if ($normEnd) { $normEnd } else { "9999" }
                         if ($endStr -gt $nowIso) {
                             $keptCreds += @{
                                 customKeyIdentifier = $kc.customKeyIdentifier
                                 displayName         = $kc.displayName
-                                endDateTime         = $kc.endDateTime
+                                endDateTime         = $normEnd
                                 key                 = $null
                                 keyId               = $kc.keyId
-                                startDateTime       = $kc.startDateTime
+                                startDateTime       = $normStart
                                 type                = $kc.type
                                 usage               = $kc.usage
                             }
@@ -648,6 +719,9 @@ try {
 }
 finally {
     Clear-RoundSession
+    if ($script:graphHttpClient) {
+        $script:graphHttpClient.Dispose()
+    }
 }
 
 Write-Host ""
