@@ -204,9 +204,9 @@ export function PublicRegisterPage() {
     }
   }
 
-  const pwStrength = getPasswordStrength(password)
+  const pwStrength = getPasswordStrength(password.trim())
   const pwMismatch = Boolean(
-    config?.password_mode === 'user_defined' && confirmPassword && password !== confirmPassword,
+    config?.password_mode === 'user_defined' && confirmPassword && password.trim() !== confirmPassword.trim(),
   )
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -229,12 +229,13 @@ export function PublicRegisterPage() {
       setSubmitError('请填写显示名称')
       return
     }
+    const cleanPassword = password.trim()
     if (config.password_mode === 'user_defined') {
-      if (!password) {
+      if (!cleanPassword) {
         setSubmitError('请设置登录密码')
         return
       }
-      if (password !== confirmPassword) {
+      if (cleanPassword !== confirmPassword.trim()) {
         setSubmitError('两次输入的密码不一致')
         return
       }
@@ -251,7 +252,7 @@ export function PublicRegisterPage() {
         prefix: cleanPrefix,
         domain: domain || config.default_domain || config.allowed_domains[0] || '',
         display_name: config.display_name_mode === 'hidden' ? undefined : displayName.trim() || undefined,
-        password: config.password_mode === 'user_defined' ? password : undefined,
+        password: config.password_mode === 'user_defined' ? cleanPassword : undefined,
         turnstile_token: config.turnstile_enabled ? turnstileToken : undefined,
       })
       setSuccessData(res)

@@ -21,6 +21,7 @@ export function UserDrawer({
   orgId,
   userId,
   initialUser,
+  refreshToken = 0,
   skus,
   allRoles,
   canManageRoles = true,
@@ -33,6 +34,7 @@ export function UserDrawer({
   orgId: string
   userId: string | null
   initialUser?: UserRow | null
+  refreshToken?: number
   skus: SkuInfo[]
   allRoles: RoleSummary[]
   canManageRoles?: boolean
@@ -127,6 +129,13 @@ export function UserDrawer({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, userId, loadDetail])
+
+  useEffect(() => {
+    if (open && userId && refreshToken > 0) {
+      void loadDetail(userId, true)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshToken])
 
   const initialSkuIds = useMemo(() => detail?.licenses.map((l) => l.sku_id) || [], [detail])
   const initialRoleIds = useMemo(() => detail?.roles.map((r) => r.id) || [], [detail])

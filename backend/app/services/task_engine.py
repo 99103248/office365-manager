@@ -456,7 +456,7 @@ def create_batch_task(
             raise ValueError("请选择域名")
         pw_rule = stored_config.get("password_rule", "random")
         if pw_rule == "same":
-            pw = str(stored_config.get("custom_password") or "")
+            pw = str(stored_config.get("custom_password") or "").strip()
             ok, msg = check_password_complexity(pw)
             if not ok:
                 raise ValueError(msg or "统一密码不符合复杂度要求")
@@ -485,7 +485,7 @@ def create_batch_task(
             raise ValueError("请提供要重置密码的账号列表")
         pw_rule = stored_config.get("password_rule", "random")
         if pw_rule == "same":
-            pw = str(stored_config.get("custom_password") or "")
+            pw = str(stored_config.get("custom_password") or "").strip()
             ok, msg = check_password_complexity(pw)
             if not ok:
                 raise ValueError(msg or "统一密码不符合复杂度要求")

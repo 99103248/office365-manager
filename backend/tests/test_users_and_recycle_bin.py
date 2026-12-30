@@ -346,4 +346,74 @@ def test_quick_batch_licenses_use_graph_batch_and_handle_missing_location(auth_c
     assert ("GET", "/users/u1") not in req_calls
 
 
+def test_password_whitespace_trimmed_before_complexity_and_graph_write(auth_client, create_sample_org, monkeypatch):
+    org = create_sample_org()
+    graph_writes = []
+
+    async def fake_request(creds, method, endpoint, params=None, json_body=None, **kwargs):
+        if method in ("POST", "PATCH"):
+            graph_writes.append((method, endpoint, json_body))
+        if method == "GET" and endpoint == "/organization":
+            return {"value": [{"countryLetterCode": "US"}]}
+        if method == "POST" and endpoint == "/users":
+            return {"id": "u-trimmed", "userPrincipalName": json_body["userPrincipalName"]}
+        return {}
+
+    async def fake_pages(creds, endpoint, *args, **kwargs):
+        if endpoint == "/domains":
+            return [{"id": "contoso.com", "isVerified": True}]
+        return []
+
+    monkeypatch.setattr(graph_client, "request", fake_request)
+    monkeypatch.setattr(graph_client, "get_all_pages", fake_pages)
+
+    # Whitespace-padded short password ("   Ab1!   ") must be rejected after trimming instead of slipping through
+    bad_reset = auth_client.patch(
+        f"/api/orgs/{org['id']}/users/u1",
+        json={"new_password": "   Ab1!   "},
+    )
+    assert bad_reset.status_code == 400
+    assert not graph_writes
+
+    blank_reset = auth_client.patch(
+        f"/api/orgs/{org['id']}/users/u1",
+        json={"new_password": "     "},
+    )
+    assert blank_reset.status_code == 400
+    assert not graph_writes
+
+    # Valid password with accidental surrounding spaces is trimmed consistently
+    ok_reset = auth_client.patch(
+        f"/api/orgs/{org['id']}/users/u1",
+        json={"new_password": "  ValidPass#2026  ", "force_change_password": False},
+    )
+    assert ok_reset.status_code == 200
+    assert graph_writes[-1][2]["passwordProfile"]["password"] == "ValidPass#2026"
+
+    # Create user also validates after trimming and echoes the exact stripped password
+    bad_create = auth_client.post(
+        f"/api/orgs/{org['id']}/users",
+        json={
+            "display_name": "Trim Test",
+            "local_part": "trim.test",
+            "domain": "contoso.com",
+            "password": "   Ab1!   ",
+        },
+    )
+    assert bad_create.status_code == 400
+
+    ok_create = auth_client.post(
+        f"/api/orgs/{org['id']}/users",
+        json={
+            "display_name": "Trim Test",
+            "local_part": "trim.test",
+            "domain": "contoso.com",
+            "password": "  InitPass#2026  ",
+        },
+    )
+    assert ok_create.status_code == 200
+    assert ok_create.json()["password"] == "InitPass#2026"
+    assert graph_writes[-1][2]["passwordProfile"]["password"] == "InitPass#2026"
+
+
 

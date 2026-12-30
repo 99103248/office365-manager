@@ -129,8 +129,11 @@ async def add_user(
     request: Request,
     admin: str = Depends(get_current_admin),
 ) -> Dict[str, Any]:
-    if payload.password:
-        ok, msg = check_password_complexity(payload.password)
+    clean_password = payload.password.strip() if payload.password else None
+    if payload.password and not clean_password:
+        raise HTTPException(status_code=400, detail="初始密码不能仅包含空格")
+    if clean_password:
+        ok, msg = check_password_complexity(clean_password)
         if not ok:
             raise HTTPException(status_code=400, detail=msg or "密码不符合复杂度要求")
     try:
@@ -142,7 +145,7 @@ async def add_user(
             domain=payload.domain,
             given_name=payload.given_name,
             surname=payload.surname,
-            password=payload.password,
+            password=clean_password,
             force_change_password=payload.force_change_password,
             usage_location=payload.usage_location,
             account_enabled=payload.account_enabled,
@@ -519,8 +522,12 @@ async def patch_user(
     request: Request,
     admin: str = Depends(get_current_admin),
 ) -> Dict[str, Any]:
+    clean_new_password: Optional[str] = None
     if payload.new_password:
-        ok, msg = check_password_complexity(payload.new_password)
+        clean_new_password = payload.new_password.strip()
+        if not clean_new_password:
+            raise HTTPException(status_code=400, detail="新密码不能为空或仅包含空格")
+        ok, msg = check_password_complexity(clean_new_password)
         if not ok:
             raise HTTPException(status_code=400, detail=msg or "密码不符合复杂度要求")
     try:
@@ -533,7 +540,7 @@ async def patch_user(
             surname=payload.surname,
             usage_location=payload.usage_location,
             account_enabled=payload.account_enabled,
-            new_password=payload.new_password,
+            new_password=clean_new_password,
             force_change_password=payload.force_change_password,
             revoke_sessions=payload.revoke_sessions,
             allow_privileged=payload.allow_privileged,

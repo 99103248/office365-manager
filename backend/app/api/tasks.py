@@ -226,7 +226,10 @@ async def create_task(
             if not valid_upn(upn) or upn.lower() in seen or upn.split("@")[-1].lower() not in domains:
                 raise HTTPException(400, "CSV 存在无效、重复或非本组织的登录名，请重新预览")
             seen.add(upn.lower())
-            if r.get("password") and not check_password_complexity(r["password"])[0]:
+            row_pw = str(r.get("password") or "").strip()
+            if r.get("password") and not row_pw:
+                raise HTTPException(400, "CSV 中有密码仅包含空格")
+            if row_pw and not check_password_complexity(row_pw)[0]:
                 raise HTTPException(400, "CSV 中有密码不符合规则")
             if r.get("usage_location") and not re.fullmatch("[A-Za-z]{2}", r["usage_location"]):
                 raise HTTPException(400, "地区代码应为两位字母")
@@ -236,7 +239,7 @@ async def create_task(
                     "display_name": r.get("display_name") or upn.split("@")[0],
                     "given_name": r.get("given_name") or None,
                     "surname": r.get("surname") or None,
-                    "password": r.get("password") or None,
+                    "password": row_pw or None,
                     "extra": {
                         "sku_ids": r.get("sku_ids") or [],
                         "usage_location": r.get("usage_location") or "",
@@ -426,9 +429,10 @@ def edit_task(
         merged = dict(current_cfg)
         for k, v in payload.config.items():
             if k == "custom_password" and v:
-                if not check_password_complexity(str(v))[0]:
+                clean_pw = str(v).strip()
+                if not check_password_complexity(clean_pw)[0]:
                     raise HTTPException(400, "新密码不符合复杂度要求")
-                merged["custom_password_enc"] = cipher.encrypt(str(v))
+                merged["custom_password_enc"] = cipher.encrypt(clean_pw)
             elif k == "request_interval_ms" and v is not None:
                 try:
                     iv = int(v)

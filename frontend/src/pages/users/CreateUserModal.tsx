@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Copy, Eye, EyeOff } from 'lucide-react'
+import { Copy, Eye, EyeOff, KeyRound } from 'lucide-react'
 import { api } from '../../api/client'
 import type { DomainInfo, RoleSummary, SkuInfo } from '../../api/types'
 import { CollapsibleSection } from '../../components/CollapsibleSection'
 import { PasswordGeneratorInput } from '../../components/PasswordGeneratorInput'
 import { useToast } from '../../components/Toast'
-import { Badge, Button, Checkbox, Field, Input, Modal, Notice, Select } from '../../ui'
+import { Badge, Button, Checkbox, CopyButton, Field, Input, Modal, Notice, Select } from '../../ui'
 import { copyToClipboard, formatSeatRemaining, generateRandomPassword, isFreeOrViralSku } from '../../utils/format'
 
 function splitAsciiName(displayName: string): { given: string; surname: string } {
@@ -115,10 +115,11 @@ export function CreateUserModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (creating || !domains.some(d => d.id === form.domain)) return
+    const cleanPassword = form.password.trim()
     setFormError('')
     setCreating(true)
     try {
-      const res = await api.createUser(orgId, form)
+      const res = await api.createUser(orgId, { ...form, password: cleanPassword })
       showToast('已创建用户（微软目录同步中，列表已即时显示）', 'success')
       onCreated({
         id: res.id,
@@ -169,31 +170,66 @@ export function CreateUserModal({
       {result ? (
         <div className="space-y-3">
           <Notice tone="success">用户创建成功，请复制并保存初始账密。</Notice>
-          <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2 text-xs font-mono">
-            <div className="text-slate-800 break-all">{result.upn}</div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-900 break-all">{reveal ? result.password : '••••••••••••'}</span>
-              <button
-                type="button"
-                onClick={() => setReveal((v) => !v)}
-                className="inline-flex items-center gap-1 text-blue-600 font-sans hover:underline cursor-pointer"
-              >
-                {reveal ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                {reveal ? '隐藏' : '显示'}
-              </button>
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5 text-xs">
+            <div className="space-y-0.5">
+              <div className="text-[11.5px] text-slate-500">登录账号 (UPN)</div>
+              <div className="flex items-center justify-between gap-2 font-mono">
+                <span className="text-slate-800 break-all">{result.upn}</span>
+                <CopyButton
+                  value={result.upn}
+                  label="复制登录账号"
+                  onCopied={(ok) => showToast(ok ? '已复制登录账号' : '复制失败', ok ? 'success' : 'error')}
+                />
+              </div>
+            </div>
+            <div className="border-t border-slate-200/80 pt-2 space-y-0.5">
+              <div className="text-[11.5px] text-slate-500">初始密码</div>
+              <div className="flex items-center justify-between gap-2 font-mono">
+                <span className="text-slate-900 font-medium break-all">
+                  {reveal ? result.password : '••••••••••••••'}
+                </span>
+                <div className="inline-flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setReveal((v) => !v)}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-blue-600 font-sans hover:bg-blue-50 cursor-pointer"
+                  >
+                    {reveal ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    {reveal ? '隐藏' : '显示'}
+                  </button>
+                  <CopyButton
+                    value={result.password}
+                    label="仅复制初始密码"
+                    onCopied={(ok) => showToast(ok ? '已复制纯密码' : '复制失败', ok ? 'success' : 'error')}
+                  />
+                </div>
+              </div>
             </div>
           </div>
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<Copy className="w-3.5 h-3.5" />}
-            onClick={async () => {
-              const ok = await copyToClipboard(`${result.upn} ---- ${result.password}`)
-              showToast(ok ? '已复制账密' : '复制失败', ok ? 'success' : 'error')
-            }}
-          >
-            复制账密
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<KeyRound className="w-3.5 h-3.5" />}
+              onClick={async () => {
+                const ok = await copyToClipboard(result.password)
+                showToast(ok ? '已复制纯密码（可直接粘贴登录）' : '复制失败', ok ? 'success' : 'error')
+              }}
+            >
+              仅复制密码
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<Copy className="w-3.5 h-3.5" />}
+              onClick={async () => {
+                const ok = await copyToClipboard(`${result.upn} ---- ${result.password}`)
+                showToast(ok ? '已复制完整账密 (账号 ---- 密码)' : '复制失败', ok ? 'success' : 'error')
+              }}
+            >
+              复制完整账密
+            </Button>
+          </div>
           {result.warnings.length > 0 && (
             <Notice tone="warning">
               <ul className="list-disc pl-4 space-y-0.5 text-xs">

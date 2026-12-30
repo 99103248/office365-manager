@@ -38,6 +38,7 @@ function TenantUsers() {
   const [createOpen, setCreateOpen] = useState(false)
   const [drawerUserId, setDrawerUserId] = useState<string | null>(null)
   const [drawerSeed, setDrawerSeed] = useState<UserRow | null>(null)
+  const [drawerRefreshSeq, setDrawerRefreshSeq] = useState(0)
   const [recycleEnabled, setRecycleEnabled] = useState(false)
   const [resetTarget, setResetTarget] = useState<{
     id: string
@@ -250,6 +251,7 @@ function TenantUsers() {
         orgId={activeOrgId}
         userId={drawerUserId}
         initialUser={drawerSeed}
+        refreshToken={drawerRefreshSeq}
         skus={meta?.skus || []}
         allRoles={allRoles}
         canManageRoles={meta?.can_manage_roles !== false}
@@ -272,6 +274,12 @@ function TenantUsers() {
         orgId={activeOrgId}
         user={resetTarget}
         onClose={() => setResetTarget(null)}
+        onDone={() => {
+          invalidate(`users:${activeOrgId}`)
+          if (drawerUserId && resetTarget.id === drawerUserId) {
+            setDrawerRefreshSeq((n) => n + 1)
+          }
+        }}
       />}
     </div>
   )

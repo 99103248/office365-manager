@@ -378,7 +378,7 @@ export function TaskWizard({
     if (
       (taskType === 'batch_create_rule' || taskType === 'batch_reset_password') &&
       passwordRule === 'same' &&
-      !customPassword
+      !customPassword.trim()
     ) {
       nextErrs.password = '请填写统一密码'
     }
@@ -446,7 +446,7 @@ export function TaskWizard({
           prefix_value: prefixValue,
           suffix_type: suffixType,
           password_rule: passwordRule,
-          custom_password: passwordRule === 'same' ? customPassword : undefined,
+          custom_password: passwordRule === 'same' ? customPassword.trim() : undefined,
           force_change_password: forceChangePw,
           burn_after_reading: burnAfterReading,
           usage_location: usageLocation || undefined,
@@ -475,7 +475,7 @@ export function TaskWizard({
         if (!deleteAllNormal) payload.upn_text = upnText
       } else if (taskType === 'batch_reset_password') {
         config.password_rule = passwordRule
-        if (passwordRule === 'same') config.custom_password = customPassword
+        if (passwordRule === 'same') config.custom_password = customPassword.trim()
         config.force_change_password = forceChangePw
         config.revoke_sessions = revokeSessions
         config.burn_after_reading = burnAfterReading
