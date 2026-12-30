@@ -98,6 +98,12 @@ export function generateRandomPassword(length = 14): string {
     const j = randomIndex(i + 1)
     ;[chars[i], chars[j]] = [chars[j], chars[i]]
   }
+  if ('=+-@'.includes(chars[0])) {
+    const swapIdx = chars.findIndex((c) => /[A-Za-z0-9]/.test(c))
+    if (swapIdx > 0) {
+      ;[chars[0], chars[swapIdx]] = [chars[swapIdx], chars[0]]
+    }
+  }
   return chars.join('')
 }
 

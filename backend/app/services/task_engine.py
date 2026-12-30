@@ -21,6 +21,7 @@ from app.config import settings
 from app.core.security import (
     check_password_complexity,
     cipher,
+    encode_graph_ref,
     generate_strong_password,
     sanitize_spreadsheet_cell,
 )
@@ -83,9 +84,18 @@ LAST_NAMES = [
 
 
 def valid_upn(value: str) -> bool:
-    if not isinstance(value, str) or len(value) > 254:
+    if not isinstance(value, str) or len(value) > 254 or "@" not in value or ".." in value:
         return False
-    return bool(re.fullmatch(r"[a-zA-Z0-9_!#%^+~.'-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", value))
+    local, domain = value.split("@", 1)
+    if not local or len(local) > 64 or local.startswith(".") or local.endswith("."):
+        return False
+    return bool(
+        re.fullmatch(r"[a-zA-Z0-9_!#%^+~.'-]+", local)
+        and re.fullmatch(
+            r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+",
+            domain,
+        )
+    )
 
 
 def parse_upn_list(raw_text: str) -> List[str]:
@@ -135,13 +145,15 @@ def _generate_username_local(
 ) -> str:
     slen = _suffix_length(total_count)
     if prefix_type == "custom":
-        base = re.sub(r"[^a-zA-Z0-9._-]", "", (prefix_value or "user").strip()) or "user"
+        cleaned = re.sub(r"[^a-zA-Z0-9._-]", "", (prefix_value or "user").strip()).strip(".")
+        cleaned = re.sub(r"\.{2,}", ".", cleaned)
+        base = cleaned or "user"
     elif prefix_type == "random":
         base = "".join(random.choices(string.ascii_lowercase + string.digits, k=max(6, slen)))
     else:
         base = f"{first_name.lower()}.{last_name.lower()}"
 
-    if suffix_type == "random_digits":
+    if suffix_type in ("random_digits", "digits"):
         suffix = "".join(random.choices(string.digits, k=max(4, slen)))
     elif suffix_type == "sequential":
         width = max(3, len(str(total_count)))
@@ -357,31 +369,74 @@ def get_task_failure_summary(db: Session, task_id: int) -> List[Dict[str, Any]]:
     return [{"reason": r[0] or "未知错误", "count": int(r[1])} for r in rows]
 
 
-def shred_task_credentials(db: Session, task_id: int) -> int:
-    """Permanently erase stored encrypted passwords for a completed/cancelled task."""
+def _is_item_password_exportable(task_type: str, item: BatchTaskItem) -> bool:
+    if item.status == "success":
+        return True
+    try:
+        extra = json.loads(item.extra_json or "{}")
+    except Exception:
+        extra = {}
+    if extra.get("created_id"):
+        return True
+    if extra.get("uncertain") and item.password_enc and task_type in (
+        "batch_create_rule",
+        "batch_create_csv",
+        "batch_reset_password",
+    ):
+        return True
+    return False
+
+
+def shred_task_credentials(db: Session, task_id: int, *, force_all: bool = True) -> int:
+    """Permanently erase stored encrypted passwords for a completed/cancelled task.
+
+    When force_all=False (burn_after_reading on credential claim), only erase passwords
+    for items that were actually exported, preserving unexported retryable failed/pending
+    item passwords so retry_failed_items will not lose CSV per-row or unified passwords.
+    """
     task = db.get(BatchTask, task_id)
     if not task:
         raise ValueError("任务不存在")
-    res = db.execute(
-        update(BatchTaskItem)
-        .where(BatchTaskItem.task_id == task_id, BatchTaskItem.password_enc.is_not(None))
-        .values(password_enc=None)
-    )
+    if force_all:
+        res = db.execute(
+            update(BatchTaskItem)
+            .where(BatchTaskItem.task_id == task_id, BatchTaskItem.password_enc.is_not(None))
+            .values(password_enc=None)
+        )
+        shredded = int(res.rowcount or 0)
+        has_remaining_retryable = False
+    else:
+        rows = list(
+            db.scalars(
+                select(BatchTaskItem).where(BatchTaskItem.task_id == task_id)
+            ).all()
+        )
+        shredded = 0
+        has_remaining_retryable = False
+        for row in rows:
+            if _is_item_password_exportable(task.task_type, row):
+                if row.password_enc is not None:
+                    row.password_enc = None
+                    shredded += 1
+            elif row.status in ("pending", "failed"):
+                has_remaining_retryable = True
+
     try:
         cfg = json.loads(task.config_json or "{}")
     except Exception:
         cfg = {}
-    cfg.pop("custom_password_enc", None)
-    cfg["credentials_shredded_at"] = to_utc_iso(utcnow())
+    if force_all or not has_remaining_retryable:
+        cfg.pop("custom_password_enc", None)
+        cfg["credentials_shredded_at"] = to_utc_iso(utcnow())
     task.config_json = json.dumps(cfg, ensure_ascii=False)
     task.updated_at = utcnow()
     db.commit()
-    return int(res.rowcount or 0)
+    return shredded
 
 
 def _encode_user_ref(ref: str) -> str:
-    """URL-encode user IDs or UPNs (preserving @, ., -, _) so guest #EXT# and + UPNs work safely."""
-    return quote(ref, safe="@.-_")
+    """Validate and URL-encode user IDs or UPNs (preserving @, ., -, _) via encode_graph_ref."""
+    return encode_graph_ref(str(ref), "用户标识")
 
 
 def read_task_log_tail(task_dir: Optional[str], limit: int = 120, max_bytes: int = 131072) -> Tuple[List[str], bool]:
@@ -454,7 +509,23 @@ def create_batch_task(
             raise ValueError("创建数量必须大于 0")
         if not stored_config.get("domain"):
             raise ValueError("请选择域名")
+        ptype = str(stored_config.get("prefix_type", "name"))
+        stype = str(stored_config.get("suffix_type", "random_digits"))
+        if stype == "digits":
+            stype = "random_digits"
+            stored_config["suffix_type"] = "random_digits"
+        if ptype not in ("name", "custom", "random"):
+            raise ValueError("不支持的用户名规则类型")
+        if stype not in ("random_digits", "sequential", "none"):
+            raise ValueError("不支持的后缀规则类型")
+        if ptype == "custom":
+            cleaned_prefix = re.sub(r"[^a-zA-Z0-9._-]", "", str(stored_config.get("prefix_value") or "").strip()).strip(".")
+            if not cleaned_prefix or ".." in cleaned_prefix:
+                raise ValueError("自定义前缀格式无效")
+            stored_config["prefix_value"] = cleaned_prefix
         pw_rule = stored_config.get("password_rule", "random")
+        if pw_rule not in ("random", "same"):
+            raise ValueError("不支持的密码规则")
         if pw_rule == "same":
             pw = str(stored_config.get("custom_password") or "").strip()
             ok, msg = check_password_complexity(pw)
@@ -484,6 +555,8 @@ def create_batch_task(
         if not prebuilt_items:
             raise ValueError("请提供要重置密码的账号列表")
         pw_rule = stored_config.get("password_rule", "random")
+        if pw_rule not in ("random", "same"):
+            raise ValueError("不支持的密码规则")
         if pw_rule == "same":
             pw = str(stored_config.get("custom_password") or "").strip()
             ok, msg = check_password_complexity(pw)
@@ -586,11 +659,14 @@ def export_task_results(
         except Exception:
             return ""
 
+    def _should_export_pw(item: BatchTaskItem) -> bool:
+        return _is_item_password_exportable(task.task_type, item)
+
     if fmt == "txt":
         lines: List[str] = []
         for item in items:
             if sensitive and task.task_type in ("batch_create_rule", "batch_create_csv", "batch_reset_password"):
-                if item.status != "success" and not json.loads(item.extra_json or "{}").get("created_id"):
+                if not _should_export_pw(item):
                     continue
                 pw = _dec_pw(item)
                 if not pw:
@@ -606,18 +682,14 @@ def export_task_results(
         writer = csv.writer(buf)
         writer.writerow(["序号", "账号 (UPN)", "显示名称", "姓", "名", "密码", "状态", "详情", "处理时间"])
         for item in items:
-            pw_val = (
-                _dec_pw(item)
-                if item.status == "success" or json.loads(item.extra_json or "{}").get("created_id")
-                else ""
-            )
+            pw_val = _dec_pw(item) if _should_export_pw(item) else ""
             writer.writerow([
                 item.seq,
                 sanitize_spreadsheet_cell(item.target_upn),
                 sanitize_spreadsheet_cell(item.display_name or ""),
                 sanitize_spreadsheet_cell(item.surname or ""),
                 sanitize_spreadsheet_cell(item.given_name or ""),
-                sanitize_spreadsheet_cell(pw_val) if not sensitive else pw_val,
+                pw_val,
                 sanitize_spreadsheet_cell(item.status),
                 sanitize_spreadsheet_cell(item.message or ""),
                 to_utc_iso(item.processed_at) or "",
@@ -630,11 +702,7 @@ def export_task_results(
         ws.title = "任务结果"
         ws.append(["序号", "账号 (UPN)", "显示名称", "姓", "名", "密码", "状态", "详情", "处理时间"])
         for item in items:
-            pw_val = (
-                _dec_pw(item)
-                if item.status == "success" or json.loads(item.extra_json or "{}").get("created_id")
-                else ""
-            )
+            pw_val = _dec_pw(item) if _should_export_pw(item) else ""
             ws.append([
                 item.seq,
                 sanitize_spreadsheet_cell(item.target_upn),
@@ -646,6 +714,9 @@ def export_task_results(
                 sanitize_spreadsheet_cell(item.message or ""),
                 to_utc_iso(item.processed_at) or "",
             ])
+            if pw_val:
+                pw_cell = ws.cell(row=ws.max_row, column=6)
+                pw_cell.data_type = "s"
         out = io.BytesIO()
         wb.save(out)
         return (
@@ -721,8 +792,9 @@ class TaskEngine:
         ):
             raise ValueError("名单或角色已变化，未执行删除。请重新预览")
 
-    async def start_or_resume(self, task_id: int) -> None:
-        await self._validate_delete(task_id)
+    async def start_or_resume(self, task_id: int, *, _skip_delete_validation: bool = False) -> None:
+        if not _skip_delete_validation:
+            await self._validate_delete(task_id)
         async with self._lock:
             existing = self._runs.get(task_id)
             if existing and existing.async_task and not existing.async_task.done():
@@ -822,6 +894,17 @@ class TaskEngine:
 
                 if any(json.loads(item.extra_json or "{}").get("uncertain") for item in failed_items):
                     raise ValueError("含结果待核实的操作，请先核对目录，避免重复执行")
+                try:
+                    cfg = json.loads(task.config_json or "{}")
+                except Exception:
+                    cfg = {}
+                if (
+                    task.task_type in ("batch_create_rule", "batch_reset_password")
+                    and cfg.get("password_rule") == "same"
+                    and not cfg.get("custom_password_enc")
+                    and any(not item.password_enc for item in failed_items)
+                ):
+                    raise ValueError("该任务的统一密码已被擦除，请新建任务重新指定统一密码")
                 if task.status == "cancelled":
                     db.query(BatchTaskItem).filter_by(task_id=task_id, status="pending").update(
                         {"status": "skipped", "message": "已终止，未执行"}
@@ -833,6 +916,14 @@ class TaskEngine:
                     item.message = None
                     item.normalized_error = None
                     item.processed_at = None
+
+                if cfg.get("credentials_shredded_at") and task.task_type in (
+                    "batch_create_rule",
+                    "batch_create_csv",
+                    "batch_reset_password",
+                ):
+                    cfg.pop("credentials_shredded_at", None)
+                    task.config_json = json.dumps(cfg, ensure_ascii=False)
 
                 success_count = (
                     db.scalar(
@@ -852,7 +943,7 @@ class TaskEngine:
                 task.updated_at = utcnow()
                 reset_count = len(failed_items)
 
-        await self.start_or_resume(task_id)
+        await self.start_or_resume(task_id, _skip_delete_validation=True)
         return reset_count
 
     async def delete_task_artifacts(self, task_id: int) -> None:
@@ -1292,7 +1383,7 @@ class TaskEngine:
                                 if uid and sku_ids:
                                     await assign_licenses_with_retry(
                                         creds,
-                                        _encode_user_ref(uid),
+                                        str(uid),
                                         add_sku_ids=sku_ids,
                                         newly_created=True,
                                         stagger_newly_created=just_created,
@@ -1355,7 +1446,7 @@ class TaskEngine:
                                         loc_patched = True
                                 await assign_licenses_with_retry(
                                     creds,
-                                    encoded_upn,
+                                    upn,
                                     add_sku_ids=add_skus,
                                     remove_sku_ids=rem_skus,
                                     usage_location_just_set=loc_patched,

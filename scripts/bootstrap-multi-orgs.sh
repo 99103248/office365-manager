@@ -100,50 +100,11 @@ echo "  证书期限 : $CERT_DAYS 天 (每户独立签发全新 RSA-2048 证书)
 echo "  权限模式 : 6 项最小 Graph 应用权限 + User Administrator (物理隔离全局管理员)"
 echo "========================================================================"
 
-ROUND=0
-SUCCESS_TOTAL=0
+az_graph() {
+  az rest --resource "$GRAPH_RESOURCE" "$@"
+}
 
-while true; do
-  ROUND=$((ROUND + 1))
-  echo ""
-  echo "------------------------------------------------------------------------"
-  echo "▶ 准备初始化第 #${ROUND} 个全局租户"
-  echo "------------------------------------------------------------------------"
-
-  read -r -p "请选择云环境 [1=国际版 Global (默认), 2=世纪互联 21Vianet, q=结束退出]: " cloud_choice
-  cloud_choice="${cloud_choice:-}"
-  case "$cloud_choice" in
-    q|Q|quit|exit)
-      break
-      ;;
-    2|china|cn|CN)
-      CLOUD_ENV="china"
-      AZ_CLOUD_NAME="AzureChinaCloud"
-      GRAPH_BASE="https://microsoftgraph.chinacloudapi.cn/v1.0"
-      ;;
-    ""|1|global|Global)
-      if [[ -z "$cloud_choice" && "$DEFAULT_CLOUD" == "china" ]]; then
-        CLOUD_ENV="china"
-        AZ_CLOUD_NAME="AzureChinaCloud"
-        GRAPH_BASE="https://microsoftgraph.chinacloudapi.cn/v1.0"
-      else
-        CLOUD_ENV="global"
-        AZ_CLOUD_NAME="AzureCloud"
-        GRAPH_BASE="https://graph.microsoft.com/v1.0"
-      fi
-      ;;
-    *)
-      echo "⚠️ 输入无效，请输入 1、2 或 q"
-      ROUND=$((ROUND - 1))
-      continue
-      ;;
-  esac
-
-  # 为本轮租户创建完全独立的一次性 AZURE_CONFIG_DIR，绝不污染本机原有 az 会话，也杜绝跨全局残留
-  umask 077
-  ACTIVE_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/o365-bootstrap.XXXXXXXX")"
-  export AZURE_CONFIG_DIR="$ACTIVE_TMP_DIR"
-
+provision_current_tenant() {
   az cloud set --name "$AZ_CLOUD_NAME" --only-show-errors >/dev/null
 
   echo ""
@@ -152,15 +113,12 @@ while true; do
   echo ""
 
   if ! az login --use-device-code --allow-no-subscriptions --only-show-errors >/dev/null; then
-    echo "❌ 登录已取消或失败，已清理本轮临时会话。"
-    cleanup_tmp
-    read -r -p "是否继续下一个全局？[Y/n]: " cont
-    [[ "${cont:-Y}" =~ ^[Nn]$ ]] && break
-    continue
+    echo "❌ 登录已取消或失败。" >&2
+    return 1
   fi
 
   echo "⏳ 正在读取租户基本信息..."
-  ORG_JSON="$(az rest --method GET --url "${GRAPH_BASE}/organization?\$select=id,displayName,verifiedDomains" --only-show-errors)"
+  ORG_JSON="$(az_graph --method GET --url "${GRAPH_BASE}/organization?\$select=id,displayName,verifiedDomains" --only-show-errors)" || return 1
 
   TENANT_META="$(ORG_RAW="$ORG_JSON" python3 -c '
 import json, os, sys
@@ -176,7 +134,7 @@ def_dom = next((d.get("name") for d in domains if d.get("isDefault") and d.get("
 if not def_dom and domains:
     def_dom = domains[0].get("name") or ""
 print(json.dumps({"tenant_id": tid, "display_name": dname, "default_domain": def_dom}, ensure_ascii=False))
-')"
+')" || return 1
 
   TENANT_ID="$(echo "$TENANT_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tenant_id"])')"
   TENANT_DISPLAY="$(echo "$TENANT_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["display_name"])')"
@@ -202,7 +160,7 @@ print(json.dumps({"tenant_id": tid, "display_name": dname, "default_domain": def
     -keyout "$KEY_FILE" \
     -out "$CERT_FILE" \
     -days "$CERT_DAYS" \
-    -subj "/CN=${SAFE_CN}" >/dev/null 2>&1
+    -subj "/CN=${SAFE_CN}" >/dev/null 2>&1 || return 1
 
   CERT_INFO="$(KEY_PATH="$KEY_FILE" CERT_PATH="$CERT_FILE" DAYS="$CERT_DAYS" python3 -c '
 import base64, datetime, hashlib, json, os, re
@@ -221,16 +179,16 @@ print(json.dumps({
     "thumbprint": thumb,
     "expires_at": exp_dt,
 }))
-')"
+')" || return 1
 
   THUMBPRINT="$(echo "$CERT_INFO" | python3 -c 'import json,sys; print(json.load(sys.stdin)["thumbprint"])')"
 
   # 2. 查询当前租户 Microsoft Graph 服务主体与 6 项最小权限的 appRoleId
   echo "⏳ [2/5] 正在解析 Microsoft Graph 6 项最小应用程序权限 ID..."
-  GRAPH_SP_JSON="$(az rest --method GET --url "${GRAPH_BASE}/servicePrincipals?\$filter=appId%20eq%20'${GRAPH_APP_ID}'&\$select=id,appId,appRoles" --only-show-errors)"
+  GRAPH_SP_JSON="$(az_graph --method GET --url "${GRAPH_BASE}/servicePrincipals?\$filter=appId%20eq%20'${GRAPH_APP_ID}'&\$select=id,appId,appRoles" --only-show-errors)" || return 1
 
   ROLE_MAP_FILE="${ACTIVE_TMP_DIR}/graph_roles.json"
-  GRAPH_SP_RAW="$GRAPH_SP_JSON" python3 - "$ROLE_MAP_FILE" <<'PYEOF'
+  GRAPH_SP_RAW="$GRAPH_SP_JSON" python3 - "$ROLE_MAP_FILE" <<'PYEOF' || return 1
 import json, os, sys
 
 REQUIRED_PERMS = [
@@ -268,7 +226,7 @@ PYEOF
   # 3. 创建或更新 Entra 应用注册并绑定 X.509 公钥证书
   echo "⏳ [3/5] 正在配置应用注册「${APP_NAME}」并上传 X.509 公钥证书 (指纹: ${THUMBPRINT})..."
   ESCAPED_APP_NAME="$(APP_N="$APP_NAME" python3 -c 'import os,urllib.parse; print(urllib.parse.quote(os.environ["APP_N"].replace("\x27", "\x27\x27")))')"
-  EXISTING_APPS_JSON="$(az rest --method GET --url "${GRAPH_BASE}/applications?\$filter=displayName%20eq%20'${ESCAPED_APP_NAME}'&\$select=id,appId,displayName,keyCredentials" --only-show-errors)"
+  EXISTING_APPS_JSON="$(az_graph --method GET --url "${GRAPH_BASE}/applications?\$filter=displayName%20eq%20'${ESCAPED_APP_NAME}'&\$select=id,appId,displayName,keyCredentials" --only-show-errors)" || return 1
 
   APP_PAYLOAD_FILE="${ACTIVE_TMP_DIR}/app_payload.json"
   EXISTING_META="$(EXISTING_RAW="$EXISTING_APPS_JSON" CERT_RAW="$CERT_INFO" APP_N="$APP_NAME" GRAPH_ID="$GRAPH_APP_ID" python3 - "$ROLE_MAP_FILE" "$APP_PAYLOAD_FILE" <<'PYEOF'
@@ -332,30 +290,30 @@ with open(sys.argv[2], "w", encoding="utf-8") as f:
     json.dump(payload, f)
 print(json.dumps({"mode": mode, "id": obj_id, "appId": client_id}))
 PYEOF
-)"
+)" || return 1
 
   APP_MODE="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["mode"])')"
   if [[ "$APP_MODE" == "patch" ]]; then
     APP_OBJ_ID="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
     CLIENT_ID="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["appId"])')"
-    az rest --method PATCH --url "${GRAPH_BASE}/applications/${APP_OBJ_ID}" --headers "Content-Type=application/json" --body "@${APP_PAYLOAD_FILE}" --only-show-errors >/dev/null
+    az_graph --method PATCH --url "${GRAPH_BASE}/applications/${APP_OBJ_ID}" --headers "Content-Type=application/json" --body "@${APP_PAYLOAD_FILE}" --only-show-errors >/dev/null || return 1
   else
-    CREATED_APP_JSON="$(az rest --method POST --url "${GRAPH_BASE}/applications" --headers "Content-Type=application/json" --body "@${APP_PAYLOAD_FILE}" --only-show-errors)"
-    CLIENT_ID="$(CREATED_RAW="$CREATED_APP_JSON" python3 -c 'import json,os; print(json.loads(os.environ["CREATED_RAW"])["appId"])')"
+    CREATED_APP_JSON="$(az_graph --method POST --url "${GRAPH_BASE}/applications" --headers "Content-Type=application/json" --body "@${APP_PAYLOAD_FILE}" --only-show-errors)" || return 1
+    CLIENT_ID="$(CREATED_RAW="$CREATED_APP_JSON" python3 -c 'import json,os; print(json.loads(os.environ["CREATED_RAW"])["appId"])')" || return 1
   fi
 
   # 4. 确保服务主体 (Enterprise Application) 就绪并授予 6 项最小权限管理员同意
   echo "⏳ [4/5] 正在确保企业应用服务主体就绪并授予 6 项最小权限管理员同意..."
   APP_SP_ID=""
   for attempt in 1 2 3 4 5; do
-    SP_CHECK_JSON="$(az rest --method GET --url "${GRAPH_BASE}/servicePrincipals?\$filter=appId%20eq%20'${CLIENT_ID}'&\$select=id,appId" --only-show-errors || echo '{"value":[]}')"
+    SP_CHECK_JSON="$(az_graph --method GET --url "${GRAPH_BASE}/servicePrincipals?\$filter=appId%20eq%20'${CLIENT_ID}'&\$select=id,appId" --only-show-errors || echo '{"value":[]}')"
     APP_SP_ID="$(RAW="$SP_CHECK_JSON" python3 -c 'import json,os; v=json.loads(os.environ["RAW"]).get("value") or []; print(v[0]["id"] if v else "")')"
     if [[ -n "$APP_SP_ID" ]]; then
       break
     fi
     SP_BODY_FILE="${ACTIVE_TMP_DIR}/sp_create.json"
     printf '{"appId":"%s"}' "$CLIENT_ID" > "$SP_BODY_FILE"
-    CREATED_SP_JSON="$(az rest --method POST --url "${GRAPH_BASE}/servicePrincipals" --headers "Content-Type=application/json" --body "@${SP_BODY_FILE}" --only-show-errors 2>/dev/null || true)"
+    CREATED_SP_JSON="$(az_graph --method POST --url "${GRAPH_BASE}/servicePrincipals" --headers "Content-Type=application/json" --body "@${SP_BODY_FILE}" --only-show-errors 2>/dev/null || true)"
     if [[ -n "$CREATED_SP_JSON" ]]; then
       APP_SP_ID="$(RAW="$CREATED_SP_JSON" python3 -c 'import json,os; print(json.loads(os.environ["RAW"]).get("id",""))' 2>/dev/null || true)"
       [[ -n "$APP_SP_ID" ]] && break
@@ -364,12 +322,11 @@ PYEOF
   done
 
   if [[ -z "$APP_SP_ID" ]]; then
-    echo "❌ 未能创建企业应用服务主体 (Service Principal)，已跳过该租户。" >&2
-    cleanup_tmp
-    continue
+    echo "❌ 未能创建企业应用服务主体 (Service Principal)。" >&2
+    return 1
   fi
 
-  EXISTING_GRANTS_JSON="$(az rest --method GET --url "${GRAPH_BASE}/servicePrincipals/${APP_SP_ID}/appRoleAssignments?\$select=id,appRoleId,resourceId" --only-show-errors)"
+  EXISTING_GRANTS_JSON="$(az_graph --method GET --url "${GRAPH_BASE}/servicePrincipals/${APP_SP_ID}/appRoleAssignments?\$select=id,appRoleId,resourceId" --only-show-errors)" || return 1
   PENDING_ROLES="$(GRANTS_RAW="$EXISTING_GRANTS_JSON" GSP_ID="$GRAPH_SP_ID" python3 - "$ROLE_MAP_FILE" <<'PYEOF'
 import json, os, sys
 role_info = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -379,20 +336,26 @@ for perm_name, role_id in role_info["role_ids"].items():
     if role_id not in granted_ids:
         print(f"{perm_name}:{role_id}")
 PYEOF
-)"
+)" || return 1
 
   if [[ -n "$PENDING_ROLES" ]]; then
     while IFS=: read -r perm_name role_id; do
       [[ -z "$role_id" ]] && continue
       GRANT_FILE="${ACTIVE_TMP_DIR}/grant_${role_id}.json"
       printf '{"principalId":"%s","resourceId":"%s","appRoleId":"%s"}' "$APP_SP_ID" "$GRAPH_SP_ID" "$role_id" > "$GRANT_FILE"
+      granted_ok=0
       for attempt in 1 2 3 4; do
-        if az rest --method POST --url "${GRAPH_BASE}/servicePrincipals/${APP_SP_ID}/appRoleAssignments" --headers "Content-Type=application/json" --body "@${GRANT_FILE}" --only-show-errors >/dev/null 2>&1; then
+        if az_graph --method POST --url "${GRAPH_BASE}/servicePrincipals/${APP_SP_ID}/appRoleAssignments" --headers "Content-Type=application/json" --body "@${GRANT_FILE}" --only-show-errors >/dev/null 2>&1; then
+          granted_ok=1
           break
         fi
         sleep 2
       done
-      echo "   ✓ 已授予最小应用权限: ${perm_name}"
+      if [[ "$granted_ok" == "1" ]]; then
+        echo "   ✓ 已授予最小应用权限: ${perm_name}"
+      else
+        echo "   ⚠️ 授予应用权限 ${perm_name} 暂未成功，请确认当前账号拥有管理员同意权限"
+      fi
     done <<< "$PENDING_ROLES"
   else
     echo "   ✓ 6 项最小应用权限此前均已就绪"
@@ -400,17 +363,17 @@ PYEOF
 
   # 5. 分配 User Administrator 目录角色（不分配 Privileged Role Administrator / Global Administrator）
   echo "⏳ [5/5] 正在为服务主体分配 User Administrator（用户管理员）角色..."
-  ROLE_DEF_JSON="$(az rest --method GET --url "${GRAPH_BASE}/roleManagement/directory/roleDefinitions?\$filter=displayName%20eq%20'User%20Administrator'&\$select=id,displayName" --only-show-errors || echo '{"value":[]}')"
+  ROLE_DEF_JSON="$(az_graph --method GET --url "${GRAPH_BASE}/roleManagement/directory/roleDefinitions?\$filter=displayName%20eq%20'User%20Administrator'&\$select=id,displayName" --only-show-errors || echo '{"value":[]}')"
   UA_ROLE_DEF_ID="$(RAW="$ROLE_DEF_JSON" FALLBACK="$USER_ADMIN_TEMPLATE_ID" python3 -c 'import json,os; v=json.loads(os.environ["RAW"]).get("value") or []; print(v[0]["id"] if v else os.environ["FALLBACK"])')"
 
-  EXISTING_DIR_ROLES="$(az rest --method GET --url "${GRAPH_BASE}/roleManagement/directory/roleAssignments?\$filter=principalId%20eq%20'${APP_SP_ID}'%20and%20roleDefinitionId%20eq%20'${UA_ROLE_DEF_ID}'&\$select=id" --only-show-errors || echo '{"value":[]}')"
+  EXISTING_DIR_ROLES="$(az_graph --method GET --url "${GRAPH_BASE}/roleManagement/directory/roleAssignments?\$filter=principalId%20eq%20'${APP_SP_ID}'%20and%20roleDefinitionId%20eq%20'${UA_ROLE_DEF_ID}'&\$select=id" --only-show-errors || echo '{"value":[]}')"
   HAS_UA="$(RAW="$EXISTING_DIR_ROLES" python3 -c 'import json,os; print("1" if (json.loads(os.environ["RAW"]).get("value") or []) else "0")')"
 
   if [[ "$HAS_UA" == "0" ]]; then
     UA_BODY_FILE="${ACTIVE_TMP_DIR}/assign_ua.json"
     printf '{"principalId":"%s","roleDefinitionId":"%s","directoryScopeId":"/"}' "$APP_SP_ID" "$UA_ROLE_DEF_ID" > "$UA_BODY_FILE"
     for attempt in 1 2 3 4; do
-      if az rest --method POST --url "${GRAPH_BASE}/roleManagement/directory/roleAssignments" --headers "Content-Type=application/json" --body "@${UA_BODY_FILE}" --only-show-errors >/dev/null 2>&1; then
+      if az_graph --method POST --url "${GRAPH_BASE}/roleManagement/directory/roleAssignments" --headers "Content-Type=application/json" --body "@${UA_BODY_FILE}" --only-show-errors >/dev/null 2>&1; then
         HAS_UA="1"
         break
       fi
@@ -424,7 +387,7 @@ PYEOF
     echo "   ⚠️ 自动分配 User Administrator 未成功，请确认当前登录账号具备全局管理员或特权角色管理员权限。"
   fi
 
-  # 6. 增量写入输出 JSON 文件并立即销毁本地登录态
+  # 6. 增量写入输出 JSON 文件
   SAVED_COUNT="$(
     OUT_PATH="$OUTPUT_FILE" \
     CERT_RAW="$CERT_INFO" \
@@ -492,7 +455,64 @@ os.replace(tmp_path, out_path)
 os.chmod(out_path, 0o600)
 print(len(items))
 PYEOF
-)"
+)" || return 1
+  return 0
+}
+
+ROUND=0
+SUCCESS_TOTAL=0
+
+while true; do
+  ROUND=$((ROUND + 1))
+  echo ""
+  echo "------------------------------------------------------------------------"
+  echo "▶ 准备初始化第 #${ROUND} 个全局租户"
+  echo "------------------------------------------------------------------------"
+
+  read -r -p "请选择云环境 [1=国际版 Global (默认), 2=世纪互联 21Vianet, q=结束退出]: " cloud_choice
+  cloud_choice="${cloud_choice:-}"
+  case "$cloud_choice" in
+    q|Q|quit|exit)
+      break
+      ;;
+    2|china|cn|CN)
+      CLOUD_ENV="china"
+      AZ_CLOUD_NAME="AzureChinaCloud"
+      GRAPH_RESOURCE="https://microsoftgraph.chinacloudapi.cn"
+      GRAPH_BASE="https://microsoftgraph.chinacloudapi.cn/v1.0"
+      ;;
+    ""|1|global|Global)
+      if [[ -z "$cloud_choice" && "$DEFAULT_CLOUD" == "china" ]]; then
+        CLOUD_ENV="china"
+        AZ_CLOUD_NAME="AzureChinaCloud"
+        GRAPH_RESOURCE="https://microsoftgraph.chinacloudapi.cn"
+        GRAPH_BASE="https://microsoftgraph.chinacloudapi.cn/v1.0"
+      else
+        CLOUD_ENV="global"
+        AZ_CLOUD_NAME="AzureCloud"
+        GRAPH_RESOURCE="https://graph.microsoft.com"
+        GRAPH_BASE="https://graph.microsoft.com/v1.0"
+      fi
+      ;;
+    *)
+      echo "⚠️ 输入无效，请输入 1、2 或 q"
+      ROUND=$((ROUND - 1))
+      continue
+      ;;
+  esac
+
+  # 为本轮租户创建完全独立的一次性 AZURE_CONFIG_DIR，绝不污染本机原有 az 会话，也杜绝跨全局残留
+  umask 077
+  ACTIVE_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/o365-bootstrap.XXXXXXXX")"
+  export AZURE_CONFIG_DIR="$ACTIVE_TMP_DIR"
+
+  if ! provision_current_tenant; then
+    echo "❌ 第 #${ROUND} 个全局初始化未完成，已自动清理本轮临时会话（之前已保存的全局不受影响）。" >&2
+    cleanup_tmp
+    read -r -p "是否继续下一个全局？[Y/n]: " cont
+    [[ "${cont:-Y}" =~ ^[Nn]$ ]] && break
+    continue
+  fi
 
   # 彻底登出并销毁本轮临时 AZURE_CONFIG_DIR
   cleanup_tmp

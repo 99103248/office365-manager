@@ -32,8 +32,22 @@ def _make_campaign(auth_client, org_id, **overrides):
     return resp.json()
 
 
-def _mock_graph_env(monkeypatch, *, active_upns=None, deleted_upns=None, sku_available=10, fail_assign_times=0, deleted_filter_400=False):
+def _mock_graph_env(
+    monkeypatch,
+    *,
+    active_upns=None,
+    active_nicks=None,
+    group_nicks=None,
+    deleted_upns=None,
+    sku_available=10,
+    fail_assign_times=0,
+    fail_assign_msg="License assignment failed",
+    deleted_filter_400=False,
+):
+    monkeypatch.setattr(self_register_service, "_PURGE_RETRY_DELAYS", (0.0,))
     active_set = {u.lower() for u in (active_upns or [])}
+    nick_set = {n.lower() for n in (active_nicks or [])}
+    group_nick_set = {n.lower() for n in (group_nicks or [])}
     deleted_set = {u.lower() for u in (deleted_upns or [])}
     state = {"calls": [], "assign_attempts": 0}
 
@@ -41,14 +55,22 @@ def _mock_graph_env(monkeypatch, *, active_upns=None, deleted_upns=None, sku_ava
         state["calls"].append((method, path, params, json_body))
         if method == "GET" and path == "/users":
             flt = (params or {}).get("$filter", "").lower()
-            hit = any(f"'{u}'" in flt for u in active_set)
+            hit = any(f"'{u}'" in flt for u in active_set) or any(
+                f"mailnickname eq '{n}'" in flt or f"smtp:{n}@" in flt for n in nick_set
+            )
             return {"value": [{"id": "existing-user"}] if hit else []}
+        if method == "GET" and path == "/groups":
+            flt = (params or {}).get("$filter", "").lower()
+            hit = any(f"mailnickname eq '{n}'" in flt or f"smtp:{n}@" in flt for n in group_nick_set)
+            return {"value": [{"id": "existing-group"}] if hit else []}
         if method == "GET" and path == "/directory/deletedItems/microsoft.graph.user":
             if deleted_filter_400:
                 raise GraphAPIError("Unsupported filter", status_code=400)
             flt = (params or {}).get("$filter", "").lower()
             hit = any(f"'{u}'" in flt for u in deleted_set)
             return {"value": [{"id": "deleted-user"}] if hit else []}
+        if method == "GET" and path == "/directory/deletedItems/microsoft.graph.group":
+            return {"value": []}
         if method == "GET" and path == "/organization":
             return {"value": [{"countryLetterCode": "US"}]}
         if method == "POST" and path == "/users":
@@ -60,7 +82,7 @@ def _mock_graph_env(monkeypatch, *, active_upns=None, deleted_upns=None, sku_ava
         if method == "POST" and path.endswith("/assignLicense"):
             state["assign_attempts"] += 1
             if state["assign_attempts"] <= fail_assign_times:
-                raise GraphAPIError("License assignment failed", status_code=400)
+                raise GraphAPIError(fail_assign_msg, status_code=400)
             return {}
         if method == "DELETE" and path == "/users/new-uid-123":
             # Simulate soft delete
@@ -72,7 +94,10 @@ def _mock_graph_env(monkeypatch, *, active_upns=None, deleted_upns=None, sku_ava
     async def fake_get_all_pages(creds, path, params=None, extra_headers=None, max_pages=50):
         state["calls"].append(("GET_ALL", path, params, None))
         if path == "/domains":
-            return [{"id": "demo.example.com", "isVerified": True, "isDefault": True}]
+            return [
+                {"id": "demo.example.com", "isVerified": True, "isDefault": True},
+                {"id": "demo.onmicrosoft.com", "isVerified": True, "isInitial": True},
+            ]
         if path == "/subscribedSkus":
             return [
                 {
@@ -494,7 +519,7 @@ def test_self_register_csp_turnstile_and_csv_formula_sanitization(auth_client, c
     camp = _make_campaign(auth_client, org["id"], slug="csv-safe")
     auth_client.post(
         f"/api/self-register/campaigns/{camp['id']}/codes/shared",
-        json={"code": "SAFECODE", "max_uses": 3, "batch_note": "=HYPERLINK(\"http://evil.example\")"},
+        json={"code": "SAFECODE", "max_uses": 3, "batch_note": '=HYPERLINK("http://evil.example")'},
     )
     _mock_graph_env(monkeypatch, sku_available=5)
 
@@ -514,4 +539,136 @@ def test_self_register_csp_turnstile_and_csv_formula_sanitization(auth_client, c
 
     recs_csv = auth_client.get("/api/self-register/records/export").content.decode("utf-8-sig")
     assert "'=CMD|" in recs_csv
+
+
+def test_proxy_address_group_and_assign_conflict_handling(auth_client, create_sample_org, monkeypatch):
+    org = create_sample_org()
+    camp = _make_campaign(auth_client, org["id"], slug="proxy-test")
+    auth_client.post(
+        f"/api/self-register/campaigns/{camp['id']}/codes/shared",
+        json={"code": "PROXYCODE", "max_uses": 5},
+    )
+    _mock_graph_env(
+        monkeypatch,
+        active_nicks=["olduser"],
+        group_nicks=["sales"],
+        sku_available=5,
+        fail_assign_times=1,
+        fail_assign_msg="Another object with the same value for property proxyAddresses already exists.",
+    )
+
+    # Blocked by mailNickname / initial domain proxyAddresses
+    r_nick = auth_client.post(
+        "/api/public/register/proxy-test/check-availability",
+        json={"code": "PROXYCODE", "prefix": "olduser", "domain": "demo.example.com"},
+    )
+    assert r_nick.status_code == 200
+    assert r_nick.json()["available"] is False
+
+    # Blocked by group mail/proxyAddresses
+    r_grp = auth_client.post(
+        "/api/public/register/proxy-test/check-availability",
+        json={"code": "PROXYCODE", "prefix": "sales", "domain": "demo.example.com"},
+    )
+    assert r_grp.status_code == 200
+    assert r_grp.json()["available"] is False
+    assert "邮件组" in r_grp.json()["reason"]
+
+    # If assignLicense still hits proxyAddresses conflict, return 409 & roll back quota
+    r_sub = auth_client.post(
+        "/api/public/register/proxy-test/submit",
+        json={"code": "PROXYCODE", "prefix": "edgecase", "domain": "demo.example.com"},
+    )
+    assert r_sub.status_code == 409
+    assert "更换其他邮箱前缀" in r_sub.json()["detail"]
+    codes = auth_client.get(f"/api/self-register/campaigns/{camp['id']}/codes").json()["items"]
+    assert codes[0]["used_count"] == 0
+
+
+def test_partial_time_update_warning_sku_deleted_hex_and_csv_sanitize(auth_client, create_sample_org, monkeypatch):
+    from app.services.org_service import enrich_skus_with_alerts
+
+    org = create_sample_org()
+    camp = _make_campaign(
+        auth_client,
+        org["id"],
+        slug="edge-reg",
+        starts_at="2026-01-01T00:00:00Z",
+        password_mode="user_defined",
+    )
+
+    # Partial update setting only expires_at must not crash with naive vs aware TypeError
+    upd = auth_client.put(
+        f"/api/self-register/campaigns/{camp['id']}",
+        json={"expires_at": "2030-01-01T00:00:00Z"},
+    )
+    assert upd.status_code == 200, upd.text
+
+    # Warning SKU with seats in warning bucket must show available > 0 and active sub beats deleted sub
+    enriched = enrich_skus_with_alerts(
+        raw_skus=[
+            {
+                "skuId": "sku-w",
+                "skuPartNumber": "ENTERPRISEPACK",
+                "capabilityStatus": "Warning",
+                "prepaidUnits": {"enabled": 0, "warning": 10, "suspended": 0},
+                "consumedUnits": 3,
+            }
+        ],
+        subscriptions=[
+            {"skuId": "sku-w", "status": "Deleted", "nextLifecycleDateTime": "2020-01-01T00:00:00Z"},
+            {"skuId": "sku-w", "status": "Warning", "nextLifecycleDateTime": "2027-06-01T00:00:00Z"},
+        ],
+        sku_map={},
+        alert_cfg={"low_threshold": 2, "low_percent": 10, "expiry_days": 30},
+    )
+    assert enriched[0]["available"] == 7
+    assert enriched[0]["renewal_date"] == "2027-06-01T00:00:00Z"
+
+    # 32-hex soft-deleted UPN fallback detection
+    auth_client.post(
+        f"/api/self-register/campaigns/{camp['id']}/codes/shared",
+        json={"code": "EDGECODE", "max_uses": 5},
+    )
+    _mock_graph_env(
+        monkeypatch,
+        deleted_upns=["0123456789abcdef0123456789abcdefhexuser@demo.example.com"],
+        deleted_filter_400=True,
+        sku_available=5,
+    )
+    chk = auth_client.post(
+        "/api/public/register/edge-reg/check-availability",
+        json={"code": "EDGECODE", "prefix": "hexuser", "domain": "demo.example.com"},
+    )
+    assert chk.status_code == 200
+    assert chk.json()["available"] is False
+
+    # Leading/trailing spaces in user_defined password must be rejected instead of silently stripped
+    bad_pw = auth_client.post(
+        "/api/public/register/edge-reg/submit",
+        json={
+            "code": "EDGECODE",
+            "prefix": "cleanuser",
+            "domain": "demo.example.com",
+            "password": "  Strong!Pass99  ",
+        },
+    )
+    assert bad_pw.status_code == 400
+    assert "空格" in bad_pw.json()["detail"]
+
+    # CSV formula injection in display_name is neutralized on export
+    ok = auth_client.post(
+        "/api/public/register/edge-reg/submit",
+        json={
+            "code": "EDGECODE",
+            "prefix": "cleanuser",
+            "domain": "demo.example.com",
+            "display_name": '=HYPERLINK("http://evil")',
+            "password": "Strong!Pass99",
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    csv_exp = auth_client.get("/api/self-register/records/export")
+    assert csv_exp.status_code == 200
+    assert "'=HYPERLINK" in csv_exp.text
 

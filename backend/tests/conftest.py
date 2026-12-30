@@ -51,7 +51,7 @@ def temp_env(tmp_path: Path, monkeypatch):
 
 @pytest.fixture()
 def client(temp_env):
-    with TestClient(app) as tc:
+    with TestClient(app, headers={"X-Requested-With": "XMLHttpRequest"}) as tc:
         yield tc
 
 

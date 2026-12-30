@@ -404,15 +404,18 @@ def export_audit_logs(
     writer.writerow(["时间 (UTC)", "操作人", "分类", "操作", "组织", "目标", "详情", "状态", "来源 IP"])
     for it in items:
         writer.writerow([
-            to_utc_iso(it.timestamp) or "",
-            sanitize_spreadsheet_cell(it.actor),
-            sanitize_spreadsheet_cell(it.category),
-            sanitize_spreadsheet_cell(it.action),
-            sanitize_spreadsheet_cell(it.org_name or ""),
-            sanitize_spreadsheet_cell(it.target or ""),
-            sanitize_spreadsheet_cell(it.detail or ""),
-            sanitize_spreadsheet_cell(it.status),
-            sanitize_spreadsheet_cell(it.ip_address or ""),
+            sanitize_spreadsheet_cell(v)
+            for v in (
+                to_utc_iso(it.timestamp) or "",
+                it.actor,
+                it.category,
+                it.action,
+                it.org_name or "",
+                it.target or "",
+                it.detail or "",
+                it.status,
+                it.ip_address or "",
+            )
         ])
     headers = {
         "Content-Disposition": build_content_disposition("audit_logs.csv"),

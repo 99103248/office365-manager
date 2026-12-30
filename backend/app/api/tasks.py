@@ -146,27 +146,33 @@ async def preview_delete(
     for index, upn in enumerate(payload.exclude_upns, start=1):
         if not valid_upn(upn.strip()):
             raise HTTPException(400, f"白名单第 {index} 行格式不正确，请填写完整的登录名")
+    wanted = None
+    if payload.upn_text is not None:
+        try:
+            wanted = sorted(u.lower() for u in parse_upn_list(payload.upn_text))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     try:
         users = await list_normal_users_for_delete(payload.org_id, exclude_upns=payload.exclude_upns)
-        wanted = None
-        if payload.upn_text is not None:
-            wanted = sorted(u.lower() for u in parse_upn_list(payload.upn_text))
-            wanted_set = set(wanted)
-            users = [u for u in users if u["user_principal_name"].lower() in wanted_set]
-            if len(users) != len(wanted):
-                raise HTTPException(409, "名单包含管理员、白名单或未找到的账号，请修正后重新预览")
-        if not users:
-            raise HTTPException(409, "没有可删除的普通用户")
-        if len(users) > 5000:
-            raise HTTPException(400, "超过 5000 人，请按指定账号分批处理")
-        token = secrets.token_urlsafe(24)
-        previews.set(token, (admin, payload.org_id, sorted(payload.exclude_upns), wanted, users), 600)
-        return {"count": len(users), "sample": users, "review_token": token}
     except ValueError as exc:
         msg = str(exc)
         raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
     except GraphAPIError as exc:
         raise HTTPException(status_code=502, detail=exc.message)
+
+    if wanted is not None:
+        wanted_set = set(wanted)
+        users = [u for u in users if u["user_principal_name"].lower() in wanted_set]
+        if len(users) != len(wanted):
+            raise HTTPException(409, "名单包含管理员、白名单或未找到的账号，请修正后重新预览")
+    if not users:
+        raise HTTPException(409, "没有可删除的普通用户")
+    if len(users) > 5000:
+        raise HTTPException(400, "超过 5000 人，请按指定账号分批处理")
+    token = secrets.token_urlsafe(24)
+    previews.set(token, (admin, payload.org_id, sorted(payload.exclude_upns), wanted, users), 600)
+    return {"count": len(users), "sample": users, "review_token": token}
 
 
 @router.post("")
@@ -178,98 +184,107 @@ async def create_task(
 ) -> Dict[str, Any]:
     prebuilt_items: List[Dict[str, Any]] = []
     config = {k: v for k, v in payload.config.items() if not k.startswith("_") and not k.endswith("_enc")}
+    submission_key: Optional[str] = None
     if payload.request_id:
-        key = admin + ":" + payload.request_id
-        if submissions.get(key):
+        submission_key = admin + ":" + payload.request_id
+        if submissions.get(submission_key):
             raise HTTPException(409, "该提交已收到，请查看任务列表")
-        submissions.set(key, True, 300)
+        submissions.set(submission_key, True, 300)
 
-    if payload.task_type == "batch_delete":
-        snap = previews.get(payload.review_token or "")
-        try:
-            wanted = (
-                None
-                if config.get("delete_all_normal")
-                else sorted(u.lower() for u in parse_upn_list(payload.upn_text or ""))
-            )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
-        if not snap or snap[:4] != (admin, payload.org_id, sorted(config.get("exclude_upns") or []), wanted):
-            raise HTTPException(409, "请重新预览和确认本组织的删除名单")
-        previews.invalidate_prefix(payload.review_token)
-        prebuilt_items = [
-            {
-                "target_upn": u["user_principal_name"],
-                "display_name": u["display_name"],
-                "extra": {"user_id": u["id"]},
-            }
-            for u in snap[4]
-        ]
-        config["preview_count"] = len(prebuilt_items)
-        config["_reviewed_at"] = int(time.time())
-    if payload.task_type in ("batch_create_csv", "batch_create_rule"):
-        try:
-            domains = {d["id"].lower() for d in (await get_org_domains(payload.org_id))["domains"] if d["is_verified"]}
-        except (GraphAPIError, ValueError) as exc:
-            raise HTTPException(409, "当前组织域名未核实，请重新加载") from exc
-        if payload.task_type == "batch_create_rule" and str(config.get("domain") or "").lower() not in domains:
-            raise HTTPException(400, "请选择当前组织已验证的域名")
-
-    if payload.task_type == "batch_create_csv":
-        if not payload.csv_rows:
-            raise HTTPException(status_code=400, detail="请先上传并预览 CSV 数据")
-        seen = set()
-        for r in payload.csv_rows:
-            if not r.get("valid", True):
-                continue
-            upn = (r.get("upn") or "").strip()
-            if not valid_upn(upn) or upn.lower() in seen or upn.split("@")[-1].lower() not in domains:
-                raise HTTPException(400, "CSV 存在无效、重复或非本组织的登录名，请重新预览")
-            seen.add(upn.lower())
-            row_pw = str(r.get("password") or "").strip()
-            if r.get("password") and not row_pw:
-                raise HTTPException(400, "CSV 中有密码仅包含空格")
-            if row_pw and not check_password_complexity(row_pw)[0]:
-                raise HTTPException(400, "CSV 中有密码不符合规则")
-            if r.get("usage_location") and not re.fullmatch("[A-Za-z]{2}", r["usage_location"]):
-                raise HTTPException(400, "地区代码应为两位字母")
-            prebuilt_items.append(
-                {
-                    "target_upn": upn,
-                    "display_name": r.get("display_name") or upn.split("@")[0],
-                    "given_name": r.get("given_name") or None,
-                    "surname": r.get("surname") or None,
-                    "password": row_pw or None,
-                    "extra": {
-                        "sku_ids": r.get("sku_ids") or [],
-                        "usage_location": r.get("usage_location") or "",
-                    },
-                }
-            )
-
-    elif payload.task_type in ("batch_reset_password", "batch_license", "batch_status"):
-        try:
-            upns = parse_upn_list(payload.upn_text or "")
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
-        prebuilt_items = [{"target_upn": u} for u in upns]
-
-    def persist_task() -> int:
-        with db_session() as session:
-            return create_batch_task(
-                session,
-                org_id=payload.org_id,
-                name=payload.name,
-                task_type=payload.task_type,
-                config=config,
-                concurrency=payload.concurrency,
-                prebuilt_items=prebuilt_items or None,
-            ).id
+    def _clear_submission_key() -> None:
+        if submission_key:
+            submissions.delete(submission_key)
 
     try:
-        task_id = await asyncio.to_thread(persist_task)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        if payload.task_type == "batch_delete":
+            snap = previews.get(payload.review_token or "")
+            try:
+                wanted = (
+                    None
+                    if config.get("delete_all_normal")
+                    else sorted(u.lower() for u in parse_upn_list(payload.upn_text or ""))
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
+            if not snap or snap[:4] != (admin, payload.org_id, sorted(config.get("exclude_upns") or []), wanted):
+                raise HTTPException(409, "请重新预览和确认本组织的删除名单")
+            previews.delete(payload.review_token or "")
+            prebuilt_items = [
+                {
+                    "target_upn": u["user_principal_name"],
+                    "display_name": u["display_name"],
+                    "extra": {"user_id": u["id"]},
+                }
+                for u in snap[4]
+            ]
+            config["preview_count"] = len(prebuilt_items)
+            config["_reviewed_at"] = int(time.time())
+        if payload.task_type in ("batch_create_csv", "batch_create_rule"):
+            try:
+                domains = {d["id"].lower() for d in (await get_org_domains(payload.org_id))["domains"] if d["is_verified"]}
+            except (GraphAPIError, ValueError) as exc:
+                raise HTTPException(409, "当前组织域名未核实，请重新加载") from exc
+            if payload.task_type == "batch_create_rule" and str(config.get("domain") or "").lower() not in domains:
+                raise HTTPException(400, "请选择当前组织已验证的域名")
+
+        if payload.task_type == "batch_create_csv":
+            if not payload.csv_rows:
+                raise HTTPException(status_code=400, detail="请先上传并预览 CSV 数据")
+            seen = set()
+            for r in payload.csv_rows:
+                if not r.get("valid", True):
+                    continue
+                upn = (r.get("upn") or "").strip()
+                if not valid_upn(upn) or upn.lower() in seen or upn.split("@")[-1].lower() not in domains:
+                    raise HTTPException(400, "CSV 存在无效、重复或非本组织的登录名，请重新预览")
+                seen.add(upn.lower())
+                row_pw = str(r.get("password") or "").strip()
+                if r.get("password") and not row_pw:
+                    raise HTTPException(400, "CSV 中有密码仅包含空格")
+                if row_pw and not check_password_complexity(row_pw)[0]:
+                    raise HTTPException(400, "CSV 中有密码不符合规则")
+                if r.get("usage_location") and not re.fullmatch("[A-Za-z]{2}", r["usage_location"]):
+                    raise HTTPException(400, "地区代码应为两位字母")
+                prebuilt_items.append(
+                    {
+                        "target_upn": upn,
+                        "display_name": r.get("display_name") or upn.split("@")[0],
+                        "given_name": r.get("given_name") or None,
+                        "surname": r.get("surname") or None,
+                        "password": row_pw or None,
+                        "extra": {
+                            "sku_ids": r.get("sku_ids") or [],
+                            "usage_location": r.get("usage_location") or "",
+                        },
+                    }
+                )
+
+        elif payload.task_type in ("batch_reset_password", "batch_license", "batch_status"):
+            try:
+                upns = parse_upn_list(payload.upn_text or "")
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
+            prebuilt_items = [{"target_upn": u} for u in upns]
+
+        def persist_task() -> int:
+            with db_session() as session:
+                return create_batch_task(
+                    session,
+                    org_id=payload.org_id,
+                    name=payload.name,
+                    task_type=payload.task_type,
+                    config=config,
+                    concurrency=payload.concurrency,
+                    prebuilt_items=prebuilt_items or None,
+                ).id
+
+        try:
+            task_id = await asyncio.to_thread(persist_task)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    except BaseException:
+        _clear_submission_key()
+        raise
     task = db.get(BatchTask, task_id)
     if not task:
         raise HTTPException(409, "任务已移除，请刷新列表")
@@ -443,14 +458,38 @@ def edit_task(
                 merged["request_interval_ms"] = iv
             elif k != "custom_password":
                 merged[k] = v
-        if merged.get("password_rule") == "same" and not merged.get("custom_password_enc"):
-            raise HTTPException(400, "选择统一指定密码时必须提供符合复杂度的密码")
+        if task.task_type in ("batch_create_rule", "batch_reset_password"):
+            if merged.get("password_rule") == "random":
+                merged.pop("custom_password_enc", None)
+            elif merged.get("password_rule") == "same" and not merged.get("custom_password_enc"):
+                raise HTTPException(400, "选择统一密码时请填写符合复杂度的新密码")
         if task.task_type == "batch_create_rule":
             if merged.get("domain") != current_cfg.get("domain"):
                 raise HTTPException(400, "修改域名请重新建任务")
             if not str(merged.get("total_count")).isdigit() or not 1 <= int(merged["total_count"]) <= 5000:
                 raise HTTPException(400, "数量必须在 1 至 5000 之间")
+            ptype = str(merged.get("prefix_type", "name"))
+            stype = str(merged.get("suffix_type", "random_digits"))
+            if stype == "digits":
+                stype = "random_digits"
+                merged["suffix_type"] = "random_digits"
+            if ptype not in ("name", "custom", "random"):
+                raise HTTPException(400, "不支持的用户名规则类型")
+            if stype not in ("random_digits", "sequential", "none"):
+                raise HTTPException(400, "不支持的后缀规则类型")
+            if ptype == "custom":
+                cleaned_prefix = re.sub(r"[^a-zA-Z0-9._-]", "", str(merged.get("prefix_value") or "").strip()).strip(".")
+                if not cleaned_prefix or ".." in cleaned_prefix:
+                    raise HTTPException(400, "自定义前缀格式无效")
+                merged["prefix_value"] = cleaned_prefix
+            if ptype == "custom" and stype == "none" and int(merged["total_count"]) > 1:
+                raise HTTPException(400, "多个账号使用相同前缀时，请添加后缀")
             task.total_count = int(merged["total_count"])
+        if task.task_type == "batch_license":
+            add_s = [s for s in (merged.get("add_sku_ids") or []) if s]
+            rem_s = [s for s in (merged.get("remove_sku_ids") or []) if s]
+            if not add_s and not rem_s:
+                raise HTTPException(400, "请至少选择一个要添加或移除的许可证")
         if set(merged.get("add_sku_ids", [])) & set(merged.get("remove_sku_ids", [])):
             raise HTTPException(400, "同一许可不可同时分配与回收")
         task.config_json = json.dumps(merged, ensure_ascii=False)
@@ -620,22 +659,23 @@ def get_credentials(
     if not has_pw:
         raise HTTPException(400, "该任务保存的密码已被擦除或已过留存期")
     try:
+        cfg = json.loads(task.config_json or "{}")
+    except Exception:
+        cfg = {}
+    wants_burn = bool(payload.burn_after_reading or cfg.get("burn_after_reading"))
+    is_terminal_status = task.status in ("completed", "cancelled", "failed")
+    if wants_burn and is_terminal_status and task_engine.is_running(task_id):
+        raise HTTPException(400, "任务正在收尾，请稍后再领取并销毁账密")
+
+    try:
         content, media_type, filename = export_task_results(
             db, task_id, payload.fmt, payload.separator, sensitive=True
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 
-    try:
-        cfg = json.loads(task.config_json or "{}")
-    except Exception:
-        cfg = {}
-    should_shred = bool(payload.burn_after_reading or cfg.get("burn_after_reading")) and task.status in (
-        "completed",
-        "cancelled",
-        "failed",
-    )
-    shredded = shred_task_credentials(db, task_id) if should_shred else 0
+    should_shred = wants_burn and is_terminal_status
+    shredded = shred_task_credentials(db, task_id, force_all=False) if should_shred else 0
 
     record_audit(
         "task",
@@ -655,18 +695,19 @@ def get_credentials(
 def shred_credentials(
     task_id: int,
     request: Request,
+    exported_only: bool = Query(False),
     admin: str = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     task = db.get(BatchTask, task_id)
     if not task:
         raise HTTPException(404, "任务不存在")
-    if task.status == "running":
-        raise HTTPException(400, "任务运行中无法擦除密码，请等待完成或先终止任务")
-    count = shred_task_credentials(db, task_id)
+    if task.status == "running" or task_engine.is_running(task_id):
+        raise HTTPException(400, "任务运行中或正在收尾，无法擦除密码，请稍后再试")
+    count = shred_task_credentials(db, task_id, force_all=not exported_only)
     record_audit(
         "task",
-        "手动擦除任务账密",
+        "领取任务账密后销毁（阅后即焚）" if exported_only else "手动擦除任务账密",
         actor=admin,
         org_id=task.org_id,
         org_name=task.org_name_snapshot,

@@ -24,9 +24,10 @@ _SCRYPT_DKLEN = 64
 _MAX_PASSWORD_BYTES = 256
 
 _PASSWORD_SYMBOLS = "!@#$%^&*()-_=+[]{}.,?"
+_FORMULA_PREFIX_CHARS = ("=", "+", "-", "@")
 _TENANT_OR_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_ODATA_ID_RE = re.compile(r"^[^\x00-\x1f\x7f/\\?#&]{1,256}$")
-_SPREADSHEET_DANGEROUS_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_SPREADSHEET_DANGEROUS_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 def _derive_scrypt(plain: str, salt: bytes, dklen: int = _SCRYPT_DKLEN) -> bytes:
@@ -111,6 +112,11 @@ def generate_strong_password(length: int = 14) -> str:
     alphabet = string.ascii_lowercase + string.ascii_uppercase + string.digits + _PASSWORD_SYMBOLS
     chars.extend(secrets.choice(alphabet) for _ in range(length - 4))
     secrets.SystemRandom().shuffle(chars)
+    if chars[0] in _FORMULA_PREFIX_CHARS:
+        for idx in range(1, len(chars)):
+            if chars[idx].isalnum():
+                chars[0], chars[idx] = chars[idx], chars[0]
+                break
     return "".join(chars)
 
 
@@ -159,8 +165,7 @@ def sanitize_spreadsheet_cell(value: Any) -> Any:
     """Neutralize CSV / Excel formula injection (CWE-1236) on exported text cells."""
     if not isinstance(value, str) or not value:
         return value
-    stripped_leading_spaces = value.lstrip(" ")
-    if value.startswith(_SPREADSHEET_DANGEROUS_PREFIXES) or stripped_leading_spaces.startswith(_SPREADSHEET_DANGEROUS_PREFIXES):
+    if value.startswith(_SPREADSHEET_DANGEROUS_PREFIXES) or value.lstrip().startswith(_SPREADSHEET_DANGEROUS_PREFIXES):
         return "'" + value
     return value
 

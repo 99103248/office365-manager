@@ -351,14 +351,16 @@ def api_delete_codes(
 def api_export_codes(
     campaign_id: str,
     request: Request,
-    fmt: str = Query(default="csv", alias="format"),
+    fmt: Optional[str] = Query(default=None),
+    format_alias: Optional[str] = Query(default=None, alias="format"),
     status_filter: Optional[str] = Query(default=None, alias="status"),
     code_type: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
     admin: str = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    eff_fmt = "txt" if fmt.lower() == "txt" else "csv"
+    raw_fmt = (fmt or format_alias or "csv").strip().lower()
+    eff_fmt = "txt" if raw_fmt == "txt" else "csv"
     try:
         content, media_type, filename = export_codes(db, campaign_id, eff_fmt, status_filter, code_type, search)
     except LookupError as exc:

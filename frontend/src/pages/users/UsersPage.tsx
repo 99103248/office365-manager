@@ -38,7 +38,7 @@ function TenantUsers() {
   const [createOpen, setCreateOpen] = useState(false)
   const [drawerUserId, setDrawerUserId] = useState<string | null>(null)
   const [drawerSeed, setDrawerSeed] = useState<UserRow | null>(null)
-  const [drawerRefreshSeq, setDrawerRefreshSeq] = useState(0)
+  const [drawerRefreshNonce, setDrawerRefreshNonce] = useState(0)
   const [recycleEnabled, setRecycleEnabled] = useState(false)
   const [resetTarget, setResetTarget] = useState<{
     id: string
@@ -251,7 +251,6 @@ function TenantUsers() {
         orgId={activeOrgId}
         userId={drawerUserId}
         initialUser={drawerSeed}
-        refreshToken={drawerRefreshSeq}
         skus={meta?.skus || []}
         allRoles={allRoles}
         canManageRoles={meta?.can_manage_roles !== false}
@@ -267,6 +266,7 @@ function TenantUsers() {
           invalidate(`summary:${activeOrgId}`)
         }}
         onResetPassword={(u) => setResetTarget(u)}
+        refreshNonce={drawerRefreshNonce}
       />}
 
       {resetTarget && <ResetPasswordDialog
@@ -277,7 +277,7 @@ function TenantUsers() {
         onDone={() => {
           invalidate(`users:${activeOrgId}`)
           if (drawerUserId && resetTarget.id === drawerUserId) {
-            setDrawerRefreshSeq((n) => n + 1)
+            setDrawerRefreshNonce((n) => n + 1)
           }
         }}
       />}

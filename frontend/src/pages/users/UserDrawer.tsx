@@ -21,7 +21,6 @@ export function UserDrawer({
   orgId,
   userId,
   initialUser,
-  refreshToken = 0,
   skus,
   allRoles,
   canManageRoles = true,
@@ -29,12 +28,12 @@ export function UserDrawer({
   onClose,
   onChanged,
   onResetPassword,
+  refreshNonce,
 }: {
   open: boolean
   orgId: string
   userId: string | null
   initialUser?: UserRow | null
-  refreshToken?: number
   skus: SkuInfo[]
   allRoles: RoleSummary[]
   canManageRoles?: boolean
@@ -42,6 +41,7 @@ export function UserDrawer({
   onClose: () => void
   onChanged: () => void
   onResetPassword: (user: UserDetail) => void
+  refreshNonce?: number
 }) {
   const { showToast } = useToast()
   const seqRef = useRef(0)
@@ -69,6 +69,7 @@ export function UserDrawer({
   const [enableOpen, setEnableOpen] = useState(false)
   const [disableOpen, setDisableOpen] = useState(false)
   const [disableRevoke, setDisableRevoke] = useState(true)
+  const [allowPrivilegedDisable, setAllowPrivilegedDisable] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
 
   const loadDetail = useCallback(
@@ -131,11 +132,8 @@ export function UserDrawer({
   }, [open, userId, loadDetail])
 
   useEffect(() => {
-    if (open && userId && refreshToken > 0) {
-      void loadDetail(userId, true)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshToken])
+    if (refreshNonce && open && userId) void loadDetail(userId, true)
+  }, [refreshNonce, open, userId, loadDetail])
 
   const initialSkuIds = useMemo(() => detail?.licenses.map((l) => l.sku_id) || [], [detail])
   const initialRoleIds = useMemo(() => detail?.roles.map((r) => r.id) || [], [detail])
@@ -209,18 +207,25 @@ export function UserDrawer({
     if (!detail || loading || saving) return
     setSaving(true)
     try {
-      await api.updateUser(orgId, detail.id, { account_enabled: enable })
+      const res = await api.updateUser(orgId, detail.id, {
+        account_enabled: enable,
+        revoke_sessions: !enable && disableRevoke,
+        allow_privileged: !enable && allowPrivilegedDisable,
+        target_upn: detail.user_principal_name,
+      })
       markUsersPatched(orgId, [detail.id], { account_enabled: enable })
       setEnableOpen(false)
       if (!enable && disableRevoke) {
-        try {
-          await api.revokeUserSessions(orgId, detail.id)
+        if (res.sessions_revoked) {
           showToast('已禁用账号并撤销会话', 'success')
-        } catch {
+        } else {
           showToast('账号已禁用，但会话未能撤销。请单独重试撤销会话。', 'warning')
         }
-      } else showToast(enable ? '已启用' : '已禁用', 'success')
+      } else {
+        showToast(enable ? '已启用' : '已禁用', 'success')
+      }
       setDisableOpen(false)
+      setAllowPrivilegedDisable(false)
       onChanged()
       await loadDetail(detail.id, true)
     } catch (err: any) {
@@ -276,6 +281,7 @@ export function UserDrawer({
   }, [allRoles, roleSearch, selectedRoleIds])
 
   const protectedDelete = Boolean(detail && (detail.roles_unknown || detail.roles.length > 0))
+  const hasAdminRoles = Boolean(detail && detail.roles.length > 0)
 
   return (
     <>
@@ -324,6 +330,7 @@ export function UserDrawer({
                   icon={<UserX className="w-3.5 h-3.5" />}
                   onClick={() => {
                     setDisableRevoke(true)
+                    setAllowPrivilegedDisable(false)
                     setDisableOpen(true)
                   }}
                 >
@@ -400,7 +407,7 @@ export function UserDrawer({
               value={tab}
               onChange={(next) => {
                 if (next === tab) return
-                if (next === 'roles') ensureAllRolesRef.current()
+                if (next === 'roles' && canManageRoles) ensureAllRolesRef.current()
                 if (isDirty) setPendingAction({ type: 'tab', next })
                 else setTab(next)
               }}
@@ -659,6 +666,9 @@ export function UserDrawer({
             确定禁用 <strong>{detail?.user_principal_name}</strong> 吗？
           </>
         }
+        requireCheckLabel={
+          hasAdminRoles || allowPrivilegedDisable ? '我已核实该账号拥有目录管理员角色，确认禁用' : undefined
+        }
         extra={
           <Checkbox
             checked={disableRevoke}
@@ -669,8 +679,45 @@ export function UserDrawer({
         confirmText="确认禁用"
         danger
         loading={saving}
-        onCancel={() => setDisableOpen(false)}
-        onConfirm={() => handleToggleEnabled(false)}
+        onCancel={() => {
+          setDisableOpen(false)
+          setAllowPrivilegedDisable(false)
+        }}
+        onConfirm={() => {
+          if (hasAdminRoles) setAllowPrivilegedDisable(true)
+          void (async () => {
+            if (!detail || loading || saving) return
+            setSaving(true)
+            try {
+              const res = await api.updateUser(orgId, detail.id, {
+                account_enabled: false,
+                revoke_sessions: disableRevoke,
+                allow_privileged: hasAdminRoles || allowPrivilegedDisable,
+                target_upn: detail.user_principal_name,
+              })
+              markUsersPatched(orgId, [detail.id], { account_enabled: false })
+              if (disableRevoke) {
+                showToast(
+                  res.sessions_revoked ? '已禁用账号并撤销会话' : '账号已禁用，但会话未能撤销。请单独重试撤销会话。',
+                  res.sessions_revoked ? 'success' : 'warning',
+                )
+              } else {
+                showToast('已禁用', 'success')
+              }
+              setDisableOpen(false)
+              setAllowPrivilegedDisable(false)
+              onChanged()
+              await loadDetail(detail.id, true)
+            } catch (err: any) {
+              if (String(err?.message || '').includes('特权角色')) {
+                setAllowPrivilegedDisable(true)
+              }
+              showToast(err.message || '操作失败', 'error')
+            } finally {
+              setSaving(false)
+            }
+          })()
+        }}
       />
 
       <ConfirmDialog

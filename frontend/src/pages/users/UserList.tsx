@@ -117,6 +117,7 @@ export function UserList({
   const [batchLicMode, setBatchLicMode] = useState<'assign_licenses' | 'remove_licenses' | null>(null)
   const [batchSkuIds, setBatchSkuIds] = useState<string[]>([])
   const [disableRevoke, setDisableRevoke] = useState(true)
+  const [allowPrivilegedDisable, setAllowPrivilegedDisable] = useState(false)
   const [batchConfirm, setBatchConfirm] = useState<null | {
     action: 'enable' | 'disable' | 'revoke_sessions' | 'delete'
     ids: string[]
@@ -304,7 +305,7 @@ export function UserList({
   const runQuickBatch = async (
     action: string,
     ids: string[],
-    opts: { skuIds?: string[]; revoke?: boolean; title?: string } = {},
+    opts: { skuIds?: string[]; revoke?: boolean; allowPrivileged?: boolean; title?: string } = {},
   ) => {
     if (!ids.length || batchRunning) return
     setBatchRunning(true)
@@ -315,6 +316,7 @@ export function UserList({
         action,
         sku_ids: opts.skuIds || [],
         revoke_sessions: Boolean(opts.revoke),
+        allow_privileged: Boolean(opts.allowPrivileged),
       })
       const okIds = (res.results || []).filter((r: any) => r.success).map((r: any) => String(r.id))
       if (okIds.length > 0) {
@@ -335,6 +337,7 @@ export function UserList({
 
       setBatchLicMode(null)
       setBatchConfirm(null)
+      setAllowPrivilegedDisable(false)
       setBatchSkuIds([])
       setSelectedIds([])
       if (okIds.length > 0 && action !== 'revoke_sessions') {
@@ -373,6 +376,9 @@ export function UserList({
         showToast(`已完成 ${res.success} 人（列表已即时更新，微软目录后台同步中）`, 'success')
       }
     } catch (err: any) {
+      if (String(err?.message || '').includes('特权角色')) {
+        setAllowPrivilegedDisable(true)
+      }
       showToast(err.message || '操作失败', 'error')
     } finally {
       setBatchRunning(false)
@@ -1216,75 +1222,105 @@ export function UserList({
       </Modal>
 
       {/* L1 Confirm Dialog */}
-      <ConfirmDialog
-        open={Boolean(batchConfirm)}
-        title={
-          batchConfirm?.action === 'enable' ? '启用账号' : batchConfirm?.action === 'disable'
-            ? '禁用账号'
-            : batchConfirm?.action === 'revoke_sessions'
-              ? '撤销登录会话'
-              : '删除用户'
-        }
-        danger={batchConfirm?.action !== 'enable'}
-        loading={batchRunning}
-        loadingMessage={
-          batchConfirm?.action === 'delete'
-            ? `正在批量提交删除 ${batchConfirm.ids.length} 人（微软 Graph 并发批处理中）…`
-            : `正在批量处理 ${batchConfirm?.ids.length || 0} 人，请稍候…`
-        }
-        confirmText={
-          batchConfirm?.action === 'enable' ? '确认启用' : batchConfirm?.action === 'disable'
-            ? '确认禁用'
-            : batchConfirm?.action === 'revoke_sessions'
-              ? '确认撤销'
-              : '确认删除'
-        }
-        requireText={batchConfirm?.action === 'delete' && batchConfirm.ids.length > 1 ? orgName : undefined}
-        requireCheckLabel={batchConfirm?.action === 'delete' ? '已核对删除名单' : undefined}
-        extra={
-          batchConfirm?.action === 'disable' ? (
-            <Checkbox
-              checked={disableRevoke}
-              onChange={(e) => setDisableRevoke(e.target.checked)}
-              label="同时撤销登录会话"
-            />
-          ) : undefined
-        }
-        message={
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2 font-semibold">
-              <Badge tone="primary">{orgName}</Badge>
-              <span>共 {batchConfirm?.ids.length} 人</span>
-            </div>
-            <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 text-xs font-mono text-slate-700 space-y-0.5 scrollbar-thin">
-              {batchConfirm?.labels.map((label) => (
-                <div key={label} className="break-all">
-                  {label}
+      {(() => {
+        const batchDisableHasAdmins =
+          batchConfirm?.action === 'disable' &&
+          (allowPrivilegedDisable ||
+            users.some((u) => batchConfirm.ids.includes(u.id) && u.roles && u.roles.length > 0))
+        return (
+          <ConfirmDialog
+            open={Boolean(batchConfirm)}
+            title={
+              batchConfirm?.action === 'enable'
+                ? '启用账号'
+                : batchConfirm?.action === 'disable'
+                  ? '禁用账号'
+                  : batchConfirm?.action === 'revoke_sessions'
+                    ? '撤销登录会话'
+                    : '删除用户'
+            }
+            danger={batchConfirm?.action !== 'enable'}
+            loading={batchRunning}
+            loadingMessage={
+              batchConfirm?.action === 'delete'
+                ? `正在批量提交删除 ${batchConfirm.ids.length} 人（微软 Graph 并发批处理中）…`
+                : `正在批量处理 ${batchConfirm?.ids.length || 0} 人，请稍候…`
+            }
+            confirmText={
+              batchConfirm?.action === 'enable'
+                ? '确认启用'
+                : batchConfirm?.action === 'disable'
+                  ? '确认禁用'
+                  : batchConfirm?.action === 'revoke_sessions'
+                    ? '确认撤销'
+                    : '确认删除'
+            }
+            requireText={batchConfirm?.action === 'delete' && batchConfirm.ids.length > 1 ? orgName : undefined}
+            requireCheckLabel={
+              batchConfirm?.action === 'delete'
+                ? '已核对删除名单'
+                : batchDisableHasAdmins
+                  ? '所选账号包含目录角色成员，我确认禁用'
+                  : undefined
+            }
+            extra={
+              batchConfirm?.action === 'disable' ? (
+                <Checkbox
+                  checked={disableRevoke}
+                  onChange={(e) => setDisableRevoke(e.target.checked)}
+                  label="同时撤销登录会话"
+                />
+              ) : undefined
+            }
+            message={
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2 font-semibold">
+                  <Badge tone="primary">{orgName}</Badge>
+                  <span>共 {batchConfirm?.ids.length} 人</span>
                 </div>
-              ))}
-            </div>
-            {batchConfirm?.action === 'delete' && (
-              <div className="text-xs space-y-1">
-                <div>将移入回收站，30 天内可恢复。删除后微软目录索引需约 5–30 秒同步，页面将即时更新并自动核对。</div>
-                {batchConfirm.ids.length >= 20 && (
-                  <div className="text-rose-700">提示：人数较多时也可通过底部「更多 → 批量删除（后台任务）」异步执行。</div>
+                <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 text-xs font-mono text-slate-700 space-y-0.5 scrollbar-thin">
+                  {batchConfirm?.labels.map((label) => (
+                    <div key={label} className="break-all">
+                      {label}
+                    </div>
+                  ))}
+                </div>
+                {batchConfirm?.action === 'delete' && (
+                  <div className="text-xs space-y-1">
+                    <div>将移入回收站，30 天内可恢复。删除后微软目录索引需约 5–30 秒同步，页面将即时更新并自动核对。</div>
+                    {batchConfirm.ids.length >= 20 && (
+                      <div className="text-rose-700">提示：人数较多时也可通过底部「更多 → 批量删除（后台任务）」异步执行。</div>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </div>
-        }
-        onCancel={() => setBatchConfirm(null)}
-        onConfirm={() => {
-          if (!batchConfirm) return
-          if (batchConfirm.action === 'disable') {
-            void runQuickBatch('disable', batchConfirm.ids, { revoke: disableRevoke, title: '批量禁用' })
-          } else {
-            void runQuickBatch(batchConfirm.action, batchConfirm.ids, {
-              title: batchConfirm.action === 'enable' ? '批量启用' : batchConfirm.action === 'delete' ? '批量删除' : '批量撤销会话',
-            })
-          }
-        }}
-      />
+            }
+            onCancel={() => {
+              setBatchConfirm(null)
+              setAllowPrivilegedDisable(false)
+            }}
+            onConfirm={() => {
+              if (!batchConfirm) return
+              if (batchConfirm.action === 'disable') {
+                void runQuickBatch('disable', batchConfirm.ids, {
+                  revoke: disableRevoke,
+                  allowPrivileged: Boolean(batchDisableHasAdmins),
+                  title: '批量禁用',
+                })
+              } else {
+                void runQuickBatch(batchConfirm.action, batchConfirm.ids, {
+                  title:
+                    batchConfirm.action === 'enable'
+                      ? '批量启用'
+                      : batchConfirm.action === 'delete'
+                        ? '批量删除'
+                        : '批量撤销会话',
+                })
+              }
+            }}
+          />
+        )
+      })()}
 
       {/* Batch Result Dialog */}
       <ResultDialog

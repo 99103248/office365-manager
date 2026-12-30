@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.security import (
     check_password_complexity,
     cipher,
+    encode_graph_ref,
     generate_strong_password,
     odata_quote,
     public_check_rate_limiter,
@@ -24,24 +25,6 @@ from app.core.security import (
     public_submit_rate_limiter,
     sanitize_spreadsheet_cell,
 )
-
-_PUBLIC_REG_LOOP_SEMS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Semaphore]]" = (
-    weakref.WeakKeyDictionary()
-)
-
-
-def _get_public_reg_tenant_semaphore(org_id: str) -> asyncio.Semaphore:
-    """Cap concurrent public self-registrations per tenant to 2 to protect Dev/EDU tenants from stampedes."""
-    loop = asyncio.get_running_loop()
-    per_loop = _PUBLIC_REG_LOOP_SEMS.get(loop)
-    if per_loop is None:
-        per_loop = {}
-        _PUBLIC_REG_LOOP_SEMS[loop] = per_loop
-    sem = per_loop.get(org_id)
-    if sem is None:
-        sem = asyncio.Semaphore(2)
-        per_loop[org_id] = sem
-    return sem
 from app.db.database import db_session
 from app.db.models import (
     Organization,
@@ -62,6 +45,25 @@ from app.services.user_service import (
     get_tenant_country_code,
     list_deleted_users,
 )
+
+_CLEANUP_DELETE_DELAYS: Tuple[float, ...] = (0.0, 0.8, 1.8, 3.0)
+_PUBLIC_REG_LOOP_SEMS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Semaphore]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_public_reg_tenant_semaphore(org_id: str) -> asyncio.Semaphore:
+    """Cap concurrent public self-registrations per tenant to 2 to protect Dev/EDU tenants from stampedes."""
+    loop = asyncio.get_running_loop()
+    per_loop = _PUBLIC_REG_LOOP_SEMS.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _PUBLIC_REG_LOOP_SEMS[loop] = per_loop
+    sem = per_loop.get(org_id)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        per_loop[org_id] = sem
+    return sem
 
 DEFAULT_RESERVED_PREFIXES: List[str] = [
     "admin",
@@ -112,6 +114,7 @@ _CODE_STATUS_LABELS: Dict[str, str] = {
 }
 
 _TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+_PURGE_RETRY_DELAYS: Tuple[float, ...] = (2.0, 3.0, 4.0, 5.0, 6.0)
 
 
 def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -359,12 +362,12 @@ def _validate_campaign_payload(
     starts_at = (
         parse_optional_datetime(data.get("starts_at"))
         if "starts_at" in data
-        else (existing.starts_at if existing else None)
+        else _ensure_utc(existing.starts_at if existing else None)
     )
     expires_at = (
         parse_optional_datetime(data.get("expires_at"))
         if "expires_at" in data
-        else (existing.expires_at if existing else None)
+        else _ensure_utc(existing.expires_at if existing else None)
     )
     if starts_at and expires_at and expires_at <= starts_at:
         raise ValueError("结束时间必须晚于开始时间")
@@ -848,15 +851,18 @@ def export_codes(
     for r in rows:
         st = _compute_code_status(r)
         writer.writerow([
-            sanitize_spreadsheet_cell(r.code),
-            "通用口令" if r.code_type == "shared" else "独立邀请码",
-            _CODE_STATUS_LABELS.get(st, st),
-            r.used_count,
-            "" if r.max_uses is None else r.max_uses,
-            to_utc_iso(r.expires_at) or "",
-            sanitize_spreadsheet_cell(r.batch_note or ""),
-            to_utc_iso(r.created_at) or "",
-            to_utc_iso(r.last_used_at) or "",
+            sanitize_spreadsheet_cell(v)
+            for v in (
+                r.code,
+                "通用口令" if r.code_type == "shared" else "独立邀请码",
+                _CODE_STATUS_LABELS.get(st, st),
+                r.used_count,
+                "" if r.max_uses is None else r.max_uses,
+                to_utc_iso(r.expires_at) or "",
+                r.batch_note or "",
+                to_utc_iso(r.created_at) or "",
+                to_utc_iso(r.last_used_at) or "",
+            )
         ])
     return "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", f"codes-{safe_slug}.csv"
 
@@ -926,15 +932,18 @@ def export_records_csv(
     writer.writerow(["时间", "注册入口", "目标组织", "邮箱账号 (UPN)", "显示名", "注册码", "状态", "说明", "来源 IP"])
     for r in rows:
         writer.writerow([
-            to_utc_iso(r.created_at) or "",
-            sanitize_spreadsheet_cell(r.campaign_name_snapshot),
-            sanitize_spreadsheet_cell(r.org_name_snapshot),
-            sanitize_spreadsheet_cell(r.user_principal_name),
-            sanitize_spreadsheet_cell(r.display_name),
-            sanitize_spreadsheet_cell(r.code_snapshot),
-            "成功" if r.status == "success" else "失败",
-            sanitize_spreadsheet_cell(r.message or ""),
-            sanitize_spreadsheet_cell(r.ip_address or ""),
+            sanitize_spreadsheet_cell(v)
+            for v in (
+                to_utc_iso(r.created_at) or "",
+                r.campaign_name_snapshot,
+                r.org_name_snapshot,
+                r.user_principal_name,
+                r.display_name,
+                r.code_snapshot,
+                "成功" if r.status == "success" else "失败",
+                r.message or "",
+                r.ip_address or "",
+            )
         ])
     return "\ufeff" + buf.getvalue()
 
@@ -994,32 +1003,114 @@ def _lookup_valid_code(db: Session, campaign_id: str, code_raw: str) -> Optional
     return row
 
 
-async def _check_upn_exists_in_graph(creds: GraphCredentials, org_id: str, upn: str) -> Tuple[bool, Optional[str]]:
-    """Return (exists, reason) checking both active users and 30-day recycle bin."""
-    upn_lower = upn.lower()
-    quoted_upn = odata_quote(upn_lower, "邮箱账号")
-    quoted_smtp = odata_quote(f"smtp:{upn_lower}", "邮箱别名")
-    active_filter = (
-        f"userPrincipalName eq {quoted_upn} "
-        f"or mail eq {quoted_upn} "
-        f"or proxyAddresses/any(c:c eq {quoted_smtp})"
-    )
-    resp = await graph_client.request(
-        creds,
-        "GET",
-        "/users",
-        params={"$filter": active_filter, "$select": "id", "$top": "1"},
-    )
-    if isinstance(resp, dict) and resp.get("value"):
-        return True, "该邮箱前缀已被占用，请更换"
-
-    # Also check 30-day deleted users recycle bin to prevent UPN collision on create
+async def _get_initial_domain(org_id: str) -> Optional[str]:
+    """Return the tenant's initial *.onmicrosoft.com / *.onmschina.cn domain from cached org domains."""
     try:
+        dom_info = await get_org_domains(org_id, force_refresh=False)
+        domains = dom_info.get("domains") or []
+        for d in domains:
+            if d.get("is_initial") and d.get("id"):
+                return str(d["id"]).strip().lower()
+        for d in domains:
+            did = str(d.get("id") or "").strip().lower()
+            if did.endswith(".onmicrosoft.com") or did.endswith(".partner.onmschina.cn"):
+                return did
+    except Exception:
+        pass
+    return None
+
+
+async def _check_upn_exists_in_graph(
+    creds: GraphCredentials,
+    org_id: str,
+    upn: str,
+    prefix: str = "",
+) -> Tuple[bool, Optional[str]]:
+    """Return (exists, reason) checking users, proxyAddresses, mailNickname, groups, and recycle bin."""
+    upn_lower = upn.lower()
+    domain_lower = upn_lower.split("@", 1)[1] if "@" in upn_lower else ""
+    nick = _safe_mail_nickname(prefix or upn_lower.split("@", 1)[0]).lower()
+    quoted_upn = odata_quote(upn_lower, "邮箱账号")
+    quoted_nick = odata_quote(nick, "邮箱别名")
+    quoted_smtp = odata_quote(f"smtp:{upn_lower}", "邮箱别名")
+
+    initial_domain = await _get_initial_domain(org_id)
+    initial_upn = (
+        f"{nick}@{initial_domain}"
+        if initial_domain and initial_domain != domain_lower
+        else None
+    )
+    quoted_init_upn = odata_quote(initial_upn, "初始域名账号") if initial_upn else None
+    quoted_init_smtp = odata_quote(f"smtp:{initial_upn}", "初始域名别名") if initial_upn else None
+
+    # 1. Active users (UPN, mail, mailNickname, proxyAddresses including initial domain)
+    user_clauses = [
+        f"userPrincipalName eq {quoted_upn}",
+        f"mail eq {quoted_upn}",
+        f"mailNickname eq {quoted_nick}",
+        f"proxyAddresses/any(c:c eq {quoted_smtp})",
+    ]
+    if quoted_init_upn and quoted_init_smtp:
+        user_clauses.append(f"userPrincipalName eq {quoted_init_upn}")
+        user_clauses.append(f"proxyAddresses/any(c:c eq {quoted_init_smtp})")
+
+    try:
+        resp = await graph_client.request(
+            creds,
+            "GET",
+            "/users",
+            params={"$filter": " or ".join(user_clauses), "$select": "id", "$top": "1"},
+        )
+        if isinstance(resp, dict) and resp.get("value"):
+            return True, "该邮箱前缀已被占用，请更换"
+    except GraphAPIError as exc:
+        if exc.status_code == 400:
+            # Fallback to simpler UPN/mail/proxyAddresses filter if tenant rejects mailNickname clause
+            for simple_flt in (
+                f"userPrincipalName eq {quoted_upn} or mail eq {quoted_upn} or proxyAddresses/any(c:c eq {quoted_smtp})",
+                f"mailNickname eq {quoted_nick}",
+            ):
+                try:
+                    sub = await graph_client.request(
+                        creds, "GET", "/users", params={"$filter": simple_flt, "$select": "id", "$top": "1"}
+                    )
+                    if isinstance(sub, dict) and sub.get("value"):
+                        return True, "该邮箱前缀已被占用，请更换"
+                except GraphAPIError as sub_exc:
+                    if sub_exc.status_code != 400:
+                        raise
+        else:
+            raise
+
+    # 2. Mail-enabled groups / M365 groups / shared mailboxes (best-effort)
+    group_clauses = [
+        f"mail eq {quoted_upn}",
+        f"mailNickname eq {quoted_nick}",
+        f"proxyAddresses/any(c:c eq {quoted_smtp})",
+    ]
+    if quoted_init_smtp:
+        group_clauses.append(f"proxyAddresses/any(c:c eq {quoted_init_smtp})")
+    try:
+        grp_resp = await graph_client.request(
+            creds,
+            "GET",
+            "/groups",
+            params={"$filter": " or ".join(group_clauses), "$select": "id", "$top": "1"},
+        )
+        if isinstance(grp_resp, dict) and grp_resp.get("value"):
+            return True, "该邮箱前缀已被租户内的邮件组或共享邮箱占用，请更换"
+    except GraphAPIError as exc:
+        if exc.status_code not in (400, 403):
+            raise
+
+    # 3. 30-day deleted users recycle bin
+    try:
+        del_flt = f"userPrincipalName eq {quoted_upn} or mail eq {quoted_upn} or mailNickname eq {quoted_nick}"
         del_resp = await graph_client.request(
             creds,
             "GET",
             "/directory/deletedItems/microsoft.graph.user",
-            params={"$filter": f"userPrincipalName eq {quoted_upn}", "$select": "id", "$top": "1"},
+            params={"$filter": del_flt, "$select": "id", "$top": "1"},
         )
         if isinstance(del_resp, dict) and del_resp.get("value"):
             return True, "该邮箱前缀处于回收站保留期内，请更换"
@@ -1027,10 +1118,28 @@ async def _check_upn_exists_in_graph(creds: GraphCredentials, org_id: str, upn: 
         if exc.status_code == 400:
             deleted = await list_deleted_users(org_id, force_refresh=False)
             for d in deleted:
-                if (d.get("user_principal_name") or "").lower() == upn_lower:
+                d_upn = re.sub(r"^[0-9a-f]{32}", "", (d.get("user_principal_name") or "").lower())
+                d_mail = (d.get("mail") or "").lower()
+                d_nick = (d.get("mail_nickname") or "").lower()
+                d_local = d_upn.split("@", 1)[0] if "@" in d_upn else d_upn
+                if d_upn == upn_lower or d_mail == upn_lower or (nick and (d_local == nick or d_nick == nick)):
                     return True, "该邮箱前缀处于回收站保留期内，请更换"
         else:
             raise
+
+    # 4. Deleted groups recycle bin (best-effort)
+    try:
+        del_grp_resp = await graph_client.request(
+            creds,
+            "GET",
+            "/directory/deletedItems/microsoft.graph.group",
+            params={"$filter": f"mail eq {quoted_upn} or mailNickname eq {quoted_nick}", "$select": "id", "$top": "1"},
+        )
+        if isinstance(del_grp_resp, dict) and del_grp_resp.get("value"):
+            return True, "该邮箱前缀与回收站中的邮件组冲突，请更换"
+    except GraphAPIError:
+        pass
+
     return False, None
 
 
@@ -1058,12 +1167,15 @@ def _reserve_quota_atomic(campaign_id: str, code_id: int) -> bool:
             .where(
                 RegistrationCampaign.id == campaign_id,
                 RegistrationCampaign.enabled.is_(True),
+                or_(RegistrationCampaign.starts_at.is_(None), RegistrationCampaign.starts_at <= now),
+                or_(RegistrationCampaign.expires_at.is_(None), RegistrationCampaign.expires_at > now),
                 or_(
                     RegistrationCampaign.max_registrations.is_(None),
                     RegistrationCampaign.used_count < RegistrationCampaign.max_registrations,
                 ),
             )
             .values(used_count=RegistrationCampaign.used_count + 1, updated_at=now)
+            .execution_options(synchronize_session=False)
         )
         if (camp_res.rowcount or 0) != 1:
             db.rollback()
@@ -1133,41 +1245,56 @@ def _write_record_and_audit(
         )
 
 
-async def _cleanup_created_user(creds: GraphCredentials, user_id: str) -> Tuple[bool, str]:
-    """Soft-delete then permanently purge a newly created user after license failure."""
+async def _cleanup_created_user(creds: GraphCredentials, user_id: str) -> Tuple[bool, bool, str]:
+    """Soft-delete then permanently purge a newly created user after license failure.
+
+    Returns (purged, soft_deleted, note). A 404 on DELETE /users/{id} right after POST /users
+    can be caused by Entra ID replication lag; never assume soft-deleted unless DELETE returned 2xx
+    or the user is confirmed present in /directory/deletedItems/{id}.
+    """
+    safe_uid = encode_graph_ref(user_id, "用户 ID")
     soft_deleted = False
     last_err = ""
-    for delay in (0.0, 1.0, 1.0):
+    for delay in _CLEANUP_DELETE_DELAYS:
         if delay > 0:
             await asyncio.sleep(delay)
         try:
-            await graph_client.request(creds, "DELETE", f"/users/{user_id}")
+            await graph_client.request(creds, "DELETE", f"/users/{safe_uid}")
             soft_deleted = True
             break
         except GraphAPIError as exc:
             last_err = exc.message
             if exc.status_code == 404:
-                # May already be soft-deleted or replication-lagged; try purge below
-                soft_deleted = True
-                break
+                try:
+                    deleted_obj = await graph_client.request(
+                        creds, "GET", f"/directory/deletedItems/{safe_uid}", params={"$select": "id"}, allow_404=True
+                    )
+                except GraphAPIError as probe_exc:
+                    last_err = probe_exc.message
+                    continue
+                if isinstance(deleted_obj, dict) and deleted_obj.get("id"):
+                    soft_deleted = True
+                    break
+                last_err = "目录同步延迟或未找到待撤销账号"
+                continue
             if exc.status_code not in (409, 412, 423, 429, 500, 502, 503, 504):
                 break
 
     if not soft_deleted:
-        return False, f"软删除失败: {last_err}"
+        return False, False, f"软删除失败: {last_err}"
 
-    for delay in (0.0, 1.0, 2.0, 3.0):
+    for delay in _PURGE_RETRY_DELAYS:
         if delay > 0:
             await asyncio.sleep(delay)
         try:
-            await graph_client.request(creds, "DELETE", f"/directory/deletedItems/{user_id}")
-            return True, "已彻底清理刚创建的账号"
+            await graph_client.request(creds, "DELETE", f"/directory/deletedItems/{safe_uid}")
+            return True, True, "已彻底清理刚创建的账号"
         except GraphAPIError as exc:
             last_err = exc.message
             if exc.status_code not in (404, 409, 423, 429, 500, 502, 503, 504):
                 break
 
-    return False, f"账号已软删除，但回收站彻底清除未完成: {last_err}"
+    return False, True, f"账号已软删除，但回收站彻底清除未完成: {last_err}"
 
 
 # ---------------------------------------------------------------------------
@@ -1236,10 +1363,12 @@ async def check_prefix_availability(
 
     try:
         creds, _ = get_org_credentials(org_id)
-        exists, conflict_reason = await _check_upn_exists_in_graph(creds, org_id, upn)
+        exists, conflict_reason = await _check_upn_exists_in_graph(creds, org_id, upn, prefix=prefix)
         if exists:
             return {"available": False, "upn": upn, "reason": conflict_reason}
         return {"available": True, "upn": upn, "reason": None}
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="目标组织暂不可用，请联系管理员") from exc
     except GraphAPIError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"查重服务暂时不可用: {exc.message}") from exc
 
@@ -1255,7 +1384,9 @@ async def submit_public_registration(
     client_ip: str,
 ) -> Dict[str, Any]:
     public_submit_rate_limiter.check(client_ip)
+    public_check_rate_limiter.check(client_ip)
     public_invalid_code_rate_limiter.check(client_ip)
+    public_check_rate_limiter.record_failure(client_ip)
 
     clean_slug = (slug or "").strip().lower()
     with db_session() as db:
@@ -1316,16 +1447,21 @@ async def submit_public_registration(
 
     # Password validation / generation
     if password_mode == "user_defined":
-        pw = (password_raw or "").strip()
-        valid_pw, pw_err = check_password_complexity(pw)
+        raw_pw = password_raw or ""
+        if raw_pw != raw_pw.strip():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="密码首尾不能包含空格")
+        valid_pw, pw_err = check_password_complexity(raw_pw)
         if not valid_pw:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=pw_err or "密码不符合复杂度要求")
-        initial_password = pw
+        initial_password = raw_pw
     else:
         initial_password = generate_strong_password(14)
 
     upn = f"{prefix}@{domain}"
-    creds, _ = get_org_credentials(org_id)
+    try:
+        creds, _ = get_org_credentials(org_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="目标组织暂不可用，请联系管理员") from exc
 
     # Verify license stock before consuming quota or creating user
     if check_quota and sku_ids:
@@ -1369,7 +1505,7 @@ async def submit_public_registration(
 
     # Pre-check UPN uniqueness to avoid burning quota or hitting Graph errors
     try:
-        exists, conflict_reason = await _check_upn_exists_in_graph(creds, org_id, upn)
+        exists, conflict_reason = await _check_upn_exists_in_graph(creds, org_id, upn, prefix=prefix)
         if exists:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=conflict_reason or "该邮箱前缀已被占用")
     except HTTPException:
@@ -1400,67 +1536,34 @@ async def submit_public_registration(
 
     public_submit_rate_limiter.record_failure(client_ip)
 
-    async with _get_public_reg_tenant_semaphore(org_id):
-        loc = usage_loc_cfg or await get_tenant_country_code(creds)
-        payload: Dict[str, Any] = {
-            "accountEnabled": True,
-            "userType": "Member",
-            "displayName": display_name,
-            "mailNickname": _safe_mail_nickname(prefix),
-            "userPrincipalName": upn,
-            "usageLocation": loc,
-            "passwordProfile": {
-                "forceChangePasswordNextSignIn": force_change,
-                "password": initial_password,
-            },
-        }
+    new_user_id: Optional[str] = None
+    quota_settled = False
+    try:
+        async with _get_public_reg_tenant_semaphore(org_id):
+            loc = usage_loc_cfg or await get_tenant_country_code(creds)
+            payload: Dict[str, Any] = {
+                "accountEnabled": True,
+                "userType": "Member",
+                "displayName": display_name,
+                "mailNickname": _safe_mail_nickname(prefix),
+                "userPrincipalName": upn,
+                "usageLocation": loc,
+                "passwordProfile": {
+                    "forceChangePasswordNextSignIn": force_change,
+                    "password": initial_password,
+                },
+            }
 
-        try:
-            created = await graph_client.request(creds, "POST", "/users", json_body=payload)
-            new_user_id = created.get("id") if isinstance(created, dict) else None
-            if not new_user_id:
-                raise GraphAPIError("创建用户响应缺少用户 ID")
-        except GraphAPIError as exc:
-            _rollback_quota(campaign_id, code_id)
-            _write_record_and_audit(
-                campaign_id=campaign_id,
-                campaign_name=campaign_name,
-                code_id=code_id,
-                code_snapshot=code_snapshot,
-                org_id=org_id,
-                org_name=org_name,
-                upn=upn,
-                display_name=display_name,
-                sku_ids=sku_ids,
-                status_val="failed",
-                message=f"创建账号失败（已回滚注册码）: {exc.message}",
-                ip_address=client_ip,
-            )
-            msg_lower = (exc.message or "").lower()
-            if "already exists" in msg_lower or exc.status_code == 409:
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该邮箱前缀已被占用，请更换后重试") from exc
-            if exc.status_code == 400 and ("password" in msg_lower or "complexity" in msg_lower):
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="密码不符合微软安全策略，请更换更复杂的密码重试") from exc
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"账号创建失败（未消耗注册码），请稍后重试: {exc.message}") from exc
-
-        # Assign licenses; on failure, delete created user (soft + permanent), rollback quota, ask user to retry
-        if sku_ids:
             try:
-                await assign_licenses_with_retry(
-                    creds,
-                    new_user_id,
-                    add_sku_ids=sku_ids,
-                    newly_created=True,
-                )
+                created = await graph_client.request(creds, "POST", "/users", json_body=payload)
+                new_user_id = created.get("id") if isinstance(created, dict) else None
+                if not new_user_id:
+                    raise GraphAPIError("创建用户响应缺少用户 ID", error_code="WriteUncertain")
             except GraphAPIError as exc:
-                cleanup_ok, cleanup_note = await _cleanup_created_user(creds, new_user_id)
-                _rollback_quota(campaign_id, code_id)
-                invalidate_org_user_cache(org_id)
-                org_cache.invalidate_prefix(f"{org_id}:skus")
-                org_cache.invalidate_prefix(f"{org_id}:summary")
-                fail_msg = f"许可分配失败（已回滚注册码，{cleanup_note}）: {exc.message}"
-                if not cleanup_ok:
-                    fail_msg += " [需人工复核]"
+                is_uncertain = exc.error_code == "WriteUncertain" or (exc.status_code is not None and exc.status_code >= 500)
+                if not is_uncertain:
+                    _rollback_quota(campaign_id, code_id)
+                quota_settled = True
                 _write_record_and_audit(
                     campaign_id=campaign_id,
                     campaign_name=campaign_name,
@@ -1472,13 +1575,114 @@ async def submit_public_registration(
                     display_name=display_name,
                     sku_ids=sku_ids,
                     status_val="failed",
-                    message=fail_msg,
+                    message=(
+                        f"创建账号结果待核实（未退回注册码，请管理员复核）: {exc.message}"
+                        if is_uncertain
+                        else f"创建账号失败（已回滚注册码）: {exc.message}"
+                    ),
                     ip_address=client_ip,
                 )
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="许可分配失败，系统已自动撤销刚创建的账号并退回您的注册码，请稍后重新尝试",
-                ) from exc
+                msg_lower = (exc.message or "").lower()
+                if "already exists" in msg_lower or exc.status_code == 409:
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该邮箱前缀已被占用，请更换后重试") from exc
+                if exc.status_code == 400 and ("password" in msg_lower or "complexity" in msg_lower):
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="密码不符合微软安全策略，请更换更复杂的密码重试") from exc
+                if is_uncertain:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="账号创建请求超时或状态未确认，为防止重复开通已保留注册码，请联系管理员核查",
+                    ) from exc
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"账号创建失败（未消耗注册码），请稍后重试: {exc.message}") from exc
+
+            # Assign licenses; on failure, delete created user (soft + permanent), rollback quota only if removed
+            if sku_ids:
+                try:
+                    await assign_licenses_with_retry(
+                        creds,
+                        new_user_id,
+                        add_sku_ids=sku_ids,
+                        newly_created=True,
+                    )
+                except GraphAPIError as exc:
+                    cleanup_ok, soft_deleted, cleanup_note = await _cleanup_created_user(creds, new_user_id)
+                    if soft_deleted:
+                        _rollback_quota(campaign_id, code_id)
+                    quota_settled = True
+                    invalidate_org_user_cache(org_id)
+                    org_cache.invalidate_prefix(f"{org_id}:skus")
+                    org_cache.invalidate_prefix(f"{org_id}:summary")
+                    fail_msg = (
+                        f"许可分配失败（已回滚注册码，{cleanup_note}）: {exc.message}"
+                        if soft_deleted
+                        else f"许可分配失败（账号清理未完成，未回滚注册码，{cleanup_note}）: {exc.message}"
+                    )
+                    if not cleanup_ok:
+                        fail_msg += " [需人工复核]"
+                    _write_record_and_audit(
+                        campaign_id=campaign_id,
+                        campaign_name=campaign_name,
+                        code_id=code_id,
+                        code_snapshot=code_snapshot,
+                        org_id=org_id,
+                        org_name=org_name,
+                        upn=upn,
+                        display_name=display_name,
+                        sku_ids=sku_ids,
+                        status_val="failed",
+                        message=fail_msg,
+                        ip_address=client_ip,
+                    )
+                    if not soft_deleted:
+                        raise HTTPException(
+                            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="许可分配失败且未能自动撤销刚创建的账号，已保留注册码，请联系管理员处理",
+                        ) from exc
+                    err_lower = (exc.message or "").lower()
+                    if "proxyaddresses" in err_lower or "already exists" in err_lower:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="该邮箱前缀已被租户内其他账号、别名或邮件组占用，系统已自动撤销创建并退回注册码，请更换其他邮箱前缀重试",
+                        ) from exc
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="许可分配失败，系统已自动撤销刚创建的账号并退回您的注册码，请稍后重新尝试",
+                    ) from exc
+
+            quota_settled = True
+    except HTTPException:
+        raise
+    except BaseException as exc:
+        if not quota_settled:
+            if new_user_id:
+                try:
+                    _, soft_deleted, _ = await asyncio.shield(_cleanup_created_user(creds, new_user_id))
+                    if soft_deleted:
+                        _rollback_quota(campaign_id, code_id)
+                except BaseException:
+                    pass
+            else:
+                try:
+                    _rollback_quota(campaign_id, code_id)
+                except BaseException:
+                    pass
+            try:
+                _write_record_and_audit(
+                    campaign_id=campaign_id,
+                    campaign_name=campaign_name,
+                    code_id=code_id,
+                    code_snapshot=code_snapshot,
+                    org_id=org_id,
+                    org_name=org_name,
+                    upn=upn,
+                    display_name=display_name,
+                    sku_ids=sku_ids,
+                    status_val="failed",
+                    message=f"注册流程异常中断: {type(exc).__name__}",
+                    ip_address=client_ip,
+                )
+            except BaseException:
+                pass
+        raise
 
     invalidate_org_user_cache(org_id)
     org_cache.invalidate_prefix(f"{org_id}:skus")

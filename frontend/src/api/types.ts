@@ -92,6 +92,7 @@ export interface OrgPermissionCheckResult {
   fully_authorized: boolean
   latency_ms: number | null
   error: string | null
+  secret_expires_at?: string | null
   app_permissions: OrgPermissionItem[]
   directory_roles: OrgDirectoryRoleItem[]
   granted_app_permissions: string[]
@@ -158,6 +159,7 @@ export interface TenantSummary {
   global_admin_count: number | null
   privileged_admin_count: number | null
   active_roles_count: number | null
+  roles_unknown?: boolean
   roles: RoleSummary[]
   verified_domains: DomainInfo[]
   licenses: SkuInfo[]
@@ -166,6 +168,7 @@ export interface TenantSummary {
     low_threshold: number
     low_percent: number
     expiry_days: number
+    secret_expiry_days?: number
   }
 }
 
@@ -205,6 +208,7 @@ export interface DeletedUser {
   display_name: string
   user_principal_name: string
   mail: string
+  mail_nickname?: string
   deleted_at: string | null
   days_remaining: number | null
 }
@@ -236,6 +240,7 @@ export interface BatchTask {
   fail_count: number
   progress_percent: number
   concurrency: number
+  request_interval_ms?: number
   eta_seconds: number | null
   rate_per_min: number | null
   last_error: string | null

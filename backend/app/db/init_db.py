@@ -121,34 +121,51 @@ def init_db() -> None:
                 )
             )
 
-        # 2. Seed or refresh built-in SKU product mappings from JSON (preserve custom overrides)
+        # 2. Seed or refresh built-in SKU product mappings from JSON (preserve custom overrides & insert newly added built-ins)
         sku_count = db.scalar(select(func.count(SkuMapping.sku_part_number))) or 0
         if settings.seed_sku_path.exists():
             try:
                 raw_data = json.loads(settings.seed_sku_path.read_text(encoding="utf-8"))
                 if isinstance(raw_data, dict):
                     now = utcnow()
+                    clean_seed = {
+                        str(k).strip(): str(v).strip()
+                        for k, v in raw_data.items()
+                        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+                    }
                     if sku_count == 0:
                         objects = [
                             SkuMapping(
-                                sku_part_number=str(k).strip(),
-                                product_name=str(v).strip(),
+                                sku_part_number=k,
+                                product_name=v,
                                 is_custom=False,
                                 updated_at=now,
                             )
-                            for k, v in raw_data.items()
-                            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+                            for k, v in clean_seed.items()
                         ]
                         db.bulk_save_objects(objects)
                     else:
-                        existing_builtins = db.scalars(
-                            select(SkuMapping).where(SkuMapping.is_custom.is_(False))
-                        ).all()
-                        for row in existing_builtins:
-                            seed_val = raw_data.get(row.sku_part_number)
-                            if isinstance(seed_val, str) and seed_val.strip() and row.product_name != seed_val.strip():
-                                row.product_name = seed_val.strip()
+                        existing_rows = {
+                            row.sku_part_number: row
+                            for row in db.scalars(select(SkuMapping)).all()
+                        }
+                        new_builtins = []
+                        for k, seed_val in clean_seed.items():
+                            row = existing_rows.get(k)
+                            if row is None:
+                                new_builtins.append(
+                                    SkuMapping(
+                                        sku_part_number=k,
+                                        product_name=seed_val,
+                                        is_custom=False,
+                                        updated_at=now,
+                                    )
+                                )
+                            elif not row.is_custom and row.product_name != seed_val:
+                                row.product_name = seed_val
                                 row.updated_at = now
+                        if new_builtins:
+                            db.bulk_save_objects(new_builtins)
             except Exception as exc:
                 print(f"[init_db] Failed to seed SKU mappings: {exc}")
 

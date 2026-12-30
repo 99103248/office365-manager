@@ -19,7 +19,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react'
-import { api, downloadFile } from '../../api/client'
+import { api, downloadFile, requestText } from '../../api/client'
 import type { BatchTaskDetail } from '../../api/types'
 import { ReviewDeletion } from '../../components/ReviewDeletion'
 import { useToast } from '../../components/Toast'
@@ -107,6 +107,8 @@ export function TaskDetailPage() {
   const [claimFmt, setClaimFmt] = useState('txt')
   const [claimBurn, setClaimBurn] = useState(false)
   const [claiming, setClaiming] = useState(false)
+  const [fallbackCredText, setFallbackCredText] = useState<string | null>(null)
+  const [fallbackCredShredded, setFallbackCredShredded] = useState(false)
 
   const prevStatusRef = useRef<string | null>(null)
   const logPreRef = useRef<HTMLPreElement | null>(null)
@@ -183,6 +185,20 @@ export function TaskDetailPage() {
     setClaimOpen(false)
     setAdminPassword('')
     setClaimTotp('')
+    setFallbackCredText(null)
+    setFallbackCredShredded(false)
+  }
+
+  const downloadLocalCredentialsTxt = (text: string) => {
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `task_${id}_credentials.txt`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
   }
 
   const openEditModal = () => {
@@ -228,6 +244,19 @@ export function TaskDetailPage() {
     }
   }
 
+  const finalizeDeferredBurnIfNeeded = async (): Promise<boolean> => {
+    const terminal = ['completed', 'cancelled', 'failed'].includes(task?.status || '')
+    if (!claimBurn || fallbackCredShredded || !terminal) return false
+    try {
+      await api.shredTaskCredentials(id, true)
+      setFallbackCredShredded(true)
+      return true
+    } catch {
+      showToast('账密已导出，但自动销毁未完成，可稍后手动点击擦除密码', 'warning')
+      return false
+    }
+  }
+
   const collectCredentials = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!adminPassword || claiming) return
@@ -239,47 +268,52 @@ export function TaskDetailPage() {
     const pw = adminPassword
     const totp = claimTotp.trim()
     const path = `/api/tasks/${id}/credentials`
+    const terminal = ['completed', 'cancelled', 'failed'].includes(task?.status || '')
+    const serverPreConfiguredBurn = Boolean(task?.config?.burn_after_reading) && terminal
+    const deferBurnAfterCopy = claimFmt === 'copy' && claimBurn && terminal && !serverPreConfiguredBurn
     const bodyObj = {
       password: pw,
       ...(user?.totp_enabled ? { totp_code: totp } : {}),
       fmt: claimFmt === 'copy' ? 'txt' : claimFmt,
       separator,
-      burn_after_reading: claimBurn,
+      burn_after_reading: deferBurnAfterCopy ? false : claimBurn,
     }
     setAdminPassword('')
     setClaimTotp('')
     try {
       if (claimFmt === 'copy') {
-        const resp = await fetch(path, {
+        const text = await requestText(path, {
           method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-          },
           body: JSON.stringify(bodyObj),
         })
-        if (!resp.ok) {
-          let detail = '验证失败'
-          const raw = await resp.text()
-          try {
-            const parsed = JSON.parse(raw)
-            if (typeof parsed?.detail === 'string') detail = parsed.detail
-          } catch {
-            if (raw && raw.length < 120) detail = raw
-          }
-          throw new Error(detail)
-        }
-        const text = await resp.text()
         if (!text.trim()) throw new Error('没有可领取的账号')
-        if (!(await copyToClipboard(text))) throw new Error('复制失败，请下载 TXT')
+        const copied = await copyToClipboard(text)
+        if (!copied) {
+          setFallbackCredText(text)
+          setFallbackCredShredded(serverPreConfiguredBurn)
+          showToast('浏览器拦截了自动写入剪贴板，请在弹窗内一键复制或保存 TXT', 'warning')
+          await refetch(true)
+          return
+        }
+        let burned = serverPreConfiguredBurn
+        if (deferBurnAfterCopy) {
+          try {
+            await api.shredTaskCredentials(id, true)
+            burned = true
+          } catch {
+            showToast('已复制全部账密，但自动销毁未完成，请手动擦除已保存密码', 'warning')
+            closeClaim()
+            await refetch(true)
+            return
+          }
+        }
         showToast(
-          claimBurn ? '已复制账密并从服务器销毁密码，请及时清空剪贴板' : '已复制全部账密，请及时清空剪贴板',
+          burned || claimBurn ? '已复制账密并从服务器销毁密码，请及时清空剪贴板' : '已复制全部账密，请及时清空剪贴板',
           'success',
         )
       } else {
         await api.claimTaskCredentials(id, bodyObj)
-        showToast(claimBurn ? '已开始下载并从服务器销毁密码' : '已开始下载', 'success')
+        showToast(claimBurn || serverPreConfiguredBurn ? '已开始下载并从服务器销毁密码' : '已开始下载', 'success')
       }
       closeClaim()
       await refetch(true)
@@ -819,80 +853,161 @@ export function TaskDetailPage() {
       {/* Claim credentials modal */}
       <Modal
         open={claimOpen}
-        title="下载账号密码"
+        title={fallbackCredText !== null ? '请立即妥善保存账密' : '下载账号密码'}
         subtitle={`${task.org_name} · ${task.name}`}
         busy={claiming}
-        onClose={closeClaim}
-        size="sm"
+        closeOnBackdrop={fallbackCredText === null}
+        onClose={() => {
+          if (fallbackCredText !== null) return
+          closeClaim()
+        }}
+        size={fallbackCredText !== null ? 'md' : 'sm'}
         footer={
-          <>
-            <Button variant="secondary" disabled={claiming} onClick={closeClaim}>
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              loading={claiming}
-              disabled={!adminPassword || Boolean(user?.totp_enabled && claimTotp.trim().length < 6)}
-              type="submit"
-              form="claim-cred-form"
-            >
-              验证并领取
-            </Button>
-          </>
+          fallbackCredText !== null ? (
+            <>
+              <Button
+                variant="secondary"
+                disabled={claiming}
+                onClick={() => {
+                  downloadLocalCredentialsTxt(fallbackCredText)
+                  void (async () => {
+                    const burned = await finalizeDeferredBurnIfNeeded()
+                    showToast(
+                      burned || fallbackCredShredded ? '已下载 TXT 并销毁服务端保存的密码' : '已下载本地 TXT 文件',
+                      'success',
+                    )
+                    await refetch(true)
+                  })()
+                }}
+              >
+                保存为 TXT
+              </Button>
+              <Button
+                variant="secondary"
+                disabled={claiming}
+                onClick={() => {
+                  void (async () => {
+                    const ok = await copyToClipboard(fallbackCredText)
+                    if (ok) {
+                      const burned = await finalizeDeferredBurnIfNeeded()
+                      showToast(
+                        burned || fallbackCredShredded
+                          ? '已复制账密并销毁服务端密码，请及时清空剪贴板'
+                          : '已复制全部账密，请及时清空剪贴板',
+                        'success',
+                      )
+                      closeClaim()
+                      await refetch(true)
+                    } else {
+                      showToast('剪贴板仍被浏览器拦截，请点击「保存为 TXT」或手动全选复制', 'warning')
+                    }
+                  })()
+                }}
+              >
+                一键重试复制
+              </Button>
+              <Button
+                variant="primary"
+                disabled={claiming}
+                onClick={() => {
+                  void (async () => {
+                    await finalizeDeferredBurnIfNeeded()
+                    closeClaim()
+                    await refetch(true)
+                  })()
+                }}
+              >
+                我已保存，关闭
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button variant="secondary" disabled={claiming} onClick={closeClaim}>
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                loading={claiming}
+                disabled={!adminPassword || Boolean(user?.totp_enabled && claimTotp.trim().length < 6)}
+                type="submit"
+                form="claim-cred-form"
+              >
+                验证并领取
+              </Button>
+            </>
+          )
         }
       >
-        <form id="claim-cred-form" onSubmit={collectCredentials} className="space-y-4">
-          <Notice tone="info">
-            包含所有成功创建或改密的账号，操作会记录到审计日志。
-          </Notice>
-          <Field label="领取方式">
-            <Select value={claimFmt} onChange={(e) => setClaimFmt(e.target.value)}>
-              <option value="txt">下载 TXT</option>
-              <option value="xlsx">下载 Excel</option>
-              <option value="csv">下载 CSV</option>
-              <option value="copy">复制到剪贴板</option>
-            </Select>
-          </Field>
-          {(claimFmt === 'txt' || claimFmt === 'copy') && (
-            <Field label="TXT 分隔符">
-              <Input
-                value={separator}
-                onChange={(e) => setSeparator(e.target.value)}
-                className="font-mono"
-              />
-            </Field>
-          )}
-          <Field label="当前管理员密码" required>
-            <Input
-              autoComplete="current-password"
-              required
-              type="password"
-              value={adminPassword}
-              onChange={(e) => setAdminPassword(e.target.value)}
+        {fallbackCredText !== null ? (
+          <div className="space-y-3">
+            <Notice tone={fallbackCredShredded || claimBurn ? 'warning' : 'info'}>
+              {fallbackCredShredded
+                ? '服务端已执行阅后即焚擦除加密密码！由于当前浏览器限制自动写入剪贴板，关闭窗口前请务必点击「保存为 TXT」或手动全选复制下方账密。'
+                : '当前浏览器限制了异步写入剪贴板，请点击下方「一键重试复制」、「保存为 TXT」或手动全选复制。'}
+            </Notice>
+            <textarea
+              readOnly
+              rows={8}
+              value={fallbackCredText}
+              onFocus={(e) => e.currentTarget.select()}
+              aria-label="已领取的明文账号密码"
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/30 scrollbar-thin"
             />
-          </Field>
-          {user?.totp_enabled && (
-            <Field label="6 位两步验证动态口令" required>
+          </div>
+        ) : (
+          <form id="claim-cred-form" onSubmit={collectCredentials} className="space-y-4">
+            <Notice tone="info">
+              包含所有成功创建或改密的账号，操作会记录到审计日志。
+            </Notice>
+            <Field label="领取方式">
+              <Select value={claimFmt} onChange={(e) => setClaimFmt(e.target.value)}>
+                <option value="txt">下载 TXT</option>
+                <option value="xlsx">下载 Excel</option>
+                <option value="csv">下载 CSV</option>
+                <option value="copy">复制到剪贴板</option>
+              </Select>
+            </Field>
+            {(claimFmt === 'txt' || claimFmt === 'copy') && (
+              <Field label="TXT 分隔符">
+                <Input
+                  value={separator}
+                  onChange={(e) => setSeparator(e.target.value)}
+                  className="font-mono"
+                />
+              </Field>
+            )}
+            <Field label="当前管理员密码" required>
               <Input
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                maxLength={6}
+                autoComplete="current-password"
                 required
-                value={claimTotp}
-                onChange={(e) => setClaimTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="000000"
-                className="font-mono tracking-[0.2em]"
+                type="password"
+                value={adminPassword}
+                onChange={(e) => setAdminPassword(e.target.value)}
               />
             </Field>
-          )}
-          {['completed', 'cancelled', 'failed'].includes(task.status) && (
-            <Checkbox
-              checked={claimBurn}
-              onChange={(e) => setClaimBurn(e.target.checked)}
-              label="领取后立即从服务器销毁密码（阅后即焚）"
-            />
-          )}
-        </form>
+            {user?.totp_enabled && (
+              <Field label="6 位两步验证动态口令" required>
+                <Input
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  required
+                  value={claimTotp}
+                  onChange={(e) => setClaimTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  className="font-mono tracking-[0.2em]"
+                />
+              </Field>
+            )}
+            {['completed', 'cancelled', 'failed'].includes(task.status) && (
+              <Checkbox
+                checked={claimBurn}
+                onChange={(e) => setClaimBurn(e.target.checked)}
+                label="领取后立即从服务器销毁密码（阅后即焚）"
+              />
+            )}
+          </form>
+        )}
       </Modal>
 
       <ConfirmDialog

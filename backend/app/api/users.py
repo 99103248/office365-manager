@@ -21,6 +21,7 @@ from app.services.cache import invalidate_org_user_cache
 from app.services.graph_client import GraphAPIError, extract_batch_error_message, graph_client
 from app.services.org_service import get_org_credentials
 from app.services.user_service import (
+    _check_high_privilege_guard,
     assign_licenses_with_retry,
     batch_deleted_users_action,
     create_user,
@@ -66,6 +67,7 @@ class UpdateUserRequest(BaseModel):
     force_change_password: bool = False
     revoke_sessions: bool = False
     allow_privileged: bool = False
+    target_upn: Optional[str] = None
 
 
 class UpdateLicensesRequest(BaseModel):
@@ -189,9 +191,9 @@ async def quick_batch_users(
         creds, org_name = get_org_credentials(org_id)
     except ValueError as exc:
         raise HTTPException(404, str(exc))
-
     try:
         clean_user_ids = [validate_graph_ref(uid, "用户标识") for uid in payload.user_ids]
+        encoded_ids = [encode_graph_ref(uid, "用户标识") for uid in clean_user_ids]
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -205,12 +207,17 @@ async def quick_batch_users(
             raise HTTPException(409, "角色未核实，已停止删除。" + exc.message)
         if any(is_ref_in_protected(uid, checked[0], checked[1]) for uid in clean_user_ids):
             raise HTTPException(409, "所选用户包含管理员，请取消勾选后重试")
+    elif payload.action == "disable" and not payload.allow_privileged:
+        try:
+            for uid in clean_user_ids:
+                await _check_high_privilege_guard(creds, uid)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     results: List[Dict[str, Any]] = []
     if payload.action in ("delete", "enable", "disable", "revoke_sessions"):
         specs: List[Dict[str, Any]] = []
-        for idx, uid in enumerate(clean_user_ids):
-            safe_uid = encode_graph_ref(uid, "用户标识")
+        for idx, safe_uid in enumerate(encoded_ids):
             if payload.action == "delete":
                 specs.append({"id": str(idx), "method": "DELETE", "url": f"/users/{safe_uid}"})
             elif payload.action == "enable":
@@ -236,12 +243,8 @@ async def quick_batch_users(
         revoke_res: Dict[str, Any] = {}
         if payload.action == "disable" and payload.revoke_sessions:
             revoke_specs = [
-                {
-                    "id": str(idx),
-                    "method": "POST",
-                    "url": f"/users/{encode_graph_ref(uid, '用户标识')}/revokeSignInSessions",
-                }
-                for idx, uid in enumerate(clean_user_ids)
+                {"id": str(idx), "method": "POST", "url": f"/users/{safe_uid}/revokeSignInSessions"}
+                for idx, safe_uid in enumerate(encoded_ids)
                 if 200 <= batch_res.get(str(idx), (500, None))[0] < 300
             ]
             if revoke_specs:
@@ -274,11 +277,11 @@ async def quick_batch_users(
             {
                 "id": str(idx),
                 "method": "POST",
-                "url": f"/users/{encode_graph_ref(uid, '用户标识')}/assignLicense",
+                "url": f"/users/{safe_uid}/assignLicense",
                 "headers": {"Content-Type": "application/json"},
                 "body": body_payload,
             }
-            for idx, uid in enumerate(clean_user_ids)
+            for idx, safe_uid in enumerate(encoded_ids)
         ]
         batch_res = await graph_client.batch_request(creds, specs, chunk_size=20, max_concurrency=3)
         by_idx: Dict[int, Dict[str, Any]] = {}
@@ -332,7 +335,7 @@ async def quick_batch_users(
                     try:
                         await assign_licenses_with_retry(
                             creds,
-                            encode_graph_ref(uid, "用户标识"),
+                            uid,
                             add_sku_ids=to_add,
                             remove_sku_ids=to_rem,
                             usage_location_just_set=True,
@@ -349,7 +352,7 @@ async def quick_batch_users(
                     try:
                         await assign_licenses_with_retry(
                             creds,
-                            encode_graph_ref(uid, "用户标识"),
+                            uid,
                             add_sku_ids=to_add,
                             remove_sku_ids=to_rem,
                         )
@@ -523,7 +526,7 @@ async def patch_user(
     admin: str = Depends(get_current_admin),
 ) -> Dict[str, Any]:
     clean_new_password: Optional[str] = None
-    if payload.new_password:
+    if payload.new_password is not None:
         clean_new_password = payload.new_password.strip()
         if not clean_new_password:
             raise HTTPException(status_code=400, detail="新密码不能为空或仅包含空格")
@@ -550,14 +553,21 @@ async def patch_user(
     except GraphAPIError as exc:
         raise HTTPException(status_code=400, detail=exc.message)
 
+    fields = res.get("fields", [])
+    audit_action = "重置用户密码" if fields == ["passwordProfile"] else "更新用户信息"
+    raw_target_upn = (payload.target_upn or "").strip()
+    audit_target = raw_target_upn[:256] if raw_target_upn else user_id
+    detail_parts = [f"fields={','.join(fields)}", f"revoked={bool(res.get('sessions_revoked'))}"]
+    if audit_target != user_id:
+        detail_parts.append(f"user_id={user_id}")
     record_audit(
         "user",
-        "更新用户信息",
+        audit_action,
         actor=admin,
         org_id=org_id,
         org_name=org_name,
-        target=user_id,
-        detail=f"fields={','.join(res.get('fields', []))}, revoked={bool(res.get('sessions_revoked'))}",
+        target=audit_target,
+        detail=", ".join(detail_parts),
         ip_address=get_client_ip(request),
     )
     return res

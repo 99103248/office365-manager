@@ -116,6 +116,52 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return resp.json() as Promise<T>
 }
 
+export async function requestText(path: string, options: RequestInit = {}): Promise<string> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+    ...(options.headers as Record<string, string> | undefined),
+  }
+  if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json'
+  }
+  let resp: Response
+  trackInflight(1)
+  try {
+    resp = await fetch(path, {
+      credentials: 'include',
+      ...options,
+      headers,
+    })
+  } catch (err: any) {
+    if (err?.name === 'AbortError') throw err
+    throw new ApiError(0, friendlyError(err?.message || 'NetworkError'))
+  } finally {
+    trackInflight(-1)
+  }
+
+  if (resp.status === 401 && !path.includes('/api/auth/login') && !path.startsWith('/api/public/')) {
+    onUnauthorized?.()
+    throw new ApiError(401, '未登录或会话已过期，请重新登录')
+  }
+
+  if (!resp.ok) {
+    let msg = resp.status >= 500 ? '服务暂时无法响应，请稍后重试' : '请求未完成，请检查输入'
+    let totpRequired = false
+    const raw = await resp.text()
+    try {
+      const data = JSON.parse(raw)
+      if (data?.totp_required === true) totpRequired = true
+      const detail = data?.detail ?? data?.message
+      if (typeof detail === 'string') msg = detail
+      if (Array.isArray(detail)) msg = '部分字段格式不正确，请检查后重新提交'
+    } catch {
+      if (raw && !raw.includes('<') && raw.length < 100 && resp.status < 500) msg = raw
+    }
+    throw new ApiError(resp.status, friendlyError(msg), totpRequired)
+  }
+  return resp.text()
+}
+
 export async function downloadFile(
   path: string,
   fallbackName: string,
@@ -143,16 +189,19 @@ export async function downloadFile(
     throw new ApiError(401, '未登录或会话已过期')
   }
   if (!resp.ok) {
-    let msg = '下载失败'
+    let msg = resp.status >= 500 ? '服务暂时无法响应，请稍后重试' : '下载失败'
+    let totpRequired = false
     const raw = await resp.text()
     try {
       const data = JSON.parse(raw)
+      if (data?.totp_required === true) totpRequired = true
       const detail = data?.detail ?? data?.message
       if (typeof detail === 'string') msg = detail
+      if (Array.isArray(detail)) msg = '部分字段格式不正确，请检查后重新提交'
     } catch {
       if (raw && !raw.includes('<') && raw.length < 100 && resp.status < 500) msg = raw
     }
-    throw new ApiError(resp.status, friendlyError(msg))
+    throw new ApiError(resp.status, friendlyError(msg), totpRequired)
   }
   const blob = await resp.blob()
   const disposition = resp.headers.get('Content-Disposition') || ''
@@ -383,11 +432,29 @@ export const api = {
     ),
   getUserDetail: (orgId: string, userId: string) =>
     request<UserDetail>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}`),
-  updateUser: (orgId: string, userId: string, body: Record<string, any>) =>
-    request<{ updated: boolean }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    }),
+  updateUser: (
+    orgId: string,
+    userId: string,
+    body: {
+      display_name?: string
+      given_name?: string
+      surname?: string
+      usage_location?: string
+      account_enabled?: boolean
+      new_password?: string
+      force_change_password?: boolean
+      revoke_sessions?: boolean
+      allow_privileged?: boolean
+      target_upn?: string
+    },
+  ) =>
+    request<{ updated: boolean; fields?: string[]; sessions_revoked?: boolean; revoke_warning?: string }>(
+      `/api/orgs/${enc(orgId)}/users/${enc(userId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+    ),
   updateUserLicenses: (orgId: string, userId: string, target_sku_ids: string[]) =>
     request<{ added: string[]; removed: string[] }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/licenses`, {
       method: 'PUT',
@@ -404,7 +471,13 @@ export const api = {
     request<{ deleted: boolean }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}`, { method: 'DELETE' }),
   quickBatchUsers: (
     orgId: string,
-    body: { user_ids: string[]; action: string; sku_ids?: string[]; revoke_sessions?: boolean },
+    body: {
+      user_ids: string[]
+      action: string
+      sku_ids?: string[]
+      revoke_sessions?: boolean
+      allow_privileged?: boolean
+    },
   ) =>
     request<{ total: number; success: number; fail: number; results: any[] }>(
       `/api/orgs/${enc(orgId)}/users/quick-batch`,
@@ -490,8 +563,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  shredTaskCredentials: (taskId: number) =>
-    request<{ ok: boolean; shredded: number }>(`/api/tasks/${taskId}/credentials`, { method: 'DELETE' }),
+  shredTaskCredentials: (taskId: number, exportedOnly = false) =>
+    request<{ ok: boolean; shredded: number }>(
+      `/api/tasks/${taskId}/credentials${exportedOnly ? '?exported_only=true' : ''}`,
+      { method: 'DELETE' },
+    ),
   previewCsv: (file: File, defaultDomain: string, defaultSkuIds: string[]) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -519,14 +595,14 @@ export const api = {
     createCampaign: (body: RegistrationCampaignPayload) =>
       request<RegistrationCampaign>('/api/self-register/campaigns', { method: 'POST', body: JSON.stringify(body) }),
     updateCampaign: (campaignId: string, body: RegistrationCampaignPayload) =>
-      request<RegistrationCampaign>(`/api/self-register/campaigns/${campaignId}`, {
+      request<RegistrationCampaign>(`/api/self-register/campaigns/${enc(campaignId)}`, {
         method: 'PUT',
         body: JSON.stringify(body),
       }),
     cloneCampaign: (campaignId: string) =>
-      request<RegistrationCampaign>(`/api/self-register/campaigns/${campaignId}/clone`, { method: 'POST' }),
+      request<RegistrationCampaign>(`/api/self-register/campaigns/${enc(campaignId)}/clone`, { method: 'POST' }),
     deleteCampaign: (campaignId: string) =>
-      request<{ ok: boolean }>(`/api/self-register/campaigns/${campaignId}`, { method: 'DELETE' }),
+      request<{ ok: boolean }>(`/api/self-register/campaigns/${enc(campaignId)}`, { method: 'DELETE' }),
     listCodes: (
       campaignId: string,
       params: { status?: string; code_type?: string; search?: string; page?: number; page_size?: number },
@@ -539,7 +615,7 @@ export const api = {
       qs.set('page', String(params.page || 1))
       qs.set('page_size', String(params.page_size || 50))
       return request<PaginatedResponse<RegistrationCode>>(
-        `/api/self-register/campaigns/${campaignId}/codes?${qs.toString()}`,
+        `/api/self-register/campaigns/${enc(campaignId)}/codes?${qs.toString()}`,
         { signal },
       )
     },
@@ -547,7 +623,7 @@ export const api = {
       campaignId: string,
       body: { code: string; max_uses?: number | null; expires_at?: string | null; batch_note?: string },
     ) =>
-      request<RegistrationCode>(`/api/self-register/campaigns/${campaignId}/codes/shared`, {
+      request<RegistrationCode>(`/api/self-register/campaigns/${enc(campaignId)}/codes/shared`, {
         method: 'POST',
         body: JSON.stringify(body),
       }),
@@ -562,17 +638,17 @@ export const api = {
         batch_note?: string
       },
     ) =>
-      request<{ created: number; codes: string[] }>(`/api/self-register/campaigns/${campaignId}/codes/batch`, {
+      request<{ created: number; codes: string[] }>(`/api/self-register/campaigns/${enc(campaignId)}/codes/batch`, {
         method: 'POST',
         body: JSON.stringify(body),
       }),
     revokeCodes: (campaignId: string, code_ids: number[], revoked = true) =>
-      request<{ ok: boolean; updated: number }>(`/api/self-register/campaigns/${campaignId}/codes/revoke`, {
+      request<{ ok: boolean; updated: number }>(`/api/self-register/campaigns/${enc(campaignId)}/codes/revoke`, {
         method: 'POST',
         body: JSON.stringify({ code_ids, revoked }),
       }),
     deleteCodes: (campaignId: string, code_ids: number[]) =>
-      request<{ ok: boolean; deleted: number }>(`/api/self-register/campaigns/${campaignId}/codes/delete`, {
+      request<{ ok: boolean; deleted: number }>(`/api/self-register/campaigns/${enc(campaignId)}/codes/delete`, {
         method: 'POST',
         body: JSON.stringify({ code_ids }),
       }),

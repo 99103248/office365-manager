@@ -1,6 +1,6 @@
 services:
   office365-manager:
-    image: ${O365_IMAGE:-ghcr.io/saitomikuya/office365-manager:latest}
+    image: ${O365_IMAGE:-ghcr.io/99103248/office365-manager:latest}
     # 如需本地源码构建，取消下方注释：
     # build:
     #   context: .
@@ -16,9 +16,11 @@ services:
       - TZ=Asia/Shanghai
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin}
-      # 启用 HTTPS 反向代理时建议取消注释以下两项：
+      # 默认端口仅监听宿主机 127.0.0.1:5000，信任宿主机回环与 Docker 网桥反代转发的真实访客 IP（防止限流误伤全站）；
+      # 若将 PORT_BIND 改为 0.0.0.0:5000 直连暴露且无反向代理，请显式设置 FORWARDED_ALLOW_IPS=127.0.0.1
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1,172.16.0.0/12}
+      # 启用 HTTPS 反向代理时建议开启：
       # - COOKIE_SECURE=true
-      # - FORWARDED_ALLOW_IPS=127.0.0.1,172.16.0.0/12
       # 强烈建议生产环境设置固定加密主密钥（留空则自动生成并持久化至 /data/.master.key）
       # - ENCRYPTION_KEY=your-strong-random-passphrase-or-fernet-key
     volumes:

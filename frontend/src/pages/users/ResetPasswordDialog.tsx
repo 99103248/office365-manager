@@ -32,7 +32,12 @@ export function ResetPasswordDialog({
   const [needsPrivilegedConfirm, setNeedsPrivilegedConfirm] = useState(false)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
-  const [result, setResult] = useState<{ upn: string; password: string; forceChange: boolean } | null>(null)
+  const [result, setResult] = useState<{
+    upn: string
+    password: string
+    forceChange: boolean
+    sessionsRevoked: boolean
+  } | null>(null)
   const [reveal, setReveal] = useState(false)
 
   const hasKnownAdminRoles = Boolean(user?.roles && user.roles.length > 0)
@@ -59,7 +64,7 @@ export function ResetPasswordDialog({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!user) return
+    if (!user || saving) return
     const cleanPassword = password.trim()
     if (!cleanPassword) {
       setError('请输入新密码')
@@ -75,14 +80,25 @@ export function ResetPasswordDialog({
     setError('')
     setSaving(true)
     try {
-      await api.updateUser(orgId, user.id, {
+      const res = await api.updateUser(orgId, user.id, {
         new_password: cleanPassword,
         force_change_password: forceChange,
         revoke_sessions: revokeSessions,
         allow_privileged: allowPrivileged,
+        target_upn: user.user_principal_name,
       })
-      setResult({ upn: user.user_principal_name, password: cleanPassword, forceChange })
-      showToast(revokeSessions ? '密码已重置并撤销登录会话' : '密码已重置', 'success')
+      const revokedOk = Boolean(res.sessions_revoked)
+      setResult({
+        upn: user.user_principal_name,
+        password: cleanPassword,
+        forceChange,
+        sessionsRevoked: revokedOk,
+      })
+      if (revokeSessions && !revokedOk) {
+        showToast('密码已重置，但登录会话未能撤销，请稍后单独重试撤销会话', 'warning')
+      } else {
+        showToast(revokeSessions ? '密码已重置并撤销登录会话' : '密码已重置', 'success')
+      }
       onDone?.()
     } catch (err: any) {
       const msg = err.message || '重置失败'
@@ -129,8 +145,10 @@ export function ResetPasswordDialog({
     >
       {result ? (
         <div className="space-y-3">
-          <Notice tone="success">
-            密码已重置{revokeSessions ? '（已同时撤销现有登录会话）' : ''}，请及时保存。
+          <Notice tone={revokeSessions && !result.sessionsRevoked ? 'warning' : 'success'}>
+            {revokeSessions && !result.sessionsRevoked
+              ? '密码已重置（现有登录会话暂未撤销，请先保存下方新密码，随后可单独点击撤销会话）。'
+              : `密码已重置${result.sessionsRevoked ? '（已同时撤销现有登录会话）' : ''}，请及时保存。`}
           </Notice>
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2.5 text-xs">
             <div className="space-y-0.5">
@@ -198,46 +216,51 @@ export function ResetPasswordDialog({
           </p>
         </div>
       ) : (
-        <form id="reset-pw-form" onSubmit={handleSubmit} className="space-y-3.5">
-          {showPrivilegedConfirm && (
-            <Notice tone="warning">
-              该用户拥有管理员角色
-              {user?.roles?.length ? `（${user.roles.map((r) => r.display_name).join('、')}）` : ''}
-              ，重置密码可能导致管理访问中断，请谨慎操作。
-            </Notice>
-          )}
-          <PasswordGeneratorInput
-            label="新密码"
-            required
-            value={password}
-            error={error}
-            onChange={(val) => {
-              setPassword(val)
-              if (error) setError('')
-            }}
-          />
-          <div className="space-y-2 pt-0.5">
-            <Checkbox
-              checked={forceChange}
-              onChange={(e) => setForceChange(e.target.checked)}
-              label="下次登录须修改密码"
-            />
-            <Checkbox
-              checked={revokeSessions}
-              onChange={(e) => setRevokeSessions(e.target.checked)}
-              label="同时撤销该用户所有已登录会话"
-            />
+        <form id="reset-pw-form" onSubmit={handleSubmit}>
+          <fieldset disabled={saving} className="space-y-3.5 min-w-0">
             {showPrivilegedConfirm && (
-              <Checkbox
-                checked={allowPrivileged}
-                onChange={(e) => {
-                  setAllowPrivileged(e.target.checked)
+              <Notice tone="warning">
+                该用户拥有管理员角色
+                {user?.roles?.length ? `（${user.roles.map((r) => r.display_name).join('、')}）` : ''}
+                ，重置密码可能导致管理访问中断，请谨慎操作。
+              </Notice>
+            )}
+            <div className="space-y-1">
+              <PasswordGeneratorInput
+                label="新密码"
+                required
+                value={password}
+                error={error}
+                onChange={(val) => {
+                  setPassword(val)
                   if (error) setError('')
                 }}
-                label="我确认重置该管理员账号的密码"
               />
-            )}
-          </div>
+              <p className="text-xs text-slate-500">至少 8 位，需同时包含大小写字母、数字和特殊符号</p>
+            </div>
+            <div className="space-y-2 pt-0.5">
+              <Checkbox
+                checked={forceChange}
+                onChange={(e) => setForceChange(e.target.checked)}
+                label="下次登录须修改密码"
+              />
+              <Checkbox
+                checked={revokeSessions}
+                onChange={(e) => setRevokeSessions(e.target.checked)}
+                label="同时撤销该用户所有已登录会话"
+              />
+              {showPrivilegedConfirm && (
+                <Checkbox
+                  checked={allowPrivileged}
+                  onChange={(e) => {
+                    setAllowPrivileged(e.target.checked)
+                    if (error) setError('')
+                  }}
+                  label="我确认重置该管理员账号的密码"
+                />
+              )}
+            </div>
+          </fieldset>
         </form>
       )}
     </Modal>

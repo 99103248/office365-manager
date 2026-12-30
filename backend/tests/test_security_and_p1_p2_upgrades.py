@@ -106,7 +106,8 @@ def test_multifernet_legacy_sha256_upgrade_to_scrypt_and_master_key_permissions(
 
 
 def test_totp_2fa_lifecycle_keep_session_rotation_and_revoke_other_sessions(temp_env):
-    with TestClient(app) as c1, TestClient(app) as c2:
+    hdrs = {"X-Requested-With": "XMLHttpRequest"}
+    with TestClient(app, headers=hdrs) as c1, TestClient(app, headers=hdrs) as c2:
         assert c1.post("/api/auth/login", json={"username": "admin", "password": "admin"}).status_code == 200
         assert c2.post("/api/auth/login", json={"username": "admin", "password": "admin"}).status_code == 200
         assert c1.get("/api/auth/me").json()["active_sessions"] == 2

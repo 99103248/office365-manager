@@ -81,7 +81,7 @@ async def assign_licenses_with_retry(
 ) -> Any:
     """Call /assignLicense with optional stagger and bounded retry for Entra ID eventual-consistency lags."""
     delays = _LICENSE_RETRY_DELAYS if retry_delays is None else retry_delays
-    safe_ref = user_ref if "%" in user_ref else encode_graph_ref(user_ref, "用户标识")
+    safe_ref = encode_graph_ref(user_ref, "用户标识")
     body = {
         "addLicenses": [{"skuId": sid, "disabledPlans": []} for sid in add_sku_ids if sid],
         "removeLicenses": [sid for sid in (remove_sku_ids or []) if sid],
@@ -761,7 +761,12 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
         "accountEnabled,usageLocation,createdDateTime,lastPasswordChangeDateTime,userType,assignedLicenses,licenseAssignmentStates"
     )
     user_task = graph_client.request(creds, "GET", f"/users/{safe_uid}", params={"$select": select_fields})
-    user = await user_task
+    names_task = asyncio.create_task(_get_sku_id_to_product_name(creds))
+    try:
+        user = await user_task
+    except BaseException:
+        names_task.cancel()
+        raise
     canonical_id = str(user.get("id") or user_id)
     safe_principal_lit = odata_quote(canonical_id, "用户 ID")
 
@@ -771,7 +776,7 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
         params={"$filter": f"principalId eq {safe_principal_lit}", "$expand": "roleDefinition($select=id,displayName)"},
     )
     roles_raw, names = await asyncio.gather(
-        roles_task, _get_sku_id_to_product_name(creds), return_exceptions=True
+        roles_task, names_task, return_exceptions=True
     )
     roles_unknown = isinstance(roles_raw, BaseException)
     if roles_unknown:
@@ -881,11 +886,21 @@ async def create_user(
     display_name = display_name.strip()
     if not display_name or not local_part or not domain:
         raise ValueError("显示名称、用户名和域名为必填")
+    if (
+        "@" in local_part
+        or len(local_part) > 64
+        or not local_part.strip(".")
+        or ".." in local_part
+        or not re.fullmatch(r"[A-Za-z0-9_!#%^+~.'-]+", local_part)
+    ):
+        raise ValueError("用户名格式无效（请勿包含 @、连续圆点或非法特殊字符）")
+    validate_graph_ref(local_part, "用户名")
 
     if domain.lower() not in {d["id"].lower() for d in (await get_org_domains(org_id))["domains"] if d["is_verified"]}:
         raise ValueError("域名未通过本组织验证，请重新选择")
     upn = f"{local_part}@{domain}"
-    initial_password = password.strip() if password else generate_strong_password()
+    clean_pw = (password or "").strip()
+    initial_password = clean_pw if clean_pw else generate_strong_password()
     loc = (usage_location or "").strip().upper() or await get_tenant_country_code(creds)
 
     payload: Dict[str, Any] = {
@@ -915,7 +930,7 @@ async def create_user(
             try:
                 await assign_licenses_with_retry(
                     creds,
-                    encode_graph_ref(str(new_user_id), "用户 ID"),
+                    str(new_user_id),
                     add_sku_ids=clean_skus,
                     newly_created=True,
                 )
@@ -975,9 +990,9 @@ async def update_user(
     if display_name is not None:
         patch["displayName"] = display_name.strip()
     if given_name is not None:
-        patch["givenName"] = given_name.strip()
+        patch["givenName"] = given_name.strip() or None
     if surname is not None:
-        patch["surname"] = surname.strip()
+        patch["surname"] = surname.strip() or None
     if usage_location is not None and usage_location.strip():
         patch["usageLocation"] = usage_location.strip().upper()
     if account_enabled is not None:
@@ -993,11 +1008,20 @@ async def update_user(
     if patch:
         await graph_client.request(creds, "PATCH", f"/users/{safe_uid}", json_body=patch)
     sessions_revoked = False
+    revoke_warning: Optional[str] = None
     if revoke_sessions:
-        await graph_client.request(creds, "POST", f"/users/{safe_uid}/revokeSignInSessions")
-        sessions_revoked = True
+        try:
+            await graph_client.request(creds, "POST", f"/users/{safe_uid}/revokeSignInSessions")
+            sessions_revoked = True
+        except GraphAPIError as exc:
+            if not patch:
+                raise
+            revoke_warning = exc.message
     invalidate_org_user_cache(org_id)
-    return {"updated": True, "fields": list(patch.keys()), "sessions_revoked": sessions_revoked}
+    result: Dict[str, Any] = {"updated": True, "fields": list(patch.keys()), "sessions_revoked": sessions_revoked}
+    if revoke_warning:
+        result["revoke_warning"] = revoke_warning
+    return result
 
 
 def inherited_only(user: Dict[str, Any]) -> Set[str]:
@@ -1052,7 +1076,7 @@ async def update_user_licenses(
 
     await assign_licenses_with_retry(
         creds,
-        safe_uid,
+        user_id,
         add_sku_ids=to_add,
         remove_sku_ids=to_remove,
         usage_location_just_set=loc_patched,
@@ -1083,28 +1107,30 @@ async def update_user_roles(org_id: str, user_id: str, target_role_ids: List[str
     to_remove = list(current_set - target_set)
 
     try:
-        for rid in to_remove:
-            safe_aid = encode_graph_ref(str(current_map[rid]), "角色分配 ID")
-            await graph_client.request(creds, "DELETE", f"/roleManagement/directory/roleAssignments/{safe_aid}")
-    except GraphAPIError as exc:
-        if exc.status_code == 403:
-            raise GraphAPIError(
-                "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
-                status_code=403,
-                error_code=exc.error_code,
-            ) from exc
-        raise
-    errs = await assign_roles_with_retry(creds, clean_uid, to_add, attempts=3)
-    if errs:
-        joined = "; ".join(errs)
-        if "authorization_requestdenied" in joined.lower() or "insufficient privileges" in joined.lower():
-            raise GraphAPIError(
-                "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
-                status_code=403,
-            )
-        raise GraphAPIError(joined, status_code=400)
-    invalidate_org_user_cache(org_id, include_roles=True)
-    return {"added": to_add, "removed": to_remove}
+        try:
+            for rid in to_remove:
+                safe_aid = encode_graph_ref(str(current_map[rid]), "角色分配 ID")
+                await graph_client.request(creds, "DELETE", f"/roleManagement/directory/roleAssignments/{safe_aid}")
+        except GraphAPIError as exc:
+            if exc.status_code == 403:
+                raise GraphAPIError(
+                    "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
+                    status_code=403,
+                    error_code=exc.error_code,
+                ) from exc
+            raise
+        errs = await assign_roles_with_retry(creds, clean_uid, to_add, attempts=3)
+        if errs:
+            joined = "; ".join(errs)
+            if "authorization_requestdenied" in joined.lower() or "insufficient privileges" in joined.lower():
+                raise GraphAPIError(
+                    "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
+                    status_code=403,
+                )
+            raise GraphAPIError(joined, status_code=400)
+        return {"added": to_add, "removed": to_remove}
+    finally:
+        invalidate_org_user_cache(org_id, include_roles=True)
 
 
 async def revoke_user_sessions(org_id: str, user_id: str) -> Dict[str, Any]:
@@ -1265,7 +1291,7 @@ async def list_deleted_users(org_id: str, force_refresh: bool = False) -> List[D
         raw = await graph_client.get_all_pages(
             creds,
             "/directory/deletedItems/microsoft.graph.user",
-            params={"$select": "id,displayName,userPrincipalName,mail,deletedDateTime"},
+            params={"$select": "id,displayName,userPrincipalName,mail,mailNickname,deletedDateTime"},
         )
         now = datetime.now(timezone.utc)
         items: List[Dict[str, Any]] = []
@@ -1287,6 +1313,7 @@ async def list_deleted_users(org_id: str, force_refresh: bool = False) -> List[D
                     "display_name": u.get("displayName") or "",
                     "user_principal_name": u.get("userPrincipalName") or "",
                     "mail": u.get("mail") or "",
+                    "mail_nickname": u.get("mailNickname") or "",
                     "deleted_at": deleted_str,
                     "days_remaining": days_remaining,
                 }
@@ -1322,19 +1349,16 @@ async def batch_deleted_users_action(
     if not clean_ids:
         return {"total": 0, "success": 0, "fail": 0, "results": []}
 
+    encoded_ids = [encode_graph_ref(uid, "已删除用户 ID") for uid in clean_ids]
     creds, _ = get_org_credentials(org_id)
-    specs = []
-    for idx, uid in enumerate(clean_ids):
-        safe_uid = encode_graph_ref(uid, "已删除用户 ID")
-        specs.append(
-            {
-                "id": str(idx),
-                "method": "POST" if action == "restore" else "DELETE",
-                "url": f"/directory/deletedItems/{safe_uid}/restore"
-                if action == "restore"
-                else f"/directory/deletedItems/{safe_uid}",
-            }
-        )
+    specs = [
+        {
+            "id": str(idx),
+            "method": "POST" if action == "restore" else "DELETE",
+            "url": f"/directory/deletedItems/{enc_uid}/restore" if action == "restore" else f"/directory/deletedItems/{enc_uid}",
+        }
+        for idx, enc_uid in enumerate(encoded_ids)
+    ]
     batch_res = await graph_client.batch_request(
         creds, specs, chunk_size=20, max_concurrency=3, retry_404_attempts=2
     )

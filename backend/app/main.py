@@ -1,6 +1,9 @@
 from contextlib import asynccontextmanager
+import ipaddress
+import os
 from pathlib import Path
-from typing import AsyncGenerator, Dict
+import re
+from typing import AsyncGenerator, Dict, List, Union
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
@@ -40,13 +43,73 @@ _PUBLIC_REGISTER_CSP_HEADER = (
     "object-src 'none'"
 )
 _PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+_VALID_HOST_RE = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])(?::\d{1,5})?$"
+)
+_INTERNAL_UPSTREAM_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "[::1]", "::1", "office365-manager", "testserver"}
+
+
+def _parse_trusted_proxy_nets() -> List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network, str]]:
+    raw = os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1").strip()
+    if raw == "*":
+        return ["*"]
+    nets: List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network, str]] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if token == "*":
+            return ["*"]
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            nets.append(token.lower())
+    return nets
+
+
+def _is_trusted_proxy_peer(client_host: str, *, allow_testclient: bool = False) -> bool:
+    if not client_host:
+        return False
+    if client_host == "testclient":
+        return allow_testclient
+    nets = _parse_trusted_proxy_nets()
+    if nets == ["*"]:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(client_host)
+        return any(not isinstance(n, str) and ip_obj in n for n in nets)
+    except ValueError:
+        return client_host.lower() in nets
+
+
+def _is_internal_upstream_host(host_header: str) -> bool:
+    if not host_header:
+        return True
+    bare = host_header
+    if bare.startswith("[") and "]" in bare:
+        bare = bare[1 : bare.index("]")]
+    elif ":" in bare:
+        bare = bare.rsplit(":", 1)[0]
+    if bare in _INTERNAL_UPSTREAM_HOSTS:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(bare)
+        return bool(ip_obj.is_loopback or ip_obj.is_private)
+    except ValueError:
+        return "." not in bare
 
 
 def _effective_request_host(request: Request) -> str:
-    fwd_host = request.headers.get("x-forwarded-host", "")
-    if fwd_host:
-        return fwd_host.split(",", 1)[0].strip().lower()
-    return (request.headers.get("host") or request.url.netloc or "").strip().lower()
+    raw_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+    fwd_host = request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip().lower()
+    client_host = request.client.host if request.client else ""
+    if (
+        fwd_host
+        and _VALID_HOST_RE.fullmatch(fwd_host)
+        and (_is_internal_upstream_host(raw_host) or _is_trusted_proxy_peer(client_host))
+    ):
+        return fwd_host
+    return raw_host
 
 
 def _is_same_origin_url(raw_url: str, expected_host: str) -> bool:
@@ -83,6 +146,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 @app.middleware("http")
 async def security_and_cache_headers(request: Request, call_next):
+    path = request.url.path
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
         if sfs and sfs not in ("same-origin", "none"):
@@ -96,9 +160,17 @@ async def security_and_cache_headers(request: Request, call_next):
             referer = request.headers.get("referer")
             if referer is not None and not _is_same_origin_url(referer, expected_host):
                 return JSONResponse({"detail": "跨源引用请求已被拦截"}, status_code=403)
+        auth_hdr = (request.headers.get("authorization") or "").strip().lower()
+        if (
+            path.startswith("/api/")
+            and not path.startswith("/api/public/")
+            and settings.cookie_name in request.cookies
+            and not auth_hdr.startswith("bearer ")
+            and not (request.headers.get("x-requested-with") or "").strip()
+        ):
+            return JSONResponse({"detail": "缺少安全请求头，请在管理页面内操作"}, status_code=403)
 
     response = await call_next(request)
-    path = request.url.path
     if path.startswith("/api/"):
         response.headers["Cache-Control"] = "private, no-store"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -108,11 +180,13 @@ async def security_and_cache_headers(request: Request, call_next):
     if not (settings.enable_api_docs and path in ("/docs", "/redoc")):
         csp = _PUBLIC_REGISTER_CSP_HEADER if (path == "/r" or path.startswith("/r/")) else _CSP_HEADER
         response.headers.setdefault("Content-Security-Policy", csp)
-    is_https = (
-        settings.cookie_secure
-        or request.url.scheme == "https"
-        or request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower() == "https"
+    client_host = request.client.host if request.client else ""
+    raw_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+    fwd_proto_https = (
+        request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower() == "https"
+        and _is_trusted_proxy_peer(client_host, allow_testclient=_is_internal_upstream_host(raw_host))
     )
+    is_https = settings.cookie_secure or request.url.scheme == "https" or fwd_proto_https
     if is_https:
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 
