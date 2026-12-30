@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Office365 Manager — 多全局本地安全批量初始化脚本 (Windows PowerShell 5.1 / PowerShell 7+)
 
