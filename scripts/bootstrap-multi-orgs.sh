@@ -23,6 +23,8 @@ set -euo pipefail
 
 OUTPUT_FILE="o365_orgs_import.json"
 CERT_DAYS=365
+END_DATE=""
+AUTH_TYPE="certificate"
 APP_NAME="Office365-Manager-Agent"
 DEFAULT_CLOUD="global"
 AUTH_MODE="${O365_BOOTSTRAP_AUTH_MODE:-device_code}"
@@ -37,6 +39,14 @@ while [[ $# -gt 0 ]]; do
       CERT_DAYS="$2"
       shift 2
       ;;
+    -e|--end-date)
+      END_DATE="$2"
+      shift 2
+      ;;
+    -t|--auth-type)
+      AUTH_TYPE="$2"
+      shift 2
+      ;;
     -a|--app-name)
       APP_NAME="$2"
       shift 2
@@ -46,7 +56,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "用法: $0 [--output o365_orgs_import.json] [--days 365] [--app-name Office365-Manager-Agent] [--cloud global|china]"
+      echo "用法: $0 [--output o365_orgs_import.json] [--days 365] [--end-date 2099-12-31] [--auth-type certificate|secret] [--app-name Office365-Manager-Agent] [--cloud global|china]"
       exit 0
       ;;
     *)
@@ -67,8 +77,13 @@ for cmd in "${REQUIRED_CMDS[@]}"; do
   fi
 done
 
-if ! [[ "$CERT_DAYS" =~ ^[0-9]+$ ]] || (( CERT_DAYS < 1 || CERT_DAYS > 1825 )); then
-  echo "❌ --days 证书有效天数需在 1 ~ 1825 之间" >&2
+if ! [[ "$CERT_DAYS" =~ ^[0-9]+$ ]] || (( CERT_DAYS < 1 || CERT_DAYS > 110000 )); then
+  echo "❌ --days 有效天数需在 1 ~ 110000 之间" >&2
+  exit 1
+fi
+
+if [[ "$AUTH_TYPE" != "certificate" && "$AUTH_TYPE" != "secret" ]]; then
+  echo "❌ --auth-type 仅支持 certificate 或 secret" >&2
   exit 1
 fi
 
@@ -400,20 +415,71 @@ print(json.dumps({"tenant_id": tid, "display_name": dname, "default_domain": def
   FINAL_ORG_NAME="${CUSTOM_NAME:-$SUGGESTED_NAME}"
   read -r -p "备注信息 (可选，如 E5开发版/教育版A1，直接回车跳过): " ORG_NOTES
 
-  # 1. 为该租户独立签发全新 RSA-2048 X.509 自签名证书
-  echo "⏳ [1/5] 正在本地生成独立 RSA-2048 X.509 证书密钥对..."
-  KEY_FILE="${ACTIVE_TMP_DIR}/tenant_key.pem"
-  CERT_FILE="${ACTIVE_TMP_DIR}/tenant_cert.pem"
-  SAFE_CN="$(echo "O365Mgr-${DEFAULT_DOMAIN:-$TENANT_ID}" | tr -cd 'A-Za-z0-9._-' | cut -c1-60)"
+  # 解析目标有效天数列表（支持 --end-date 2099-12-31 及 appManagementPolicy 自动降级梯队）
+  CANDIDATE_DAYS_STR="$(DAYS_ARG="$CERT_DAYS" END_ARG="$END_DATE" python3 - <<'PYEOF'
+import datetime, os, sys
 
-  openssl req -x509 -newkey rsa:2048 -nodes -sha256 \
-    -keyout "$KEY_FILE" \
-    -out "$CERT_FILE" \
-    -days "$CERT_DAYS" \
-    -subj "/CN=${SAFE_CN}" >/dev/null 2>&1
+now = datetime.datetime.now(datetime.timezone.utc)
+end_raw = (os.environ.get("END_ARG") or "").strip()
+if end_raw:
+    if len(end_raw) == 10 and end_raw[4] == "-" and end_raw[7] == "-":
+        end_raw = f"{end_raw}T23:59:59Z"
+    if end_raw.endswith("Z"):
+        end_raw = end_raw[:-1] + "+00:00"
+    try:
+        target_dt = datetime.datetime.fromisoformat(end_raw)
+        if target_dt.tzinfo is None:
+            target_dt = target_dt.replace(tzinfo=datetime.timezone.utc)
+        else:
+            target_dt = target_dt.astimezone(datetime.timezone.utc)
+    except Exception:
+        sys.stderr.write(f"❌ 无效的 --end-date 日期格式: {end_raw} (示例: 2099-12-31)\n")
+        sys.exit(1)
+    if target_dt <= now + datetime.timedelta(hours=1):
+        sys.stderr.write("❌ --end-date 必须晚于当前时间\n")
+        sys.exit(1)
+    if target_dt.year > 2299:
+        sys.stderr.write("❌ --end-date 年份最高支持至 2299 年\n")
+        sys.exit(1)
+    req_days = max(1, int((target_dt - now).total_seconds() // 86400))
+    req_iso = target_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+else:
+    req_days = int(os.environ["DAYS_ARG"])
+    req_iso = (now + datetime.timedelta(days=req_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-  CERT_INFO="$(KEY_PATH="$KEY_FILE" CERT_PATH="$CERT_FILE" DAYS="$CERT_DAYS" python3 -c '
-import base64, datetime, hashlib, json, os, re
+cands = [(req_days, req_iso)]
+y2099 = datetime.datetime(2099, 12, 31, 23, 59, 59, tzinfo=datetime.timezone.utc)
+y2099_days = max(1, int((y2099 - now).total_seconds() // 86400))
+for d, iso in [
+    (y2099_days, "2099-12-31T23:59:59Z"),
+    (3650, (now + datetime.timedelta(days=3650)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    (1825, (now + datetime.timedelta(days=1825)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    (1095, (now + datetime.timedelta(days=1095)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    (729, (now + datetime.timedelta(days=729)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    (364, (now + datetime.timedelta(days=364)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    (179, (now + datetime.timedelta(days=179)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+]:
+    if d > 1 and d < req_days - 1:
+        cands.append((d, iso))
+
+print("\n".join(f"{d}|{iso}" for d, iso in cands))
+PYEOF
+)"
+
+  gen_cert_for_days() {
+    local d_val="$1"
+    local iso_val="$2"
+    local key_f="${ACTIVE_TMP_DIR}/tenant_key.pem"
+    local cert_f="${ACTIVE_TMP_DIR}/tenant_cert.pem"
+    local safe_cn
+    safe_cn="$(echo "O365Mgr-${DEFAULT_DOMAIN:-$TENANT_ID}" | tr -cd 'A-Za-z0-9._-' | cut -c1-60)"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 \
+      -keyout "$key_f" \
+      -out "$cert_f" \
+      -days "$d_val" \
+      -subj "/CN=${safe_cn}" >/dev/null 2>&1
+    KEY_PATH="$key_f" CERT_PATH="$cert_f" EXP_ISO="$iso_val" python3 -c '
+import base64, hashlib, json, os, re
 from pathlib import Path
 
 cert_pem = Path(os.environ["CERT_PATH"]).read_text(encoding="utf-8").strip() + "\n"
@@ -421,20 +487,18 @@ key_pem = Path(os.environ["KEY_PATH"]).read_text(encoding="utf-8").strip() + "\n
 b64_body = re.sub(r"-----.*?-----|\s+", "", cert_pem)
 der = base64.b64decode(b64_body)
 thumb = hashlib.sha1(der).hexdigest().upper()
-exp_dt = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=int(os.environ["DAYS"]))).strftime("%Y-%m-%dT%H:%M:%SZ")
 print(json.dumps({
     "cert_pem": cert_pem,
     "key_pem": key_pem,
     "key_b64": b64_body,
     "thumbprint": thumb,
-    "expires_at": exp_dt,
+    "expires_at": os.environ["EXP_ISO"],
 }))
-')"
+'
+  }
 
-  THUMBPRINT="$(echo "$CERT_INFO" | python3 -c 'import json,sys; print(json.load(sys.stdin)["thumbprint"])')"
-
-  # 2. 查询当前租户 Microsoft Graph 服务主体与 6 项最小权限的 appRoleId
-  echo "⏳ [2/5] 正在解析 Microsoft Graph 6 项最小应用程序权限 ID..."
+  # 1. 查询当前租户 Microsoft Graph 服务主体与最小权限（及可选 OwnedBy 自管权限）的 appRoleId
+  echo "⏳ [1/5] 正在解析 Microsoft Graph 最小应用程序权限 ID..."
   GRAPH_SP_JSON="$(graph_rest GET "${GRAPH_BASE}/servicePrincipals?\$filter=appId%20eq%20'${GRAPH_APP_ID}'&\$select=id,appId,appRoles")"
 
   ROLE_MAP_FILE="${ACTIVE_TMP_DIR}/graph_roles.json"
@@ -463,24 +527,43 @@ missing = [p for p in REQUIRED_PERMS if p not in role_by_val]
 if missing:
     raise SystemExit(f"当前云环境缺少以下 Graph 应用权限定义: {missing}")
 
+role_ids = {p: role_by_val[p] for p in REQUIRED_PERMS}
+has_owned_by = "Application.ReadWrite.OwnedBy" in role_by_val
+if has_owned_by:
+    role_ids["Application.ReadWrite.OwnedBy"] = role_by_val["Application.ReadWrite.OwnedBy"]
+
 out = {
     "graph_sp_id": sp["id"],
-    "role_ids": {p: role_by_val[p] for p in REQUIRED_PERMS},
+    "has_owned_by": has_owned_by,
+    "role_ids": role_ids,
 }
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     json.dump(out, f)
 PYEOF
 
   GRAPH_SP_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["graph_sp_id"])' "$ROLE_MAP_FILE")"
+  HAS_OWNED_BY="$(python3 -c 'import json,sys; print("1" if json.load(open(sys.argv[1])).get("has_owned_by") else "0")' "$ROLE_MAP_FILE")"
 
-  # 3. 创建或更新 Entra 应用注册并绑定 X.509 公钥证书
-  echo "⏳ [3/5] 正在配置应用注册「${APP_NAME}」并上传 X.509 公钥证书 (指纹: ${THUMBPRINT})..."
+  # 2 & 3. 创建或更新 Entra 应用注册并签发长效 X.509 证书或 Graph addPassword 客户端密钥
   ESCAPED_APP_NAME="$(APP_N="$APP_NAME" python3 -c 'import os,urllib.parse; print(urllib.parse.quote(os.environ["APP_N"].replace("\x27", "\x27\x27")))')"
   EXISTING_APPS_JSON="$(graph_rest GET "${GRAPH_BASE}/applications?\$filter=displayName%20eq%20'${ESCAPED_APP_NAME}'&\$select=id,appId,displayName,keyCredentials")"
 
   APP_PAYLOAD_FILE="${ACTIVE_TMP_DIR}/app_payload.json"
   APP_FALLBACK_FILE="${ACTIVE_TMP_DIR}/app_payload_fallback.json"
-  EXISTING_META="$(EXISTING_RAW="$EXISTING_APPS_JSON" CERT_RAW="$CERT_INFO" APP_N="$APP_NAME" GRAPH_ID="$GRAPH_APP_ID" python3 - "$ROLE_MAP_FILE" "$APP_PAYLOAD_FILE" "$APP_FALLBACK_FILE" <<'PYEOF'
+  CERT_INFO='{"cert_pem":"","key_pem":"","key_b64":"","thumbprint":"","expires_at":""}'
+  ISSUED_SECRET_TEXT=""
+  EFFECTIVE_EXPIRES_ISO=""
+  APP_OBJ_ID=""
+  CLIENT_ID=""
+
+  if [[ "$AUTH_TYPE" == "certificate" ]]; then
+    echo "⏳ [2/5] 正在签发独立 RSA-2048 X.509 证书并配置应用注册「${APP_NAME}」..."
+    CAND_IDX=0
+    CERT_DONE=0
+    while IFS='|' read -r cand_days cand_iso; do
+      [[ -z "$cand_days" ]] && continue
+      TRY_CERT="$(gen_cert_for_days "$cand_days" "$cand_iso")"
+      EXISTING_META="$(EXISTING_RAW="$EXISTING_APPS_JSON" CERT_RAW="$TRY_CERT" APP_N="$APP_NAME" GRAPH_ID="$GRAPH_APP_ID" python3 - "$ROLE_MAP_FILE" "$APP_PAYLOAD_FILE" "$APP_FALLBACK_FILE" <<'PYEOF'
 import datetime, json, os, sys
 
 role_info = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -539,21 +622,104 @@ with open(sys.argv[2], "w", encoding="utf-8") as f:
 print(json.dumps({"mode": mode, "id": obj_id, "appId": client_id}))
 PYEOF
 )"
+      APP_MODE="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["mode"])')"
+      if [[ "$APP_MODE" == "patch" ]]; then
+        APP_OBJ_ID="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+        CLIENT_ID="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["appId"])')"
+        if graph_rest PATCH "${GRAPH_BASE}/applications/${APP_OBJ_ID}" "$APP_PAYLOAD_FILE" >/dev/null 2>&1 || \
+           graph_rest PATCH "${GRAPH_BASE}/applications/${APP_OBJ_ID}" "$APP_FALLBACK_FILE" >/dev/null 2>&1; then
+          CERT_INFO="$TRY_CERT"
+          EFFECTIVE_EXPIRES_ISO="$cand_iso"
+          CERT_DONE=1
+          break
+        fi
+      else
+        if CREATED_APP_JSON="$(graph_rest POST "${GRAPH_BASE}/applications" "$APP_PAYLOAD_FILE" 2>&1)"; then
+          APP_OBJ_ID="$(CREATED_RAW="$CREATED_APP_JSON" python3 -c 'import json,os; print(json.loads(os.environ["CREATED_RAW"]).get("id",""))')"
+          CLIENT_ID="$(CREATED_RAW="$CREATED_APP_JSON" python3 -c 'import json,os; print(json.loads(os.environ["CREATED_RAW"])["appId"])')"
+          CERT_INFO="$TRY_CERT"
+          EFFECTIVE_EXPIRES_ISO="$cand_iso"
+          CERT_DONE=1
+          break
+        fi
+      fi
+      CAND_IDX=$((CAND_IDX + 1))
+    done <<< "$CANDIDATE_DAYS_STR"
 
-  APP_MODE="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["mode"])')"
-  if [[ "$APP_MODE" == "patch" ]]; then
-    APP_OBJ_ID="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
-    CLIENT_ID="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["appId"])')"
-    if ! graph_rest PATCH "${GRAPH_BASE}/applications/${APP_OBJ_ID}" "$APP_PAYLOAD_FILE" >/dev/null 2>&1; then
-      graph_rest PATCH "${GRAPH_BASE}/applications/${APP_OBJ_ID}" "$APP_FALLBACK_FILE" >/dev/null
+    if [[ "$CERT_DONE" != "1" ]]; then
+      echo "❌ 上传并绑定 X.509 公钥证书失败。" >&2
+      cleanup_tmp
+      continue
     fi
+    THUMBPRINT="$(echo "$CERT_INFO" | python3 -c 'import json,sys; print(json.load(sys.stdin)["thumbprint"])')"
+    if (( CAND_IDX > 0 )); then
+      echo "   ⚠️ 租户 appManagementPolicy 限制了超长有效期，已自动降级签发至: ${EFFECTIVE_EXPIRES_ISO}"
+    fi
+    echo "   ✓ X.509 公钥证书已绑定 (指纹: ${THUMBPRINT}, 到期: ${EFFECTIVE_EXPIRES_ISO})"
   else
-    CREATED_APP_JSON="$(graph_rest POST "${GRAPH_BASE}/applications" "$APP_PAYLOAD_FILE")"
-    CLIENT_ID="$(CREATED_RAW="$CREATED_APP_JSON" python3 -c 'import json,os; print(json.loads(os.environ["CREATED_RAW"])["appId"])')"
+    echo "⏳ [2/5] 正在配置应用注册「${APP_NAME}」并通过 Graph addPassword 签发长效密钥..."
+    EXISTING_META="$(EXISTING_RAW="$EXISTING_APPS_JSON" APP_N="$APP_NAME" GRAPH_ID="$GRAPH_APP_ID" python3 - "$ROLE_MAP_FILE" "$APP_PAYLOAD_FILE" <<'PYEOF'
+import json, os, sys
+
+role_info = json.load(open(sys.argv[1], encoding="utf-8"))
+existing = (json.loads(os.environ["EXISTING_RAW"]).get("value") or [])
+req_access = [
+    {
+        "resourceAppId": os.environ["GRAPH_ID"],
+        "resourceAccess": [{"id": rid, "type": "Role"} for rid in role_info["role_ids"].values()],
+    }
+]
+if existing:
+    app_obj = existing[0]
+    payload = {"signInAudience": "AzureADMyOrg", "requiredResourceAccess": req_access}
+    mode, obj_id, client_id = "patch", app_obj["id"], app_obj["appId"]
+else:
+    payload = {"displayName": os.environ["APP_N"], "signInAudience": "AzureADMyOrg", "requiredResourceAccess": req_access}
+    mode, obj_id, client_id = "post", "", ""
+
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump(payload, f)
+print(json.dumps({"mode": mode, "id": obj_id, "appId": client_id}))
+PYEOF
+)"
+    APP_MODE="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["mode"])')"
+    if [[ "$APP_MODE" == "patch" ]]; then
+      APP_OBJ_ID="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+      CLIENT_ID="$(echo "$EXISTING_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["appId"])')"
+      graph_rest PATCH "${GRAPH_BASE}/applications/${APP_OBJ_ID}" "$APP_PAYLOAD_FILE" >/dev/null
+    else
+      CREATED_APP_JSON="$(graph_rest POST "${GRAPH_BASE}/applications" "$APP_PAYLOAD_FILE")"
+      APP_OBJ_ID="$(CREATED_RAW="$CREATED_APP_JSON" python3 -c 'import json,os; print(json.loads(os.environ["CREATED_RAW"])["id"])')"
+      CLIENT_ID="$(CREATED_RAW="$CREATED_APP_JSON" python3 -c 'import json,os; print(json.loads(os.environ["CREATED_RAW"])["appId"])')"
+    fi
+
+    CAND_IDX=0
+    PW_BODY_FILE="${ACTIVE_TMP_DIR}/add_pw.json"
+    while IFS='|' read -r _cand_days cand_iso; do
+      [[ -z "$cand_iso" ]] && continue
+      TAG_NOW="$(date -u +%Y%m%d-%H%M%S)"
+      printf '{"passwordCredential":{"displayName":"O365Mgr-%s","endDateTime":"%s"}}' "$TAG_NOW" "$cand_iso" > "$PW_BODY_FILE"
+      if PW_RESP="$(graph_rest POST "${GRAPH_BASE}/applications/${APP_OBJ_ID}/addPassword" "$PW_BODY_FILE" 2>&1)"; then
+        ISSUED_SECRET_TEXT="$(RAW="$PW_RESP" python3 -c 'import json,os; print(json.loads(os.environ["RAW"])["secretText"])')"
+        EFFECTIVE_EXPIRES_ISO="$(RAW="$PW_RESP" FB="$cand_iso" python3 -c 'import json,os; print(json.loads(os.environ["RAW"]).get("endDateTime") or os.environ["FB"])')"
+        break
+      fi
+      CAND_IDX=$((CAND_IDX + 1))
+    done <<< "$CANDIDATE_DAYS_STR"
+
+    if [[ -z "$ISSUED_SECRET_TEXT" ]]; then
+      echo "❌ 通过 Graph addPassword 签发长效客户端密钥失败。" >&2
+      cleanup_tmp
+      continue
+    fi
+    if (( CAND_IDX > 0 )); then
+      echo "   ⚠️ 租户 appManagementPolicy 限制了超长密钥有效期，已自动降级签发至: ${EFFECTIVE_EXPIRES_ISO}"
+    fi
+    echo "   ✓ 客户端密钥已签发 (到期: ${EFFECTIVE_EXPIRES_ISO})"
   fi
 
-  # 4. 确保服务主体 (Enterprise Application) 就绪并授予 6 项最小权限管理员同意
-  echo "⏳ [4/5] 正在确保企业应用服务主体就绪并授予 6 项最小权限管理员同意..."
+  # 4. 确保服务主体 (Enterprise Application) 就绪、授予最小应用权限并绑定 OwnedBy 自管 Owner
+  echo "⏳ [4/5] 正在确保企业应用服务主体就绪并授予最小权限与自管绑定..."
   APP_SP_ID=""
   for attempt in 1 2 3 4 5; do
     SP_CHECK_JSON="$(graph_rest GET "${GRAPH_BASE}/servicePrincipals?\$filter=appId%20eq%20'${CLIENT_ID}'&\$select=id,appId" 2>/dev/null || echo '{"value":[]}')"
@@ -609,7 +775,7 @@ PYEOF
         sleep 2
       done
       if [[ "$GRANT_OK" == "1" ]]; then
-        echo "   ✓ 已授予最小应用权限: ${perm_name}"
+        echo "   ✓ 已授予应用权限: ${perm_name}"
       else
         echo "❌ 授予权限 ${perm_name} 失败: ${GRANT_ERR}" >&2
         GRANT_FAILED=1
@@ -617,7 +783,7 @@ PYEOF
       fi
     done <<< "$PENDING_ROLES"
   else
-    echo "   ✓ 6 项最小应用权限此前均已就绪"
+    echo "   ✓ 最小应用权限此前均已就绪"
   fi
 
   if [[ "$GRANT_FAILED" == "1" ]]; then
@@ -625,6 +791,16 @@ PYEOF
     read -r -p "按回车继续初始化下一个全局，或输入 q 结束退出: " NEXT_ACT
     [[ "${NEXT_ACT:-}" =~ ^[Qq]$ ]] && break
     continue
+  fi
+
+  if [[ "$HAS_OWNED_BY" == "1" && -n "$APP_OBJ_ID" ]]; then
+    OWNER_REF_FILE="${ACTIVE_TMP_DIR}/owner_ref.json"
+    printf '{"@odata.id":"%s/directoryObjects/%s"}' "$GRAPH_BASE" "$APP_SP_ID" > "$OWNER_REF_FILE"
+    if OWNER_ERR="$(graph_rest POST "${GRAPH_BASE}/applications/${APP_OBJ_ID}/owners/\$ref" "$OWNER_REF_FILE" 2>&1)"; then
+      echo "   ✓ 已绑定服务主体为应用自身 Owner（支持面板在线一键签发/轮换 2099 长效凭证）"
+    elif [[ "$OWNER_ERR" == *"already exist"* ]]; then
+      echo "   ✓ 服务主体自身 Owner 绑定已存在"
+    fi
   fi
 
   # 5. 分配 User Administrator 目录角色（不分配 Privileged Role Administrator / Global Administrator）
@@ -660,6 +836,9 @@ PYEOF
   # 6. 增量写入输出 JSON 文件并立即销毁本地登录态
   SAVED_COUNT="$(
     OUT_PATH="$OUTPUT_FILE" \
+    A_TYPE="$AUTH_TYPE" \
+    SEC_VAL="$ISSUED_SECRET_TEXT" \
+    EXP_VAL="$EFFECTIVE_EXPIRES_ISO" \
     CERT_RAW="$CERT_INFO" \
     ORG_NAME="$FINAL_ORG_NAME" \
     C_ENV="$CLOUD_ENV" \
@@ -681,6 +860,7 @@ except Exception:
 cert_info = json.loads(os.environ["CERT_RAW"])
 tid = os.environ["T_ID"]
 cid = os.environ["C_ID"]
+a_type = os.environ["A_TYPE"]
 desired_name = os.environ["ORG_NAME"].strip() or f"Tenant-{tid[:8]}"
 
 # 确保不同 tenant_id 不会发生名称冲突（面板导入按 name 唯一校验）
@@ -698,13 +878,13 @@ record = {
     "cloud_env": os.environ["C_ENV"],
     "client_id": cid,
     "tenant_id": tid,
-    "auth_type": "certificate",
-    "client_secret": "",
-    "cert_thumbprint": cert_info["thumbprint"],
-    "cert_pem": cert_info["cert_pem"],
-    "cert_private_key": cert_info["key_pem"],
+    "auth_type": a_type,
+    "client_secret": os.environ["SEC_VAL"] if a_type == "secret" else "",
+    "cert_thumbprint": cert_info.get("thumbprint", "") if a_type == "certificate" else "",
+    "cert_pem": cert_info.get("cert_pem", "") if a_type == "certificate" else "",
+    "cert_private_key": cert_info.get("key_pem", "") if a_type == "certificate" else "",
     "notes": os.environ["NOTES"].strip(),
-    "secret_expires_at": cert_info["expires_at"],
+    "secret_expires_at": os.environ["EXP_VAL"] or cert_info.get("expires_at", ""),
 }
 
 updated = False

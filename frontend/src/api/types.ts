@@ -81,6 +81,67 @@ export interface OrgDirectoryRoleItem {
   unknown: boolean
 }
 
+export type CredentialLifetimePreset = '2099' | '2299' | '10y' | '5y' | '3y' | '2y' | '1y' | 'custom'
+
+export interface EntraSecretCredential {
+  key_id: string
+  display_name: string
+  hint: string
+  start_date_time: string | null
+  end_date_time: string | null
+  days_remaining: number | null
+  is_expired: boolean
+  is_active_in_panel?: boolean
+}
+
+export interface EntraCertificateCredential {
+  key_id: string
+  display_name: string
+  thumbprint: string | null
+  type: string
+  start_date_time: string | null
+  end_date_time: string | null
+  days_remaining: number | null
+  is_expired: boolean
+  is_active_in_panel: boolean
+}
+
+export interface OrgAppCredentialsInventory {
+  org_id: string
+  org_name: string
+  cloud_env: 'global' | 'china'
+  tenant_id: string
+  client_id: string
+  app_object_id: string
+  service_principal_id?: string | null
+  app_display_name: string
+  current_auth_type: OrgAuthType
+  current_cert_thumbprint?: string | null
+  can_manage_credentials: boolean
+  write_permission_mode: 'owned_by' | 'tenant_wide' | 'missing_owner' | 'read_only'
+  is_app_owner: boolean
+  secrets: EntraSecretCredential[]
+  certificates: EntraCertificateCredential[]
+}
+
+export interface IssuedAppCredentialResult {
+  ok: boolean
+  credential_type: OrgAuthType
+  display_name: string
+  key_id: string
+  hint?: string | null
+  cert_thumbprint?: string | null
+  requested_end_date_time: string | null
+  effective_end_date_time: string | null
+  policy_fallback_applied: boolean
+  policy_rejection_detail?: string | null
+  token_verified: boolean
+  auto_applied: boolean
+  secret_text_once?: string | null
+  organization?: Organization | null
+  inventory: OrgAppCredentialsInventory
+}
+
 export interface OrgPermissionCheckResult {
   org_id: string
   org_name: string
@@ -89,6 +150,7 @@ export interface OrgPermissionCheckResult {
   status: 'full' | 'partial' | 'error'
   privilege_mode?: PrivilegeMode
   can_manage_roles?: boolean
+  can_manage_own_credentials?: boolean
   fully_authorized: boolean
   latency_ms: number | null
   error: string | null

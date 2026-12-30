@@ -5,12 +5,15 @@ import type {
   BatchPermissionCheckResult,
   BatchTask,
   BatchTaskDetail,
+  CredentialLifetimePreset,
   CsvPreviewResult,
   DashboardData,
   DeletedUser,
   DomainInfo,
   GeneratedCertificateBundle,
   GlobalUserSearchHit,
+  IssuedAppCredentialResult,
+  OrgAppCredentialsInventory,
   OrgAuthType,
   Organization,
   OrgMeta,
@@ -276,13 +279,48 @@ export const api = {
 
   // Organizations
   listOrgs: () => request<Organization[]>('/api/orgs'),
-  generateOrgCertificate: (common_name = 'Office365-Manager', validity_days = 365) =>
+  generateOrgCertificate: (
+    common_name = 'Office365-Manager',
+    validity_days = 365,
+    opts?: { lifetime_preset?: CredentialLifetimePreset; custom_end_date?: string },
+  ) =>
     request<GeneratedCertificateBundle>('/api/orgs/generate-certificate', {
       method: 'POST',
-      body: JSON.stringify({ common_name, validity_days }),
+      body: JSON.stringify({
+        common_name,
+        validity_days,
+        ...(opts?.lifetime_preset ? { lifetime_preset: opts.lifetime_preset } : {}),
+        ...(opts?.custom_end_date ? { custom_end_date: opts.custom_end_date } : {}),
+      }),
     }),
   downloadOrgCertificate: (orgId: string, fallbackName = 'organization.cer') =>
     downloadFile(`/api/orgs/${enc(orgId)}/certificate.cer`, fallbackName),
+  listOrgAppCredentials: (orgId: string) =>
+    request<OrgAppCredentialsInventory>(`/api/orgs/${enc(orgId)}/app-credentials`),
+  issueOrgAppCredential: (
+    orgId: string,
+    body: {
+      credential_type: OrgAuthType
+      lifetime_preset: CredentialLifetimePreset
+      custom_end_date?: string
+      display_name?: string
+      auto_apply?: boolean
+      auto_fallback_policy?: boolean
+      prune_expired?: boolean
+      reveal_secret_once?: boolean
+      password?: string
+      totp_code?: string
+    },
+  ) =>
+    request<IssuedAppCredentialResult>(`/api/orgs/${enc(orgId)}/app-credentials/issue`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteOrgAppCredential: (orgId: string, credentialType: OrgAuthType, keyId: string) =>
+    request<OrgAppCredentialsInventory>(
+      `/api/orgs/${enc(orgId)}/app-credentials/${enc(credentialType)}/${enc(keyId)}`,
+      { method: 'DELETE' },
+    ),
   createOrg: (body: {
     name: string
     cloud_env: 'global' | 'china'

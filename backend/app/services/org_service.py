@@ -4,10 +4,11 @@ import csv
 import io
 import json
 import random
+import re
 import time
 import uuid
 import weakref
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import func, select
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.security import (
     cipher,
     encode_graph_ref,
+    generate_self_signed_certificate,
     odata_quote,
     sanitize_spreadsheet_cell,
     validate_and_parse_certificate_pair,
@@ -640,6 +642,12 @@ REQUIRED_GRAPH_APP_PERMISSIONS: List[Dict[str, Any]] = [
         "required": True,
         "satisfied_by": ("Domain.Read.All", "Domain.ReadWrite.All"),
     },
+    {
+        "name": "Application.ReadWrite.OwnedBy",
+        "label": "应用自身凭证自管（可选：支持面板一键签发 2099 长效密钥/证书与在线无损轮换）",
+        "required": False,
+        "satisfied_by": ("Application.ReadWrite.OwnedBy", "Application.ReadWrite.All", "Directory.ReadWrite.All"),
+    },
 ]
 
 REQUIRED_DIRECTORY_ROLES: List[Dict[str, Any]] = [
@@ -917,9 +925,13 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
     status_key = "error" if api_status != "ok" else ("full" if fully_authorized else "partial")
 
     can_manage_roles = "RoleManagement.ReadWrite.Directory" in granted_app_set
+    can_manage_own_credentials = bool(
+        granted_app_set & {"Application.ReadWrite.OwnedBy", "Application.ReadWrite.All", "Directory.ReadWrite.All"}
+    )
     has_high_privilege = (
         ("RoleManagement.ReadWrite.Directory" in granted_app_set)
         or ("Directory.ReadWrite.All" in granted_app_set)
+        or ("Application.ReadWrite.All" in granted_app_set)
         or ("Privileged Role Administrator" in granted_dir_set)
         or ("Global Administrator" in granted_dir_set)
     )
@@ -960,6 +972,7 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
         "status": status_key,
         "privilege_mode": privilege_mode,
         "can_manage_roles": bool(can_manage_roles),
+        "can_manage_own_credentials": bool(can_manage_own_credentials),
         "fully_authorized": fully_authorized,
         "latency_ms": latency_ms,
         "error": err_msg,
@@ -978,6 +991,532 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
         else (org_serialized or {}).get("secret_expires_at"),
         "checked_at": to_utc_iso(now),
     }
+
+
+def _decode_thumbprint_from_b64(kid_b64: Optional[str]) -> Optional[str]:
+    raw = str(kid_b64 or "").strip()
+    if not raw:
+        return None
+    try:
+        norm = raw.replace("-", "+").replace("_", "/")
+        pad = "=" * (-len(norm) % 4)
+        return base64.b64decode(norm + pad).hex().upper()
+    except Exception:
+        return None
+
+
+def resolve_credential_target_end_dt(
+    lifetime_preset: str = "2099",
+    custom_end_date: Optional[str] = None,
+) -> datetime:
+    """Resolve a credential expiration preset or custom YYYY-MM-DD/ISO string into a UTC datetime."""
+    now = datetime.now(timezone.utc)
+    preset = (lifetime_preset or "2099").strip().lower()
+    if preset == "2099":
+        target = datetime(2099, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    elif preset == "2299":
+        target = datetime(2299, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    elif preset == "10y":
+        target = (now + timedelta(days=3650)).replace(microsecond=0)
+    elif preset == "5y":
+        target = (now + timedelta(days=1825)).replace(microsecond=0)
+    elif preset == "3y":
+        target = (now + timedelta(days=1095)).replace(microsecond=0)
+    elif preset == "2y":
+        # 729 days stays safely under P2Y / P730D tenant appManagementPolicy even with minor clock skew
+        target = (now + timedelta(days=729)).replace(microsecond=0)
+    elif preset == "1y":
+        target = (now + timedelta(days=364)).replace(microsecond=0)
+    elif preset == "custom":
+        raw = (custom_end_date or "").strip()
+        if not raw:
+            raise ValueError("选择自定义到期日时，请填写有效的日期（如 2099-12-31）")
+        if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+            parsed = _parse_iso_dt(f"{raw}T23:59:59Z")
+        else:
+            parsed = _parse_iso_dt(raw)
+        if parsed is None:
+            raise ValueError("自定义到期日期格式无效，请使用 YYYY-MM-DD 或 ISO-8601 UTC 时间")
+        target = parsed.replace(microsecond=0)
+    else:
+        raise ValueError("不支持的有效期预设，可选 2099、2299、10y、5y、3y、2y、1y 或 custom")
+
+    if target <= now + timedelta(hours=1):
+        raise ValueError("凭证到期时间必须晚于当前时间至少 1 小时")
+    if target.year > 2299:
+        raise ValueError("凭证到期年份最高支持至 2299 年")
+    return target
+
+
+def _build_policy_fallback_candidates(requested_end_dt: datetime, auto_fallback: bool) -> List[datetime]:
+    candidates: List[datetime] = [requested_end_dt]
+    if not auto_fallback:
+        return candidates
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    ladder = [
+        datetime(2099, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+        now + timedelta(days=3650),
+        now + timedelta(days=1825),
+        now + timedelta(days=1095),
+        now + timedelta(days=729),
+        now + timedelta(days=364),
+        now + timedelta(days=179),
+        now + timedelta(days=89),
+    ]
+    for step_dt in ladder:
+        if step_dt > now + timedelta(days=1) and step_dt < requested_end_dt - timedelta(days=1):
+            candidates.append(step_dt)
+    return candidates
+
+
+async def _fetch_entra_application_for_org(
+    creds: GraphCredentials,
+) -> Tuple[Dict[str, Any], Dict[str, Any], set]:
+    token = await graph_client.get_access_token(creds)
+    claims = _decode_jwt_claims(token)
+    raw_roles = claims.get("roles")
+    role_set = {str(r).strip() for r in raw_roles if str(r).strip()} if isinstance(raw_roles, list) else set()
+
+    safe_cid = odata_quote(creds.client_id, "Client ID")
+    resp = await graph_client.request(
+        creds,
+        "GET",
+        "/applications",
+        params={
+            "$filter": f"appId eq {safe_cid}",
+            "$select": "id,appId,displayName,passwordCredentials,keyCredentials",
+        },
+    )
+    vals = resp.get("value") if isinstance(resp, dict) else None
+    if not isinstance(vals, list) or not vals or not vals[0].get("id"):
+        raise ValueError("未在当前租户中找到对应的 Entra 应用注册 (Application)，请确认该应用为本租户单租户注册且已授予 Directory.Read.All")
+    return vals[0], claims, role_set
+
+
+def _serialize_entra_credentials(
+    app_obj: Dict[str, Any],
+    current_auth_type: str,
+    current_thumbprint: Optional[str],
+    current_client_secret: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    now = datetime.now(timezone.utc)
+    want_thumb = (current_thumbprint or "").strip().upper()
+    cur_sec = current_client_secret or ""
+
+    secrets: List[Dict[str, Any]] = []
+    for pc in app_obj.get("passwordCredentials") or []:
+        if not isinstance(pc, dict):
+            continue
+        start_dt = _parse_iso_dt(pc.get("startDateTime"))
+        end_dt = _parse_iso_dt(pc.get("endDateTime"))
+        days_rem = (end_dt - now).days if end_dt is not None else None
+        is_exp = bool(end_dt is not None and end_dt < now)
+        hint = str(pc.get("hint") or "")
+        is_active_sec = bool(
+            current_auth_type == "secret" and not is_exp and hint and cur_sec.startswith(hint)
+        )
+        secrets.append(
+            {
+                "key_id": str(pc.get("keyId") or ""),
+                "display_name": str(pc.get("displayName") or "未命名密钥"),
+                "hint": hint,
+                "start_date_time": to_utc_iso(start_dt) if start_dt else pc.get("startDateTime"),
+                "end_date_time": to_utc_iso(end_dt) if end_dt else pc.get("endDateTime"),
+                "days_remaining": days_rem,
+                "is_expired": is_exp,
+                "is_active_in_panel": is_active_sec,
+            }
+        )
+    secrets.sort(key=lambda x: (x["is_active_in_panel"], not x["is_expired"], x["end_date_time"] or ""), reverse=True)
+
+    certificates: List[Dict[str, Any]] = []
+    for kc in app_obj.get("keyCredentials") or []:
+        if not isinstance(kc, dict):
+            continue
+        start_dt = _parse_iso_dt(kc.get("startDateTime"))
+        end_dt = _parse_iso_dt(kc.get("endDateTime"))
+        days_rem = (end_dt - now).days if end_dt is not None else None
+        is_exp = bool(end_dt is not None and end_dt < now)
+        thumb = _decode_thumbprint_from_b64(kc.get("customKeyIdentifier"))
+        is_active = bool(current_auth_type == "certificate" and want_thumb and thumb == want_thumb)
+        certificates.append(
+            {
+                "key_id": str(kc.get("keyId") or ""),
+                "display_name": str(kc.get("displayName") or "未命名证书"),
+                "thumbprint": thumb,
+                "type": str(kc.get("type") or "AsymmetricX509Cert"),
+                "start_date_time": to_utc_iso(start_dt) if start_dt else kc.get("startDateTime"),
+                "end_date_time": to_utc_iso(end_dt) if end_dt else kc.get("endDateTime"),
+                "days_remaining": days_rem,
+                "is_expired": is_exp,
+                "is_active_in_panel": is_active,
+            }
+        )
+    certificates.sort(key=lambda x: (x["is_active_in_panel"], not x["is_expired"], x["end_date_time"] or ""), reverse=True)
+    return secrets, certificates
+
+
+async def list_org_app_credentials(org_id: str) -> Dict[str, Any]:
+    """Inspect live Microsoft Entra passwordCredentials & keyCredentials and self-rotation capability."""
+    creds, org_name = get_org_credentials(org_id)
+    app_obj, claims, role_set = await _fetch_entra_application_for_org(creds)
+    app_object_id = str(app_obj["id"]).strip()
+    safe_app_obj_id = encode_graph_ref(app_object_id, "Application Object ID")
+
+    has_tenant_wide_write = bool(role_set & {"Application.ReadWrite.All", "Directory.ReadWrite.All"})
+    has_owned_by = "Application.ReadWrite.OwnedBy" in role_set
+    sp_oid = str(claims.get("oid") or "").strip()
+
+    is_owner = False
+    if has_tenant_wide_write:
+        write_mode = "tenant_wide"
+        is_owner = True
+        can_manage = True
+    elif has_owned_by:
+        try:
+            owners_resp = await graph_client.request(
+                creds,
+                "GET",
+                f"/applications/{safe_app_obj_id}/owners",
+                params={"$select": "id,appId"},
+            )
+            owners_list = owners_resp.get("value") if isinstance(owners_resp, dict) else []
+            norm_cid = creds.client_id.strip().lower()
+            for ow in owners_list or []:
+                if not isinstance(ow, dict):
+                    continue
+                if (sp_oid and str(ow.get("id") or "").strip() == sp_oid) or (
+                    str(ow.get("appId") or "").strip().lower() == norm_cid
+                ):
+                    is_owner = True
+                    break
+        except Exception:
+            is_owner = False
+        write_mode = "owned_by" if is_owner else "missing_owner"
+        can_manage = is_owner
+    else:
+        write_mode = "read_only"
+        can_manage = False
+
+    secrets, certificates = _serialize_entra_credentials(
+        app_obj,
+        creds.auth_type,
+        creds.cert_thumbprint,
+        creds.client_secret,
+    )
+    return {
+        "org_id": org_id,
+        "org_name": org_name,
+        "cloud_env": creds.cloud_env,
+        "tenant_id": creds.tenant_id,
+        "client_id": creds.client_id,
+        "app_object_id": app_object_id,
+        "service_principal_id": sp_oid or None,
+        "app_display_name": str(app_obj.get("displayName") or ""),
+        "current_auth_type": creds.auth_type,
+        "current_cert_thumbprint": creds.cert_thumbprint,
+        "can_manage_credentials": can_manage,
+        "write_permission_mode": write_mode,
+        "is_app_owner": is_owner,
+        "secrets": secrets,
+        "certificates": certificates,
+    }
+
+
+async def issue_org_app_credential(
+    org_id: str,
+    credential_type: str = "secret",
+    lifetime_preset: str = "2099",
+    custom_end_date: Optional[str] = None,
+    display_name: Optional[str] = None,
+    auto_apply: bool = True,
+    auto_fallback_policy: bool = True,
+    prune_expired: bool = False,
+    include_secret_once: bool = False,
+) -> Dict[str, Any]:
+    """Issue a long-lived Client Secret (POST /applications/{id}/addPassword) or X.509 Certificate
+    on Microsoft Entra ID, with automatic appManagementPolicy lifetime fallback and zero-downtime switchover.
+    """
+    cred_mode = (credential_type or "secret").strip().lower()
+    if cred_mode not in ("secret", "certificate"):
+        raise ValueError("credential_type 仅支持 secret 或 certificate")
+
+    requested_end_dt = resolve_credential_target_end_dt(lifetime_preset, custom_end_date)
+    candidates = _build_policy_fallback_candidates(requested_end_dt, auto_fallback_policy)
+
+    tag = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    clean_display = re.sub(r"[\x00-\x1f\x7f]+", "", (display_name or "").strip())[:60] or f"O365Mgr-{tag}"
+
+    creds, org_name = get_org_credentials(org_id)
+    app_obj, _claims, _role_set = await _fetch_entra_application_for_org(creds)
+    app_object_id = str(app_obj["id"]).strip()
+    safe_app_obj_id = encode_graph_ref(app_object_id, "Application Object ID")
+    now = datetime.now(timezone.utc)
+
+    issued_key_id: str = ""
+    issued_hint: Optional[str] = None
+    issued_secret_text: Optional[str] = None
+    issued_cert_bundle: Optional[Dict[str, Any]] = None
+    effective_end_dt: Optional[datetime] = None
+    policy_fallback_applied = False
+    policy_rejection_detail: Optional[str] = None
+
+    if cred_mode == "secret":
+        last_exc: Optional[Exception] = None
+        for idx, cand_dt in enumerate(candidates):
+            try:
+                add_resp = await graph_client.request(
+                    creds,
+                    "POST",
+                    f"/applications/{safe_app_obj_id}/addPassword",
+                    json_body={
+                        "passwordCredential": {
+                            "displayName": clean_display,
+                            "endDateTime": to_utc_iso(cand_dt),
+                        }
+                    },
+                )
+                if not isinstance(add_resp, dict) or not add_resp.get("secretText"):
+                    raise ValueError("Microsoft Graph addPassword 未返回有效的 secretText")
+                issued_secret_text = str(add_resp["secretText"])
+                issued_key_id = str(add_resp.get("keyId") or "")
+                issued_hint = str(add_resp.get("hint") or "")
+                effective_end_dt = _parse_iso_dt(add_resp.get("endDateTime")) or cand_dt
+                if idx > 0:
+                    policy_fallback_applied = True
+                break
+            except GraphAPIError as exc:
+                if exc.status_code == 403:
+                    raise PermissionError(
+                        "当前应用缺少自管写入权限 (HTTP 403)：请运行最新本地初始化脚本，或在 Entra ID 中为该应用授予 "
+                        "Application.ReadWrite.OwnedBy 应用权限并将该企业应用添加为自身应用注册的 Owner（所有者）。"
+                    ) from exc
+                last_exc = exc
+                if exc.status_code == 400 and idx < len(candidates) - 1:
+                    if policy_rejection_detail is None:
+                        policy_rejection_detail = exc.message
+                    continue
+                raise ValueError(f"签发客户端密钥被 Entra 拒绝：{exc.message}") from exc
+        if not issued_secret_text or effective_end_dt is None:
+            raise ValueError(f"签发客户端密钥失败：{last_exc}")
+
+        if prune_expired:
+            for pc in app_obj.get("passwordCredentials") or []:
+                if not isinstance(pc, dict):
+                    continue
+                old_kid = str(pc.get("keyId") or "").strip()
+                old_end = _parse_iso_dt(pc.get("endDateTime"))
+                if old_kid and old_kid != issued_key_id and old_end is not None and old_end < now:
+                    try:
+                        await graph_client.request(
+                            creds,
+                            "POST",
+                            f"/applications/{safe_app_obj_id}/removePassword",
+                            json_body={"keyId": old_kid},
+                        )
+                    except Exception:
+                        pass
+    else:
+        existing_kcs = [kc for kc in (app_obj.get("keyCredentials") or []) if isinstance(kc, dict)]
+        if prune_expired:
+            kept_kcs = [
+                kc for kc in existing_kcs if (_parse_iso_dt(kc.get("endDateTime")) or datetime.max.replace(tzinfo=timezone.utc)) >= now
+            ]
+        else:
+            kept_kcs = existing_kcs
+
+        last_exc = None
+        for idx, cand_dt in enumerate(candidates):
+            bundle = generate_self_signed_certificate(
+                common_name=f"O365Mgr-{org_name}"[:60],
+                expires_at=cand_dt,
+            )
+            key_b64 = re.sub(r"-----.*?-----|\s+", "", bundle["cert_pem"])
+            new_kc = {
+                "type": "AsymmetricX509Cert",
+                "usage": "Verify",
+                "displayName": clean_display,
+                "key": key_b64,
+            }
+            try:
+                await graph_client.request(
+                    creds,
+                    "PATCH",
+                    f"/applications/{safe_app_obj_id}",
+                    json_body={"keyCredentials": kept_kcs + [new_kc]},
+                )
+                issued_cert_bundle = bundle
+                effective_end_dt = bundle["expires_at"]
+                issued_key_id = bundle["thumbprint"]
+                if idx > 0:
+                    policy_fallback_applied = True
+                break
+            except GraphAPIError as exc:
+                if exc.status_code == 403:
+                    raise PermissionError(
+                        "当前应用缺少自管写入权限 (HTTP 403)：请运行最新本地初始化脚本，或在 Entra ID 中为该应用授予 "
+                        "Application.ReadWrite.OwnedBy 应用权限并将该企业应用添加为自身应用注册的 Owner（所有者）。"
+                    ) from exc
+                last_exc = exc
+                if exc.status_code == 400 and idx < len(candidates) - 1:
+                    if policy_rejection_detail is None:
+                        policy_rejection_detail = exc.message
+                    continue
+                raise ValueError(f"上传长效 X.509 证书被 Entra 拒绝：{exc.message}") from exc
+        if not issued_cert_bundle or effective_end_dt is None:
+            raise ValueError(f"签发并上传 X.509 证书失败：{last_exc}")
+
+    # Verify newly issued credential against Entra STS token endpoint (tolerant of brief replication delay)
+    token_verified = False
+    probe_id = f"probe:{uuid.uuid4()}"
+    probe_creds = GraphCredentials(
+        org_id=probe_id,
+        cloud_env=creds.cloud_env,
+        tenant_id=creds.tenant_id,
+        client_id=creds.client_id,
+        client_secret=issued_secret_text or "",
+        auth_type=cred_mode,
+        cert_pem=issued_cert_bundle["cert_pem"] if issued_cert_bundle else None,
+        cert_private_key=issued_cert_bundle["private_key_pem"] if issued_cert_bundle else None,
+        cert_thumbprint=issued_cert_bundle["thumbprint"] if issued_cert_bundle else None,
+    )
+    try:
+        for attempt in range(3):
+            try:
+                tok = await graph_client.get_access_token(probe_creds, force_refresh=True)
+                if tok:
+                    token_verified = True
+                    break
+            except Exception:
+                if attempt < 2:
+                    await asyncio.sleep(0.8)
+    finally:
+        graph_client.invalidate_org_token(probe_id)
+
+    org_serialized: Optional[Dict[str, Any]] = None
+    if auto_apply:
+        with db_session() as db:
+            warn_days = get_secret_warning_days(db)
+            org = db.get(Organization, org_id)
+            if not org:
+                raise ValueError("未找到指定组织")
+            if cred_mode == "secret" and issued_secret_text:
+                org.auth_type = "secret"
+                org.client_secret_enc = cipher.encrypt(issued_secret_text)
+            elif cred_mode == "certificate" and issued_cert_bundle:
+                org.auth_type = "certificate"
+                org.cert_pem = issued_cert_bundle["cert_pem"]
+                org.cert_private_key_enc = cipher.encrypt(issued_cert_bundle["private_key_pem"])
+                org.cert_thumbprint = issued_cert_bundle["thumbprint"]
+            org.secret_expires_at = effective_end_dt
+            org.updated_at = utcnow()
+            if token_verified:
+                org.api_status = "ok"
+                org.api_last_error = None
+                org.api_checked_at = utcnow()
+            db.flush()
+            org_serialized = serialize_org(org, secret_warn_days=warn_days)
+        graph_client.invalidate_org_token(org_id)
+        invalidate_org_cache(org_id)
+
+    refreshed = await list_org_app_credentials(org_id)
+    return {
+        "ok": True,
+        "credential_type": cred_mode,
+        "display_name": clean_display,
+        "key_id": issued_key_id,
+        "hint": issued_hint,
+        "cert_thumbprint": issued_cert_bundle["thumbprint"] if issued_cert_bundle else None,
+        "requested_end_date_time": to_utc_iso(requested_end_dt),
+        "effective_end_date_time": to_utc_iso(effective_end_dt),
+        "policy_fallback_applied": policy_fallback_applied,
+        "policy_rejection_detail": policy_rejection_detail,
+        "token_verified": token_verified,
+        "auto_applied": auto_apply,
+        "secret_text_once": issued_secret_text if (cred_mode == "secret" and include_secret_once) else None,
+        "organization": org_serialized,
+        "inventory": refreshed,
+    }
+
+
+async def delete_org_app_credential(
+    org_id: str,
+    credential_type: str,
+    key_id: str,
+) -> Dict[str, Any]:
+    """Safely remove an unused or expired passwordCredential / keyCredential from Entra ID."""
+    cred_mode = (credential_type or "").strip().lower()
+    clean_kid = (key_id or "").strip()
+    if cred_mode not in ("secret", "certificate") or not clean_kid:
+        raise ValueError("请指定有效的凭证类型与 key_id")
+
+    creds, _org_name = get_org_credentials(org_id)
+    app_obj, _claims, _role_set = await _fetch_entra_application_for_org(creds)
+    app_object_id = str(app_obj["id"]).strip()
+    safe_app_obj_id = encode_graph_ref(app_object_id, "Application Object ID")
+    now = datetime.now(timezone.utc)
+
+    if cred_mode == "secret":
+        pcs = [pc for pc in (app_obj.get("passwordCredentials") or []) if isinstance(pc, dict)]
+        target = next((pc for pc in pcs if str(pc.get("keyId") or "").strip().lower() == clean_kid.lower()), None)
+        if not target:
+            raise LookupError("未在云端找到指定 keyId 的客户端密钥")
+        active_remaining = [
+            pc
+            for pc in pcs
+            if str(pc.get("keyId") or "").strip().lower() != clean_kid.lower()
+            and ((_parse_iso_dt(pc.get("endDateTime")) or now) > now)
+        ]
+        if creds.auth_type == "secret" and not active_remaining:
+            raise ValueError("安全保护：不能删除当前面板唯一有效的客户端密钥，请先签发并切换至新密钥或 X.509 证书后再移除旧密钥")
+        target_end = _parse_iso_dt(target.get("endDateTime"))
+        target_hint = str(target.get("hint") or "")
+        if (
+            creds.auth_type == "secret"
+            and (target_end is None or target_end > now)
+            and target_hint
+            and creds.client_secret.startswith(target_hint)
+        ):
+            other_matching = [
+                pc
+                for pc in active_remaining
+                if str(pc.get("hint") or "") and creds.client_secret.startswith(str(pc.get("hint") or ""))
+            ]
+            if not other_matching:
+                raise ValueError("安全保护：该密钥前缀与当前面板正在使用的活跃密钥匹配，请先签发并切换至新凭证后再移除旧密钥")
+        try:
+            await graph_client.request(
+                creds,
+                "POST",
+                f"/applications/{safe_app_obj_id}/removePassword",
+                json_body={"keyId": target.get("keyId")},
+            )
+        except GraphAPIError as exc:
+            if exc.status_code == 403:
+                raise PermissionError("当前应用缺少移除云端密钥权限 (HTTP 403)") from exc
+            raise ValueError(f"移除客户端密钥失败：{exc.message}") from exc
+    else:
+        kcs = [kc for kc in (app_obj.get("keyCredentials") or []) if isinstance(kc, dict)]
+        target = next((kc for kc in kcs if str(kc.get("keyId") or "").strip().lower() == clean_kid.lower()), None)
+        if not target:
+            raise LookupError("未在云端找到指定 keyId 的公钥证书")
+        target_thumb = _decode_thumbprint_from_b64(target.get("customKeyIdentifier"))
+        if creds.auth_type == "certificate" and creds.cert_thumbprint and target_thumb == creds.cert_thumbprint.upper():
+            raise ValueError("安全保护：不能删除当前面板正在使用的活跃 X.509 证书，请先签发并切换至新凭证后再移除旧证书")
+        remaining_kcs = [kc for kc in kcs if str(kc.get("keyId") or "").strip().lower() != clean_kid.lower()]
+        try:
+            await graph_client.request(
+                creds,
+                "PATCH",
+                f"/applications/{safe_app_obj_id}",
+                json_body={"keyCredentials": remaining_kcs},
+            )
+        except GraphAPIError as exc:
+            if exc.status_code == 403:
+                raise PermissionError("当前应用缺少更新云端证书权限 (HTTP 403)") from exc
+            raise ValueError(f"移除公钥证书失败：{exc.message}") from exc
+
+    return await list_org_app_credentials(org_id)
 
 
 async def check_all_organizations_permissions() -> Dict[str, Any]:

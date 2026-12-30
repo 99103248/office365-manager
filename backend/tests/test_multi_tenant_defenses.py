@@ -20,13 +20,13 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from app.core.security import cipher
 from app.db.database import db_session
 from app.db.models import Organization
-from app.services.graph_client import GraphClient, GraphCredentials, graph_client
+from app.services.graph_client import GraphAPIError, GraphClient, GraphCredentials, graph_client
 from app.services.task_engine import task_engine
 
 
-def _make_fake_jwt(roles: List[str]) -> str:
+def _make_fake_jwt(roles: List[str], oid: str = "sp-fake-oid-1") -> str:
     header = base64.urlsafe_b64encode(json.dumps({"alg": "none", "typ": "JWT"}).encode()).rstrip(b"=").decode()
-    payload = base64.urlsafe_b64encode(json.dumps({"roles": roles}).encode()).rstrip(b"=").decode()
+    payload = base64.urlsafe_b64encode(json.dumps({"roles": roles, "oid": oid}).encode()).rstrip(b"=").decode()
     return f"{header}.{payload}.sig"
 
 
@@ -817,5 +817,373 @@ def test_v2710_certificate_duplicate_tenant_and_active_licenses_in_least_privile
     assert bjson["with_active_licenses"] == 2
     assert bjson["results"][0]["active_core_licenses"][0]["sku_part_number"] == "DEVELOPERPACK_E5"
     assert bjson["results"][0]["active_core_licenses"][0]["available"] == 22
+
+
+def test_long_lived_2099_credential_inventory_issuance_policy_fallback_and_safe_delete(auth_client, create_sample_org, monkeypatch):
+    import base64
+    import hashlib
+    import re
+    from app.core.security import cipher
+    from app.db.database import db_session
+    from app.db.models import Organization
+
+    # 1. Generate 2099 and 2299 certificates directly via /api/orgs/generate-certificate
+    cert_2099 = auth_client.post("/api/orgs/generate-certificate", json={"lifetime_preset": "2099"})
+    assert cert_2099.status_code == 200, cert_2099.text
+    assert cert_2099.json()["expires_at"] == "2099-12-31T23:59:59Z"
+
+    cert_2299 = auth_client.post("/api/orgs/generate-certificate", json={"lifetime_preset": "2299"})
+    assert cert_2299.status_code == 200, cert_2299.text
+    assert cert_2299.json()["expires_at"] == "2299-12-31T23:59:59Z"
+
+    org = create_sample_org("Long Lived Entra Tenant")
+    org_id = org["id"]
+
+    # Mock cloud state for Entra Application
+    cloud_state = {
+        "enforce_2y_policy": False,
+        "password_creds": [
+            {
+                "keyId": "old-expired-sec",
+                "displayName": "ExpiredLegacy",
+                "hint": "old",
+                "startDateTime": "2023-01-01T00:00:00Z",
+                "endDateTime": "2024-01-01T00:00:00Z",
+            },
+            {
+                "keyId": "cur-active-sec",
+                "displayName": "InitialPortal24m",
+                "hint": "sup",
+                "startDateTime": "2026-01-01T00:00:00Z",
+                "endDateTime": "2028-01-01T00:00:00Z",
+            },
+        ],
+        "key_creds": [
+            {
+                "keyId": "old-expired-cert",
+                "displayName": "ExpiredCert",
+                "type": "AsymmetricX509Cert",
+                "customKeyIdentifier": base64.b64encode(bytes.fromhex("11" * 20)).decode("ascii"),
+                "startDateTime": "2023-01-01T00:00:00Z",
+                "endDateTime": "2024-01-01T00:00:00Z",
+            }
+        ],
+    }
+
+    owned_by_jwt = _make_fake_jwt(
+        [
+            "User.ReadWrite.All",
+            "User.DeleteRestore.All",
+            "Directory.Read.All",
+            "RoleManagement.Read.Directory",
+            "Organization.Read.All",
+            "Domain.Read.All",
+            "Application.ReadWrite.OwnedBy",
+        ],
+        oid="sp-self-owner-oid",
+    )
+
+    async def fake_get_token(creds, force_refresh=False):
+        return owned_by_jwt
+
+    async def fake_req(creds, method, endpoint, params=None, json_body=None, **kwargs):
+        if endpoint == "/subscribedSkus":
+            return {"value": []}
+        if endpoint == "/applications" and method == "GET":
+            return {
+                "value": [
+                    {
+                        "id": "app-obj-long-1",
+                        "appId": org["client_id"],
+                        "displayName": "Office365-Manager-Agent",
+                        "passwordCredentials": list(cloud_state["password_creds"]),
+                        "keyCredentials": list(cloud_state["key_creds"]),
+                    }
+                ]
+            }
+        if endpoint == "/applications/app-obj-long-1/owners" and method == "GET":
+            return {"value": [{"id": "sp-self-owner-oid", "appId": org["client_id"]}]}
+        if endpoint == "/applications/app-obj-long-1/addPassword" and method == "POST":
+            pc = (json_body or {}).get("passwordCredential") or {}
+            end_str = pc.get("endDateTime") or ""
+            if cloud_state["enforce_2y_policy"] and end_str > "2029-06-01T00:00:00Z":
+                raise GraphAPIError("Credential lifetime exceeds defaultAppManagementPolicy maxLifetime P730D", status_code=400)
+            new_kid = f"sec-{len(cloud_state['password_creds']) + 1}"
+            sec_val = f" graph2099Secret#{len(cloud_state['password_creds']) + 1}".strip()
+            entry = {
+                "keyId": new_kid,
+                "displayName": pc.get("displayName") or "O365Mgr",
+                "hint": sec_val[:3],
+                "startDateTime": "2026-12-30T00:00:00Z",
+                "endDateTime": end_str,
+                "secretText": sec_val,
+            }
+            stored = dict(entry)
+            stored.pop("secretText", None)
+            cloud_state["password_creds"].append(stored)
+            return entry
+        if endpoint == "/applications/app-obj-long-1/removePassword" and method == "POST":
+            kid = (json_body or {}).get("keyId")
+            cloud_state["password_creds"] = [p for p in cloud_state["password_creds"] if p["keyId"] != kid]
+            return {}
+        if endpoint == "/applications/app-obj-long-1" and method == "PATCH":
+            if "keyCredentials" in (json_body or {}):
+                incoming = json_body["keyCredentials"]
+                normalized = []
+                for idx, kc in enumerate(incoming):
+                    if "key" in kc and "customKeyIdentifier" not in kc:
+                        # Check cert expiry via cryptography
+                        from cryptography import x509 as cx509
+
+                        der = base64.b64decode(kc["key"])
+                        parsed_cert = cx509.load_der_x509_certificate(der)
+                        exp_iso = parsed_cert.not_valid_after_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+                        if cloud_state["enforce_2y_policy"] and exp_iso > "2029-06-01T00:00:00Z":
+                            raise GraphAPIError("Asymmetric key lifetime exceeds tenant policy", status_code=400)
+                        sha1_b64 = base64.b64encode(hashlib.sha1(der).digest()).decode("ascii")
+                        normalized.append(
+                            {
+                                "keyId": f"cert-kid-{idx + 1}",
+                                "displayName": kc.get("displayName") or "Cert",
+                                "type": "AsymmetricX509Cert",
+                                "customKeyIdentifier": sha1_b64,
+                                "startDateTime": "2026-12-30T00:00:00Z",
+                                "endDateTime": exp_iso,
+                            }
+                        )
+                    else:
+                        normalized.append(kc)
+                cloud_state["key_creds"] = normalized
+            return {}
+        return {"value": []}
+
+    async def fake_pages(creds, endpoint, params=None, **kwargs):
+        if endpoint == "/roleManagement/directory/roleAssignments":
+            return [{"roleDefinition": {"displayName": "User Administrator"}}]
+        return []
+
+    monkeypatch.setattr(graph_client, "get_access_token", fake_get_token)
+    monkeypatch.setattr(graph_client, "request", fake_req)
+    monkeypatch.setattr(graph_client, "get_all_pages", fake_pages)
+
+    # 2. Application.ReadWrite.OwnedBy must stay in "least_privilege" while enabling can_manage_own_credentials
+    perm_res = auth_client.post(f"/api/orgs/{org_id}/check-permissions")
+    assert perm_res.status_code == 200
+    assert perm_res.json()["privilege_mode"] == "least_privilege"
+    assert perm_res.json()["can_manage_own_credentials"] is True
+
+    # 3. Inspect cloud credentials inventory
+    inv_res = auth_client.get(f"/api/orgs/{org_id}/app-credentials")
+    assert inv_res.status_code == 200, inv_res.text
+    inv = inv_res.json()
+    assert inv["can_manage_credentials"] is True
+    assert inv["write_permission_mode"] == "owned_by"
+    assert len(inv["secrets"]) == 2
+    # Active panel secret ("super-secret-value-xyz" starts with "sup") is badged active and protected from accidental delete
+    active_sec = next(s for s in inv["secrets"] if s["key_id"] == "cur-active-sec")
+    assert active_sec["is_active_in_panel"] is True
+    del_active_sec = auth_client.delete(f"/api/orgs/{org_id}/app-credentials/secret/cur-active-sec")
+    assert del_active_sec.status_code == 400
+    assert "安全保护" in del_active_sec.json()["detail"]
+
+    # 4. Issue 2099-12-31T23:59:59Z secret via addPassword without plaintext reveal + prune expired
+    issue_2099 = auth_client.post(
+        f"/api/orgs/{org_id}/app-credentials/issue",
+        json={
+            "credential_type": "secret",
+            "lifetime_preset": "2099",
+            "display_name": "LongLived2099",
+            "auto_apply": True,
+            "prune_expired": True,
+            "reveal_secret_once": False,
+        },
+    )
+    assert issue_2099.status_code == 200, issue_2099.text
+    ijson = issue_2099.json()
+    assert ijson["effective_end_date_time"] == "2099-12-31T23:59:59Z"
+    assert ijson["policy_fallback_applied"] is False
+    assert ijson["token_verified"] is True
+    assert ijson["secret_text_once"] is None
+    assert all(s["key_id"] != "old-expired-sec" for s in ijson["inventory"]["secrets"])
+    with db_session() as db:
+        row = db.get(Organization, org_id)
+        assert cipher.decrypt(row.client_secret_enc) == "graph2099Secret#3"
+
+    # Now old "cur-active-sec" is no longer active in panel and CAN be safely removed!
+    del_old_sec = auth_client.delete(f"/api/orgs/{org_id}/app-credentials/secret/cur-active-sec")
+    assert del_old_sec.status_code == 200
+
+    # 5. Password gating on reveal_secret_once=True + appManagementPolicy automatic fallback to 729d
+    cloud_state["enforce_2y_policy"] = True
+    bad_pw = auth_client.post(
+        f"/api/orgs/{org_id}/app-credentials/issue",
+        json={
+            "credential_type": "secret",
+            "lifetime_preset": "2099",
+            "reveal_secret_once": True,
+            "password": "wrong-password",
+        },
+    )
+    assert bad_pw.status_code == 400
+
+    fb_res = auth_client.post(
+        f"/api/orgs/{org_id}/app-credentials/issue",
+        json={
+            "credential_type": "secret",
+            "lifetime_preset": "2099",
+            "auto_fallback_policy": True,
+            "reveal_secret_once": True,
+            "password": "Test-Workspace#18",
+        },
+    )
+    assert fb_res.status_code == 200, fb_res.text
+    fb_json = fb_res.json()
+    assert fb_json["policy_fallback_applied"] is True
+    assert fb_json["effective_end_date_time"].startswith("2028-")
+    assert fb_json["secret_text_once"].startswith("graph2099Secret#")
+
+    # 6. Issue 2099 X.509 Certificate and hot-switch panel from secret -> certificate + protect active cert from delete
+    cloud_state["enforce_2y_policy"] = False
+    cert_rot = auth_client.post(
+        f"/api/orgs/{org_id}/app-credentials/issue",
+        json={
+            "credential_type": "certificate",
+            "lifetime_preset": "2099",
+            "auto_apply": True,
+            "prune_expired": True,
+        },
+    )
+    assert cert_rot.status_code == 200, cert_rot.text
+    cjson = cert_rot.json()
+    assert cjson["credential_type"] == "certificate"
+    assert cjson["effective_end_date_time"] == "2099-12-31T23:59:59Z"
+    assert cjson["organization"]["auth_type"] == "certificate"
+    active_cert_kid = next(c["key_id"] for c in cjson["inventory"]["certificates"] if c["is_active_in_panel"])
+    del_active_cert = auth_client.delete(f"/api/orgs/{org_id}/app-credentials/certificate/{active_cert_kid}")
+    assert del_active_cert.status_code == 400
+    assert "安全保护" in del_active_cert.json()["detail"]
+
+
+def test_bootstrap_sh_owned_by_and_2099_secret_mode(tmp_path, auth_client):
+    import json
+    import os
+    import subprocess
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    script_path = repo_root / "scripts" / "bootstrap-multi-orgs.sh"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    state_file = tmp_path / "owned_by_state.json"
+    state_file.write_text(json.dumps({"app_posts": [], "pw_posts": [], "owner_posts": [], "grants": []}), encoding="utf-8")
+
+    fake_az = fake_bin / "az"
+    fake_az.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+state_path = Path({str(state_file)!r})
+state = json.loads(state_path.read_text(encoding="utf-8"))
+args = sys.argv[1:]
+
+if args[:2] == ["rest", "--resource"] or (args and args[0] == "rest"):
+    method = args[args.index("--method") + 1].upper()
+    url = args[args.index("--url") + 1]
+    body = None
+    if "--body" in args:
+        b_arg = args[args.index("--body") + 1]
+        body = json.loads(Path(b_arg[1:]).read_text(encoding="utf-8") if b_arg.startswith("@") else b_arg)
+
+    if "/organization" in url:
+        print(json.dumps({{"value": [{{"id": "abababab-abab-abab-abab-abababababab", "displayName": "LongLived Org", "verifiedDomains": [{{"name": "longlived.onmicrosoft.com", "isDefault": True}}]}}]}}))
+        sys.exit(0)
+    if "/servicePrincipals" in url and "00000003-0000-0000-c000-000000000000" in url:
+        roles = [
+            {{"id": f"role-{{i}}", "value": name, "allowedMemberTypes": ["Application"]}}
+            for i, name in enumerate([
+                "User.ReadWrite.All",
+                "User.DeleteRestore.All",
+                "Directory.Read.All",
+                "RoleManagement.Read.Directory",
+                "Organization.Read.All",
+                "Domain.Read.All",
+                "Application.ReadWrite.OwnedBy",
+            ], start=1)
+        ]
+        print(json.dumps({{"value": [{{"id": "gsp-1", "appId": "00000003-0000-0000-c000-000000000000", "appRoles": roles}}]}}))
+        sys.exit(0)
+    if "/applications?" in url and method == "GET":
+        print(json.dumps({{"value": []}}))
+        sys.exit(0)
+    if url.endswith("/applications") and method == "POST":
+        state["app_posts"].append(body)
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        print(json.dumps({{"id": "app-obj-owned-1", "appId": "cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd"}}))
+        sys.exit(0)
+    if url.endswith("/addPassword") and method == "POST":
+        state["pw_posts"].append(body)
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        end_dt = body["passwordCredential"]["endDateTime"]
+        print(json.dumps({{"keyId": "pw-1", "secretText": "bootstrap-2099-secret-val", "endDateTime": end_dt}}))
+        sys.exit(0)
+    if "/owners/$ref" in url and method == "POST":
+        state["owner_posts"].append(body)
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        sys.exit(0)
+    if url.endswith("/servicePrincipals") and method == "POST":
+        print(json.dumps({{"id": "sp-owned-1"}}))
+        sys.exit(0)
+    if "/servicePrincipals?" in url and method == "GET":
+        print(json.dumps({{"value": []}}))
+        sys.exit(0)
+    if "/appRoleAssignments" in url and method == "GET":
+        print(json.dumps({{"value": []}}))
+        sys.exit(0)
+    if "/appRoleAssignments" in url and method == "POST":
+        state["grants"].append(body["appRoleId"])
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        print(json.dumps({{"id": "g-ok"}}))
+        sys.exit(0)
+    if "/roleDefinitions" in url:
+        print(json.dumps({{"value": [{{"id": "ua-id", "displayName": "User Administrator"}}]}}))
+        sys.exit(0)
+    if "/roleAssignments" in url:
+        print(json.dumps({{"value": []}} if method == "GET" else {{"id": "ra-ok"}}))
+        sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_az.chmod(0o755)
+
+    out_json = tmp_path / "secret_2099.json"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["O365_BOOTSTRAP_AUTH_MODE"] = "az"
+
+    proc = subprocess.run(
+        [str(script_path), "--output", str(out_json), "--auth-type", "secret", "--end-date", "2099-12-31"],
+        input="1\n\n2099 Secret Mode\nq\n",
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    assert "客户端密钥已签发 (到期: 2099-12-31T23:59:59Z)" in proc.stdout
+    assert "已绑定服务主体为应用自身 Owner" in proc.stdout
+
+    st = json.loads(state_file.read_text(encoding="utf-8"))
+    assert len(st["grants"]) == 7  # 6 required + Application.ReadWrite.OwnedBy
+    assert st["pw_posts"][0]["passwordCredential"]["endDateTime"] == "2099-12-31T23:59:59Z"
+    assert st["owner_posts"][0]["@odata.id"].endswith("/directoryObjects/sp-owned-1")
+
+    imp = auth_client.post(
+        "/api/orgs/import",
+        files={"file": ("secret_2099.json", out_json.read_bytes(), "application/json")},
+    )
+    assert imp.status_code == 200
+    assert imp.json() == {"added": 1, "errors": []}
+
 
 

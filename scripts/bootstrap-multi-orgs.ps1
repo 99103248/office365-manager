@@ -16,7 +16,13 @@
     导出的面板批量导入 JSON 文件路径（默认：.\o365_orgs_import.json）
 
 .PARAMETER CertDays
-    自签名 X.509 证书有效天数（1 ~ 1825，默认：365）
+    凭证有效天数（1 ~ 110000，默认：365；若指定 -EndDate 则以 -EndDate 为准）
+
+.PARAMETER EndDate
+    可选自定义到期日期（例如 2099-12-31 或 2099-12-31T23:59:59Z；遇租户 appManagementPolicy 限制自动降级）
+
+.PARAMETER AuthType
+    应用凭证方式：certificate（默认推荐，RSA-2048 X.509 证书）或 secret（Graph addPassword 长效客户端密钥）
 
 .PARAMETER AppName
     在各租户 Microsoft Entra ID 中创建的应用注册名称（默认：Office365-Manager-Agent）
@@ -26,14 +32,18 @@
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap-multi-orgs.ps1
-    powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap-multi-orgs.ps1 -OutputFile .\my_orgs.json -CertDays 730
+    powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap-multi-orgs.ps1 -EndDate 2099-12-31
+    powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap-multi-orgs.ps1 -AuthType secret -EndDate 2099-12-31
 #>
 
 [CmdletBinding()]
 param(
     [string]$OutputFile = ".\o365_orgs_import.json",
-    [ValidateRange(1, 1825)]
+    [ValidateRange(1, 110000)]
     [int]$CertDays = 365,
+    [string]$EndDate = "",
+    [ValidateSet("certificate", "secret")]
+    [string]$AuthType = "certificate",
     [string]$AppName = "Office365-Manager-Agent",
     [ValidateSet("global", "china")]
     [string]$DefaultCloud = "global"
@@ -50,6 +60,52 @@ Add-Type -AssemblyName System.Net.Http
 $GraphCliClientId = "14d82eec-204b-4c2f-b7e8-296a70dab67e"
 $GlobalAdminTemplateId = "62e90394-69f5-4237-9190-012177145e10"
 $PrivRoleAdminTemplateId = "e8611ab8-c189-46e8-94e1-60213ab1f814"
+
+function Resolve-TargetEndDateUtc {
+    param([int]$Days, [string]$CustomEnd)
+    $nowUtc = [DateTimeOffset]::UtcNow
+    if (-not [string]::IsNullOrWhiteSpace($CustomEnd)) {
+        $raw = $CustomEnd.Trim()
+        if ($raw -match '^\d{4}-\d{2}-\d{2}$') {
+            $raw = "${raw}T23:59:59Z"
+        }
+        $parsed = [DateTimeOffset]::MinValue
+        if (-not [DateTimeOffset]::TryParse($raw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) {
+            throw "无效的 -EndDate 日期格式: $CustomEnd (示例: 2099-12-31 或 2099-12-31T23:59:59Z)"
+        }
+        $utcTarget = $parsed.ToUniversalTime()
+        if ($utcTarget -le $nowUtc.AddHours(1)) {
+            throw "-EndDate 到期时间必须晚于当前时间"
+        }
+        if ($utcTarget.Year -gt 2299) {
+            throw "-EndDate 年份最高支持至 2299 年"
+        }
+        return $utcTarget
+    }
+    return $nowUtc.AddDays($Days)
+}
+
+function Get-PolicyFallbackDatesUtc {
+    param([DateTimeOffset]$RequestedUtc)
+    $list = New-Object System.Collections.Generic.List[DateTimeOffset]
+    $list.Add($RequestedUtc)
+    $nowUtc = [DateTimeOffset]::UtcNow
+    $ladder = @(
+        ([DateTimeOffset]::Parse("2099-12-31T23:59:59Z")),
+        $nowUtc.AddDays(3650),
+        $nowUtc.AddDays(1825),
+        $nowUtc.AddDays(1095),
+        $nowUtc.AddDays(729),
+        $nowUtc.AddDays(364),
+        $nowUtc.AddDays(179)
+    )
+    foreach ($cand in $ladder) {
+        if ($cand -gt $nowUtc.AddDays(1) -and $cand -lt $RequestedUtc.AddDays(-1)) {
+            $list.Add($cand)
+        }
+    }
+    return $list.ToArray()
+}
 
 function Write-Utf8NoBom {
     param([string]$Path, [string]$Content)
@@ -138,7 +194,7 @@ function Export-RsaPrivateKeyPemCompat {
 }
 
 function New-SelfSignedOrgCertBundle {
-    param([string]$CommonName, [int]$ValidityDays)
+    param([string]$CommonName, [DateTimeOffset]$NotAfterUtc)
     $safeCn = ($CommonName -replace '[^A-Za-z0-9._-]', '')
     if ([string]::IsNullOrWhiteSpace($safeCn)) { $safeCn = "Office365-Manager" }
     if ($safeCn.Length -gt 60) { $safeCn = $safeCn.Substring(0, 60) }
@@ -166,7 +222,7 @@ function New-SelfSignedOrgCertBundle {
         )
 
         $notBefore = [DateTimeOffset]::UtcNow.AddMinutes(-5)
-        $notAfter = [DateTimeOffset]::UtcNow.AddDays($ValidityDays)
+        $notAfter = $NotAfterUtc.ToUniversalTime()
         $cert = $req.CreateSelfSigned($notBefore, $notAfter)
         try {
             $derBytes = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
@@ -577,13 +633,12 @@ try {
             $finalOrgName = if ([string]::IsNullOrWhiteSpace($customName)) { $suggestedName } else { $customName.Trim() }
             $orgNotes = (Read-Host "备注信息 (可选，如 E5开发版/教育版A1，直接回车跳过)").Trim()
 
-            # 1. 本地生成全新独立 RSA-2048 X.509 自签名证书
-            Write-Host "⏳ [1/5] 正在本地生成独立 RSA-2048 X.509 证书密钥对..."
+            $requestedEndUtc = Resolve-TargetEndDateUtc -Days $CertDays -CustomEnd $EndDate
+            $candidateDates = Get-PolicyFallbackDatesUtc -RequestedUtc $requestedEndUtc
             $cnSeed = if ($defaultDomain) { "O365Mgr-$defaultDomain" } else { "O365Mgr-$tenantId" }
-            $certBundle = New-SelfSignedOrgCertBundle -CommonName $cnSeed -ValidityDays $CertDays
 
-            # 2. 查询租户内 Microsoft Graph 服务主体及 6 项最小权限 ID
-            Write-Host "⏳ [2/5] 正在解析 Microsoft Graph 6 项最小应用程序权限 ID..."
+            # 1. 查询租户内 Microsoft Graph 服务主体及最小权限 ID（含 OwnedBy 自管权限）
+            Write-Host "⏳ [1/5] 正在解析 Microsoft Graph 最小应用程序权限与 OwnedBy 自管权限 ID..."
             $gspResp = Invoke-AzGraphRest -Method "GET" -Url "$graphBase/servicePrincipals?`$filter=appId%20eq%20'$GraphAppId'&`$select=id,appId,appRoles"
             if (-not $gspResp.value -or $gspResp.value.Count -eq 0) {
                 throw "未能在当前租户找到 Microsoft Graph 服务主体"
@@ -597,29 +652,24 @@ try {
                     $roleIdMap[[string]$ar.value] = [string]$ar.id
                 }
             }
-            $resourceAccessList = @()
+            $effectivePerms = @()
             foreach ($perm in $RequiredPerms) {
                 if (-not $roleIdMap.ContainsKey($perm)) {
                     throw "当前云环境缺少 Graph 应用权限定义: $perm"
                 }
+                $effectivePerms += $perm
+            }
+            $hasOwnedByDef = $roleIdMap.ContainsKey("Application.ReadWrite.OwnedBy")
+            if ($hasOwnedByDef) {
+                $effectivePerms += "Application.ReadWrite.OwnedBy"
+            }
+
+            $resourceAccessList = @()
+            foreach ($perm in $effectivePerms) {
                 $resourceAccessList += @{
                     id   = $roleIdMap[$perm]
                     type = "Role"
                 }
-            }
-
-            # 3. 创建或更新应用注册并绑定 X.509 公钥证书
-            Write-Host "⏳ [3/5] 正在配置应用注册「$AppName」并上传 X.509 公钥证书 (指纹: $($certBundle.Thumbprint))..."
-            $escapedAppName = [Uri]::EscapeDataString(($AppName -replace "'", "''"))
-            $existingApps = Invoke-AzGraphRest -Method "GET" -Url "$graphBase/applications?`$filter=displayName%20eq%20'$escapedAppName'&`$select=id,appId,displayName,keyCredentials"
-
-            $nowIso = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-            $tagIso = [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss")
-            $newKeyCred = @{
-                type        = "AsymmetricX509Cert"
-                usage       = "Verify"
-                displayName = "O365Mgr-$tagIso"
-                key         = $certBundle.KeyBase64
             }
             $reqResAccess = @(
                 @{
@@ -628,13 +678,22 @@ try {
                 }
             )
 
+            # 2. 创建或更新应用注册
+            Write-Host "⏳ [2/5] 正在配置应用注册「$AppName」..."
+            $escapedAppName = [Uri]::EscapeDataString(($AppName -replace "'", "''"))
+            $existingApps = Invoke-AzGraphRest -Method "GET" -Url "$graphBase/applications?`$filter=displayName%20eq%20'$escapedAppName'&`$select=id,appId,displayName,keyCredentials"
+
+            $nowIso = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $tagIso = [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss")
             $appPayloadPath = Join-Path $script:activeTmpDir "app_payload.json"
+            $appObjId = ""
             $clientId = ""
+            $keptCreds = @()
+
             if ($existingApps.value -and $existingApps.value.Count -gt 0) {
                 $appObj = $existingApps.value[0]
                 $appObjId = [string]$appObj.id
                 $clientId = [string]$appObj.appId
-                $keptCreds = @()
                 if ($appObj.keyCredentials) {
                     foreach ($kc in $appObj.keyCredentials) {
                         $normEnd = Format-GraphIsoDate -Value $kc.endDateTime
@@ -644,36 +703,125 @@ try {
                         }
                     }
                 }
-                $patchObj = @{
+                $basePatch = @{
                     signInAudience         = "AzureADMyOrg"
                     requiredResourceAccess = $reqResAccess
-                    keyCredentials         = ($keptCreds + @($newKeyCred))
                 }
-                Write-Utf8NoBom -Path $appPayloadPath -Content ($patchObj | ConvertTo-Json -Depth 10 -Compress)
-                try {
-                    Invoke-AzGraphRest -Method "PATCH" -Url "$graphBase/applications/$appObjId" -BodyFile $appPayloadPath | Out-Null
-                }
-                catch {
-                    # 若保留历史证书元数据触发 Graph 时间戳精度或配额校验，安全回退为仅绑定本次全新证书
-                    $patchObj.keyCredentials = @($newKeyCred)
-                    Write-Utf8NoBom -Path $appPayloadPath -Content ($patchObj | ConvertTo-Json -Depth 10 -Compress)
-                    Invoke-AzGraphRest -Method "PATCH" -Url "$graphBase/applications/$appObjId" -BodyFile $appPayloadPath | Out-Null
-                }
+                Write-Utf8NoBom -Path $appPayloadPath -Content ($basePatch | ConvertTo-Json -Depth 10 -Compress)
+                Invoke-AzGraphRest -Method "PATCH" -Url "$graphBase/applications/$appObjId" -BodyFile $appPayloadPath | Out-Null
             }
             else {
                 $createObj = @{
                     displayName            = $AppName
                     signInAudience         = "AzureADMyOrg"
                     requiredResourceAccess = $reqResAccess
-                    keyCredentials         = @($newKeyCred)
                 }
                 Write-Utf8NoBom -Path $appPayloadPath -Content ($createObj | ConvertTo-Json -Depth 10 -Compress)
                 $createdApp = Invoke-AzGraphRest -Method "POST" -Url "$graphBase/applications" -BodyFile $appPayloadPath
+                $appObjId = [string]$createdApp.id
                 $clientId = [string]$createdApp.appId
             }
 
-            # 4. 确保服务主体就绪并授予 6 项最小权限管理员同意
-            Write-Host "⏳ [4/5] 正在确保企业应用服务主体就绪并授予 6 项最小权限管理员同意..."
+            # 3. 签发长效 X.509 证书或 Graph addPassword 客户端密钥（支持 appManagementPolicy 自动降级回退）
+            $certBundle = $null
+            $issuedSecretText = ""
+            $effectiveExpiresIso = ""
+
+            if ($AuthType -eq "certificate") {
+                Write-Host "⏳ [3/5] 正在签发并上传独立 RSA-2048 X.509 证书 (目标到期: $($requestedEndUtc.UtcDateTime.ToString('yyyy-MM-dd')))..."
+                $certUploaded = $false
+                $lastCertErr = ""
+                for ($idx = 0; $idx -lt $candidateDates.Length; $idx++) {
+                    $candDt = $candidateDates[$idx]
+                    $tryBundle = New-SelfSignedOrgCertBundle -CommonName $cnSeed -NotAfterUtc $candDt
+                    $newKeyCred = @{
+                        type        = "AsymmetricX509Cert"
+                        usage       = "Verify"
+                        displayName = "O365Mgr-$tagIso"
+                        key         = $tryBundle.KeyBase64
+                    }
+                    $certPatch = @{ keyCredentials = ($keptCreds + @($newKeyCred)) }
+                    Write-Utf8NoBom -Path $appPayloadPath -Content ($certPatch | ConvertTo-Json -Depth 10 -Compress)
+                    try {
+                        Invoke-AzGraphRest -Method "PATCH" -Url "$graphBase/applications/$appObjId" -BodyFile $appPayloadPath | Out-Null
+                        $certBundle = $tryBundle
+                        $effectiveExpiresIso = $tryBundle.ExpiresAt
+                        $certUploaded = $true
+                        if ($idx -gt 0) {
+                            Write-Host "   ⚠️ 租户 appManagementPolicy 限制了超长有效期，已自动降级签发至: $effectiveExpiresIso" -ForegroundColor Yellow
+                        }
+                        break
+                    }
+                    catch {
+                        $errMsg = $_.Exception.Message
+                        $lastCertErr = $errMsg
+                        if ($keptCreds.Count -gt 0) {
+                            try {
+                                $onlyNewPatch = @{ keyCredentials = @($newKeyCred) }
+                                Write-Utf8NoBom -Path $appPayloadPath -Content ($onlyNewPatch | ConvertTo-Json -Depth 10 -Compress)
+                                Invoke-AzGraphRest -Method "PATCH" -Url "$graphBase/applications/$appObjId" -BodyFile $appPayloadPath | Out-Null
+                                $certBundle = $tryBundle
+                                $effectiveExpiresIso = $tryBundle.ExpiresAt
+                                $certUploaded = $true
+                                break
+                            }
+                            catch {
+                                $lastCertErr = $_.Exception.Message
+                            }
+                        }
+                        if ($lastCertErr -match "HTTP 400" -and $idx -lt ($candidateDates.Length - 1)) {
+                            continue
+                        }
+                        throw
+                    }
+                }
+                if (-not $certUploaded) {
+                    throw "上传 X.509 证书失败: $lastCertErr"
+                }
+                Write-Host "   ✓ X.509 公钥证书已绑定 (指纹: $($certBundle.Thumbprint), 到期: $effectiveExpiresIso)" -ForegroundColor Green
+            }
+            else {
+                Write-Host "⏳ [3/5] 正在通过 Graph addPassword 签发长效客户端密钥 (目标到期: $($requestedEndUtc.UtcDateTime.ToString('yyyy-MM-dd')))..."
+                $pwBodyPath = Join-Path $script:activeTmpDir "add_pw.json"
+                $lastPwErr = ""
+                for ($idx = 0; $idx -lt $candidateDates.Length; $idx++) {
+                    $candIso = $candidateDates[$idx].UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                    $pwObj = @{
+                        passwordCredential = @{
+                            displayName = "O365Mgr-$tagIso"
+                            endDateTime = $candIso
+                        }
+                    }
+                    Write-Utf8NoBom -Path $pwBodyPath -Content ($pwObj | ConvertTo-Json -Depth 6 -Compress)
+                    try {
+                        $pwResp = Invoke-AzGraphRest -Method "POST" -Url "$graphBase/applications/$appObjId/addPassword" -BodyFile $pwBodyPath
+                        if (-not $pwResp -or -not $pwResp.secretText) {
+                            throw "addPassword 未返回有效的 secretText"
+                        }
+                        $issuedSecretText = [string]$pwResp.secretText
+                        $normPwEnd = Format-GraphIsoDate -Value $pwResp.endDateTime
+                        $effectiveExpiresIso = if ($normPwEnd) { $normPwEnd } else { $candIso }
+                        if ($idx -gt 0) {
+                            Write-Host "   ⚠️ 租户 appManagementPolicy 限制了超长密钥有效期，已自动降级签发至: $effectiveExpiresIso" -ForegroundColor Yellow
+                        }
+                        break
+                    }
+                    catch {
+                        $lastPwErr = $_.Exception.Message
+                        if ($lastPwErr -match "HTTP 400" -and $idx -lt ($candidateDates.Length - 1)) {
+                            continue
+                        }
+                        throw
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($issuedSecretText)) {
+                    throw "签发客户端密钥失败: $lastPwErr"
+                }
+                Write-Host "   ✓ 客户端密钥已签发 (到期: $effectiveExpiresIso)" -ForegroundColor Green
+            }
+
+            # 4. 确保服务主体就绪、授予最小应用权限并绑定 OwnedBy 自管 Owner
+            Write-Host "⏳ [4/5] 正在确保企业应用服务主体就绪并授予最小权限与自管绑定..."
             $appSpId = ""
             $spCreateFile = Join-Path $script:activeTmpDir "sp_create.json"
             Write-Utf8NoBom -Path $spCreateFile -Content (@{ appId = $clientId } | ConvertTo-Json -Compress)
@@ -709,7 +857,7 @@ try {
             }
 
             $addedAnyPerm = $false
-            foreach ($perm in $RequiredPerms) {
+            foreach ($perm in $effectivePerms) {
                 $rid = $roleIdMap[$perm]
                 if ($grantedRoleIds.ContainsKey($rid)) { continue }
                 $grantFile = Join-Path $script:activeTmpDir "grant_$rid.json"
@@ -723,7 +871,7 @@ try {
                     try {
                         Invoke-AzGraphRest -Method "POST" -Url "$graphBase/servicePrincipals/$appSpId/appRoleAssignments" -BodyFile $grantFile | Out-Null
                         $addedAnyPerm = $true
-                        Write-Host "   ✓ 已授予最小应用权限: $perm" -ForegroundColor Green
+                        Write-Host "   ✓ 已授予应用权限: $perm" -ForegroundColor Green
                         break
                     }
                     catch {
@@ -736,7 +884,23 @@ try {
                 }
             }
             if (-not $addedAnyPerm) {
-                Write-Host "   ✓ 6 项最小应用权限此前均已就绪" -ForegroundColor Green
+                Write-Host "   ✓ 最小应用权限此前均已就绪" -ForegroundColor Green
+            }
+
+            if ($hasOwnedByDef -and (-not [string]::IsNullOrWhiteSpace($appObjId))) {
+                $ownerRefFile = Join-Path $script:activeTmpDir "owner_ref.json"
+                Write-Utf8NoBom -Path $ownerRefFile -Content (@{
+                    "@odata.id" = "$graphBase/directoryObjects/$appSpId"
+                } | ConvertTo-Json -Compress)
+                try {
+                    Invoke-AzGraphRest -Method "POST" -Url "$graphBase/applications/$appObjId/owners/`$ref" -BodyFile $ownerRefFile | Out-Null
+                    Write-Host "   ✓ 已绑定服务主体为应用自身 Owner（支持面板在线一键签发/轮换 2099 长效凭证）" -ForegroundColor Green
+                }
+                catch {
+                    if ($_.Exception.Message -match "already exist") {
+                        Write-Host "   ✓ 服务主体自身 Owner 绑定已存在" -ForegroundColor Green
+                    }
+                }
             }
 
             # 5. 分配 User Administrator 目录角色（不分配 Privileged Role Administrator）
@@ -823,13 +987,13 @@ try {
                 cloud_env         = $cloudEnv
                 client_id         = $clientId
                 tenant_id         = $tenantId
-                auth_type         = "certificate"
-                client_secret     = ""
-                cert_thumbprint   = $certBundle.Thumbprint
-                cert_pem          = $certBundle.CertPem
-                cert_private_key  = $certBundle.KeyPem
+                auth_type         = $AuthType
+                client_secret     = if ($AuthType -eq "secret") { $issuedSecretText } else { "" }
+                cert_thumbprint   = if ($certBundle) { $certBundle.Thumbprint } else { "" }
+                cert_pem          = if ($certBundle) { $certBundle.CertPem } else { "" }
+                cert_private_key  = if ($certBundle) { $certBundle.KeyPem } else { "" }
                 notes             = $orgNotes
-                secret_expires_at = $certBundle.ExpiresAt
+                secret_expires_at = $effectiveExpiresIso
             }
 
             $updatedList = New-Object System.Collections.Generic.List[object]

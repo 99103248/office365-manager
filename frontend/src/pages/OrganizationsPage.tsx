@@ -19,7 +19,13 @@ import {
 } from 'lucide-react'
 import { api, downloadFile } from '../api/client'
 import type { Organization, OrgPermissionCheckResult, TenantSummary } from '../api/types'
-import { OrgFormModal, OrgImportModal, OrgPermissionModal, OrgSummaryModal } from '../components/OrgModals'
+import {
+  OrgCredentialModal,
+  OrgFormModal,
+  OrgImportModal,
+  OrgPermissionModal,
+  OrgSummaryModal,
+} from '../components/OrgModals'
 import { OrgMark } from '../components/OrgMark'
 import { useToast } from '../components/Toast'
 import { useAuth } from '../context/AuthContext'
@@ -154,8 +160,9 @@ export function OrganizationsPage() {
   const [deletingOrg, setDeletingOrg] = useState<Organization | null>(null)
   const [deleting, setDeleting] = useState(false)
 
-  // Summary Modal
+  // Summary & Credential Modals
   const [summaryOrg, setSummaryOrg] = useState<Organization | null>(null)
+  const [credentialOrg, setCredentialOrg] = useState<Organization | null>(null)
 
   const openExportModal = (fmt: 'csv' | 'json') => {
     setExportFmt(fmt)
@@ -211,6 +218,7 @@ export function OrganizationsPage() {
   useEffect(() => {
     const qs = new URLSearchParams(location.search)
     const sumId = qs.get('summary')
+    const credId = qs.get('credentials')
     if (qs.has('add')) openAdd()
     if (qs.has('import')) setImportOpen(true)
     if (sumId) {
@@ -218,7 +226,12 @@ export function OrganizationsPage() {
       if (target) setSummaryOrg(target)
       else return
     }
-    if (qs.has('add') || qs.has('import') || sumId) navigate('/orgs', { replace: true })
+    if (credId) {
+      const target = orgs.find((o) => o.id === credId)
+      if (target) setCredentialOrg(target)
+      else return
+    }
+    if (qs.has('add') || qs.has('import') || sumId || credId) navigate('/orgs', { replace: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.search, orgs])
 
@@ -447,12 +460,21 @@ export function OrganizationsPage() {
                       {org.auth_type === 'certificate' && <Badge tone="primary">证书认证</Badge>}
                       <OrgAlertPill org={org} />
                       {(org.secret_expired || org.secret_expiring_soon) && (
-                        <Badge tone={org.secret_expired ? 'danger' : 'warning'}>
-                          <KeyRound className="w-3 h-3" />
-                          {org.secret_expired
-                            ? `${org.auth_type === 'certificate' ? '证书' : '密钥'}已过期`
-                            : `${org.auth_type === 'certificate' ? '证书' : '密钥'}剩 ${org.secret_days_remaining} 天`}
-                        </Badge>
+                        <button
+                          type="button"
+                          className="cursor-pointer"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setCredentialOrg(org)
+                          }}
+                        >
+                          <Badge tone={org.secret_expired ? 'danger' : 'warning'}>
+                            <KeyRound className="w-3 h-3" />
+                            {org.secret_expired
+                              ? `${org.auth_type === 'certificate' ? '证书' : '密钥'}已过期`
+                              : `${org.auth_type === 'certificate' ? '证书' : '密钥'}剩 ${org.secret_days_remaining} 天`}
+                          </Badge>
+                        </button>
                       )}
                     </div>
                     <div className="text-[12.5px] text-slate-500 mt-0.5 flex items-center gap-1.5 min-w-0">
@@ -486,6 +508,11 @@ export function OrganizationsPage() {
                       }
                       items={[
                         { label: '概况', icon: <BarChart3 className="w-4 h-4" />, onClick: () => setSummaryOrg(org) },
+                        {
+                          label: '长效凭证与轮换',
+                          icon: <KeyRound className="w-4 h-4" />,
+                          onClick: () => setCredentialOrg(org),
+                        },
                         {
                           label: '权限检测',
                           icon: <ShieldCheck className="w-4 h-4" />,
@@ -560,15 +587,28 @@ export function OrganizationsPage() {
                           )}
                           <OrgAlertPill org={org} />
                           {(org.secret_expired || org.secret_expiring_soon) && (
-                            <Badge
-                              tone={org.secret_expired ? 'danger' : 'warning'}
-                              title={org.secret_expires_at ? `凭证到期日：${formatDateOnly(org.secret_expires_at)}` : undefined}
+                            <button
+                              type="button"
+                              className="cursor-pointer"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setCredentialOrg(org)
+                              }}
                             >
-                              <KeyRound className="w-3 h-3" />
-                              {org.secret_expired
-                                ? `${org.auth_type === 'certificate' ? '证书' : '密钥'}已过期`
-                                : `${org.auth_type === 'certificate' ? '证书' : '密钥'}剩 ${org.secret_days_remaining} 天`}
-                            </Badge>
+                              <Badge
+                                tone={org.secret_expired ? 'danger' : 'warning'}
+                                title={
+                                  org.secret_expires_at
+                                    ? `凭证到期日：${formatDateOnly(org.secret_expires_at)}（点击在线轮换）`
+                                    : '点击在线签发长效凭证'
+                                }
+                              >
+                                <KeyRound className="w-3 h-3" />
+                                {org.secret_expired
+                                  ? `${org.auth_type === 'certificate' ? '证书' : '密钥'}已过期`
+                                  : `${org.auth_type === 'certificate' ? '证书' : '密钥'}剩 ${org.secret_days_remaining} 天`}
+                              </Badge>
+                            </button>
                           )}
                         </div>
                         {org.notes && <div className="text-[12.5px] text-slate-500 truncate max-w-[260px] mt-0.5">{org.notes}</div>}
@@ -681,6 +721,12 @@ export function OrganizationsPage() {
                             }
                             items={[
                               {
+                                label: '长效凭证与轮换',
+                                hint: '盘点云端凭证 · 一键签发 2099 密钥/证书',
+                                icon: <KeyRound className="w-4 h-4" />,
+                                onClick: () => setCredentialOrg(org),
+                              },
+                              {
                                 label: '权限检测',
                                 icon: <ShieldCheck className="w-4 h-4" />,
                                 disabled: testingId === org.id,
@@ -752,6 +798,12 @@ export function OrganizationsPage() {
           setSummaryOrg(null)
           navigate('/users')
         }}
+      />
+
+      <OrgCredentialModal
+        open={Boolean(credentialOrg)}
+        org={credentialOrg}
+        onClose={() => setCredentialOrg(null)}
       />
 
       <OrgPermissionModal

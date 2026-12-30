@@ -665,8 +665,12 @@ export function DashboardPage() {
             <Notice
               tone={expiringSecretOrgs.some((o) => o.secret_expired) ? 'danger' : 'warning'}
               action={
-                <Button size="xs" variant="secondary" onClick={() => navigate('/orgs')}>
-                  前往轮换凭证
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => navigate(`/orgs?credentials=${encodeURIComponent(expiringSecretOrgs[0].id)}`)}
+                >
+                  一键长效轮换
                 </Button>
               }
             >

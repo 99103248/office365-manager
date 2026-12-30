@@ -224,6 +224,7 @@ def _b64url_encode(data: bytes) -> str:
 def generate_self_signed_certificate(
     common_name: str = "Office365-Manager",
     validity_days: int = 365,
+    expires_at: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Generate an RSA-2048 self-signed X.509 certificate pair suitable for Microsoft Entra App Registration."""
     from datetime import datetime, timedelta, timezone
@@ -232,13 +233,24 @@ def generate_self_signed_certificate(
     from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.x509.oid import NameOID
 
-    days = max(1, min(int(validity_days or 365), 1825))
-    cleaned_cn = re.sub(r"[\x00-\x1f\x7f]+", "", (common_name or "").strip())[:64] or "Office365-Manager"
-
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     now = datetime.now(timezone.utc)
     not_before = now - timedelta(minutes=5)
-    not_after = now + timedelta(days=days)
+    if isinstance(expires_at, datetime):
+        target_exp = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=timezone.utc)
+        target_exp = target_exp.astimezone(timezone.utc)
+        if target_exp <= now + timedelta(minutes=10):
+            raise ValueError("证书到期时间必须晚于当前时间")
+        if target_exp.year > 2299:
+            raise ValueError("证书到期年份不能超过 2299 年")
+        not_after = target_exp
+    else:
+        days = max(1, min(int(validity_days or 365), 110000))
+        not_after = now + timedelta(days=days)
+        if not_after.year > 2299:
+            not_after = datetime(2299, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+
+    cleaned_cn = re.sub(r"[\x00-\x1f\x7f]+", "", (common_name or "").strip())[:64] or "Office365-Manager"
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cleaned_cn)])
     cert = (

@@ -27,6 +27,7 @@ from app.services.org_service import (
     check_all_organizations_permissions,
     check_organization_permissions,
     create_organization,
+    delete_org_app_credential,
     delete_organization,
     export_orgs_csv,
     export_orgs_json,
@@ -37,7 +38,10 @@ from app.services.org_service import (
     get_secret_warning_days,
     get_tenant_summary,
     import_orgs_file,
+    issue_org_app_credential,
+    list_org_app_credentials,
     org_csv_template,
+    resolve_credential_target_end_dt,
     serialize_org,
     test_all_organizations,
     test_credentials,
@@ -79,7 +83,22 @@ class OrgUpdateRequest(BaseModel):
 
 class GenerateCertificateRequest(BaseModel):
     common_name: str = Field(default="Office365-Manager", max_length=64)
-    validity_days: int = Field(default=365, ge=1, le=1825)
+    validity_days: int = Field(default=365, ge=1, le=110000)
+    lifetime_preset: Optional[str] = Field(default=None, max_length=32)
+    custom_end_date: Optional[str] = Field(default=None, max_length=64)
+
+
+class IssueAppCredentialRequest(BaseModel):
+    credential_type: str = Field(default="secret", max_length=32)
+    lifetime_preset: str = Field(default="2099", max_length=32)
+    custom_end_date: Optional[str] = Field(default=None, max_length=64)
+    display_name: Optional[str] = Field(default=None, max_length=80)
+    auto_apply: bool = True
+    auto_fallback_policy: bool = True
+    prune_expired: bool = False
+    reveal_secret_once: bool = False
+    password: Optional[str] = Field(default=None, max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
 
 
 class OrgExportRequest(BaseModel):
@@ -114,15 +133,26 @@ def generate_org_certificate(
     admin: str = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    cert_bundle = generate_self_signed_certificate(
-        common_name=payload.common_name,
-        validity_days=payload.validity_days,
-    )
+    try:
+        target_exp = (
+            resolve_credential_target_end_dt(payload.lifetime_preset, payload.custom_end_date)
+            if payload.lifetime_preset
+            else None
+        )
+        cert_bundle = generate_self_signed_certificate(
+            common_name=payload.common_name,
+            validity_days=payload.validity_days,
+            expires_at=target_exp,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    exp_iso = to_utc_iso(cert_bundle["expires_at"])
     record_audit(
         "organization",
         "生成 X.509 自签名证书密钥对",
         actor=admin,
-        detail=f"thumbprint={cert_bundle['thumbprint']}, days={payload.validity_days}",
+        detail=f"thumbprint={cert_bundle['thumbprint']}, expires_at={exp_iso}",
         ip_address=get_client_ip(request),
         db=db,
     )
@@ -130,7 +160,7 @@ def generate_org_certificate(
         "cert_pem": cert_bundle["cert_pem"],
         "private_key_pem": cert_bundle["private_key_pem"],
         "thumbprint": cert_bundle["thumbprint"],
-        "expires_at": to_utc_iso(cert_bundle["expires_at"]),
+        "expires_at": exp_iso,
     }
 
 
@@ -570,3 +600,158 @@ async def org_roles(
         raise HTTPException(status_code=404, detail=str(exc))
     except GraphAPIError as exc:
         raise HTTPException(status_code=502, detail=exc.message)
+
+
+@router.get("/{org_id}/app-credentials")
+async def get_org_app_credentials(
+    org_id: str,
+    response: Response,
+    admin: str = Depends(get_current_admin),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await list_org_app_credentials(org_id)
+    except ValueError as exc:
+        code = 404 if "未找到指定组织" in str(exc) else 400
+        raise HTTPException(status_code=code, detail=str(exc))
+    except GraphAPIError as exc:
+        code = 403 if exc.status_code == 403 else 502
+        raise HTTPException(status_code=code, detail=exc.message)
+
+
+@router.post("/{org_id}/app-credentials/issue")
+async def issue_org_credential(
+    org_id: str,
+    payload: IssueAppCredentialRequest,
+    request: Request,
+    response: Response,
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    ip = get_client_ip(request)
+    cred_mode = (payload.credential_type or "secret").strip().lower()
+
+    if payload.reveal_secret_once and cred_mode == "secret":
+        rate_key = f"org_cred_reveal:{ip}:{admin}"
+        login_rate_limiter.check(rate_key)
+        account = db.scalar(select(AdminUser).where(AdminUser.username == admin))
+        if not payload.password or not account or not verify_password(payload.password, account.password_hash):
+            login_rate_limiter.record_failure(rate_key)
+            record_audit(
+                "organization",
+                "签发密钥单次明文查看密码校验失败",
+                status="failed",
+                actor=admin,
+                org_id=org_id,
+                ip_address=ip,
+                db=db,
+            )
+            raise HTTPException(status_code=400, detail="需要输入正确的当前管理员密码以单次查看新签发的密钥明文")
+        if account.totp_enabled and account.totp_secret_enc:
+            secret = cipher.decrypt(account.totp_secret_enc)
+            if not verify_totp_code(secret, payload.totp_code):
+                login_rate_limiter.record_failure(rate_key)
+                record_audit(
+                    "organization",
+                    "签发密钥单次明文查看两步验证失败",
+                    status="failed",
+                    actor=admin,
+                    org_id=org_id,
+                    ip_address=ip,
+                    db=db,
+                )
+                raise HTTPException(status_code=400, detail="请输入有效的 6 位两步验证动态口令")
+        login_rate_limiter.reset(rate_key)
+
+    try:
+        res = await issue_org_app_credential(
+            org_id=org_id,
+            credential_type=payload.credential_type,
+            lifetime_preset=payload.lifetime_preset,
+            custom_end_date=payload.custom_end_date,
+            display_name=payload.display_name,
+            auto_apply=payload.auto_apply,
+            auto_fallback_policy=payload.auto_fallback_policy,
+            prune_expired=payload.prune_expired,
+            include_secret_once=bool(payload.reveal_secret_once and cred_mode == "secret"),
+        )
+    except PermissionError as exc:
+        record_audit(
+            "organization",
+            "签发 Entra 应用长效凭证缺权拒绝",
+            status="failed",
+            actor=admin,
+            org_id=org_id,
+            detail=str(exc),
+            ip_address=ip,
+            db=db,
+        )
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        code = 404 if "未找到指定组织" in str(exc) else 400
+        raise HTTPException(status_code=code, detail=str(exc))
+    except GraphAPIError as exc:
+        raise HTTPException(status_code=502, detail=exc.message)
+
+    org_name = (res.get("inventory") or {}).get("org_name") or org_id
+    detail_parts = [
+        f"type={res['credential_type']}",
+        f"expires={res['effective_end_date_time']}",
+        f"auto_applied={res['auto_applied']}",
+    ]
+    if res.get("policy_fallback_applied"):
+        detail_parts.append("policy_fallback=true")
+    if res.get("secret_text_once"):
+        detail_parts.append("revealed_once=true")
+
+    record_audit(
+        "organization",
+        "签发并轮换 Entra 应用长效凭证" if res.get("auto_applied") else "签发 Entra 应用长效凭证",
+        status="warning" if res.get("secret_text_once") else "success",
+        actor=admin,
+        org_id=org_id,
+        org_name=org_name,
+        detail=", ".join(detail_parts),
+        ip_address=ip,
+        db=db,
+    )
+    return res
+
+
+@router.delete("/{org_id}/app-credentials/{credential_type}/{key_id}")
+async def remove_org_credential(
+    org_id: str,
+    credential_type: str,
+    key_id: str,
+    request: Request,
+    response: Response,
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    ip = get_client_ip(request)
+    try:
+        inv = await delete_org_app_credential(org_id=org_id, credential_type=credential_type, key_id=key_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        code = 404 if "未找到指定组织" in str(exc) else 400
+        raise HTTPException(status_code=code, detail=str(exc))
+    except GraphAPIError as exc:
+        raise HTTPException(status_code=502, detail=exc.message)
+
+    record_audit(
+        "organization",
+        "移除 Entra 应用旧凭证",
+        actor=admin,
+        org_id=org_id,
+        org_name=inv.get("org_name") or org_id,
+        detail=f"type={credential_type}, key_id={key_id}",
+        ip_address=ip,
+        db=db,
+    )
+    return inv
+

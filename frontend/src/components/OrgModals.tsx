@@ -10,18 +10,31 @@ import {
   KeyRound,
   RefreshCw,
   ShieldCheck,
+  Terminal,
+  Trash2,
   Upload,
   Users,
   XCircle,
 } from 'lucide-react'
 import { api, downloadFile } from '../api/client'
-import type { Organization, OrgPermissionCheckResult, TenantSummary, TestCredentialsResult } from '../api/types'
+import type {
+  CredentialLifetimePreset,
+  IssuedAppCredentialResult,
+  OrgAppCredentialsInventory,
+  OrgAuthType,
+  Organization,
+  OrgPermissionCheckResult,
+  TenantSummary,
+  TestCredentialsResult,
+} from '../api/types'
+import { useAuth } from '../context/AuthContext'
 import { useOrg } from '../context/OrgContext'
 import { getQueryData, invalidate, prefetchQuery, setQueryData } from '../lib/query'
 import {
   Badge,
   Button,
   Checkbox,
+  ConfirmDialog,
   CopyButton,
   DetailSkeleton,
   Field,
@@ -53,7 +66,7 @@ interface OrgFormState {
   cert_pem: string
   cert_private_key: string
   cert_thumbprint: string
-  cert_validity_days: number
+  cert_preset: CredentialLifetimePreset
   secret_expires_at: string
   notes: string
 }
@@ -68,7 +81,7 @@ const EMPTY_FORM: OrgFormState = {
   cert_pem: '',
   cert_private_key: '',
   cert_thumbprint: '',
-  cert_validity_days: 365,
+  cert_preset: '2099',
   secret_expires_at: '',
   notes: '',
 }
@@ -116,7 +129,7 @@ export function OrgFormModal({
         cert_pem: '',
         cert_private_key: '',
         cert_thumbprint: editingOrg.cert_thumbprint || '',
-        cert_validity_days: 365,
+        cert_preset: '2099',
         secret_expires_at: editingOrg.secret_expires_at ? editingOrg.secret_expires_at.slice(0, 10) : '',
         notes: editingOrg.notes || '',
       })
@@ -154,7 +167,9 @@ export function OrgFormModal({
     setCredResult(null)
     try {
       const cn = form.name.trim() ? `O365Manager-${form.name.trim()}` : 'Office365-Manager'
-      const bundle = await api.generateOrgCertificate(cn, form.cert_validity_days || 365)
+      const bundle = await api.generateOrgCertificate(cn, 365, {
+        lifetime_preset: form.cert_preset || '2099',
+      })
       setForm((prev) => ({
         ...prev,
         auth_type: 'certificate',
@@ -164,7 +179,7 @@ export function OrgFormModal({
         secret_expires_at: bundle.expires_at ? bundle.expires_at.slice(0, 10) : prev.secret_expires_at,
       }))
       setFormErrors((prev) => ({ ...prev, cert_pem: undefined, cert_private_key: undefined }))
-      showToast('已生成 RSA-2048 证书，请下载 .cer 公钥并上传至微软 Entra 应用注册', 'success')
+      showToast('已生成长效 RSA-2048 证书，请下载 .cer 公钥并上传至微软 Entra 应用注册', 'success')
     } catch (err: any) {
       showToast(err.message || '生成证书失败', 'error')
     } finally {
@@ -486,63 +501,74 @@ export function OrgFormModal({
           </Field>
 
           {form.auth_type === 'secret' ? (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-              <div className="sm:col-span-2">
-                <Field
-                  label={
-                    editingOrg && editingOrg.auth_type !== 'certificate'
-                      ? '客户端密钥（留空保留原密钥）'
-                      : '客户端密钥 (Client Secret)'
-                  }
-                  required={!editingOrg || editingOrg.auth_type === 'certificate'}
-                  error={formErrors.client_secret}
-                >
-                  <div className="relative">
-                    <Input
-                      type={showSecret ? 'text' : 'password'}
-                      className="font-mono pr-10"
-                      invalid={Boolean(formErrors.client_secret)}
-                      placeholder={
-                        editingOrg && editingOrg.auth_type !== 'certificate' ? '••••••••' : '输入 Entra 应用密钥值'
-                      }
-                      value={form.client_secret}
-                      onChange={(e) => {
-                        setForm({ ...form, client_secret: e.target.value })
-                        setFormErrors((prev) => ({ ...prev, client_secret: undefined }))
-                        setCredResult(null)
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowSecret((v) => !v)}
-                      aria-label={showSecret ? '隐藏密钥' : '显示密钥'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                    >
-                      {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
+            <div className="space-y-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                <div className="sm:col-span-2">
+                  <Field
+                    label={
+                      editingOrg && editingOrg.auth_type !== 'certificate'
+                        ? '客户端密钥（留空保留原密钥）'
+                        : '客户端密钥 (Client Secret)'
+                    }
+                    required={!editingOrg || editingOrg.auth_type === 'certificate'}
+                    error={formErrors.client_secret}
+                  >
+                    <div className="relative">
+                      <Input
+                        type={showSecret ? 'text' : 'password'}
+                        className="font-mono pr-10"
+                        invalid={Boolean(formErrors.client_secret)}
+                        placeholder={
+                          editingOrg && editingOrg.auth_type !== 'certificate' ? '••••••••' : '输入 Entra 应用密钥值'
+                        }
+                        value={form.client_secret}
+                        onChange={(e) => {
+                          setForm({ ...form, client_secret: e.target.value })
+                          setFormErrors((prev) => ({ ...prev, client_secret: undefined }))
+                          setCredResult(null)
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowSecret((v) => !v)}
+                        aria-label={showSecret ? '隐藏密钥' : '显示密钥'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </Field>
+                </div>
+                <Field label="密钥到期日（选填）" hint="权限检测时也可自动识别">
+                  <Input
+                    type="date"
+                    value={form.secret_expires_at}
+                    onChange={(e) => setForm({ ...form, secret_expires_at: e.target.value })}
+                  />
                 </Field>
               </div>
-              <Field label="密钥到期日（选填）" hint="权限检测时也可自动识别">
-                <Input
-                  type="date"
-                  value={form.secret_expires_at}
-                  onChange={(e) => setForm({ ...form, secret_expires_at: e.target.value })}
-                />
-              </Field>
+              <p className="text-[11.5px] text-slate-500 leading-relaxed">
+                提示：Entra 网页端创建密钥最长仅支持 24 个月；接入组织后可在「长效凭证与轮换」通过 Graph API{' '}
+                <code className="font-mono">addPassword</code> 一键签发至 <code className="font-mono">2099-12-31</code>{' '}
+                或无缝切换为长效 X.509 证书。
+              </p>
             </div>
           ) : (
             <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Select
-                    value={String(form.cert_validity_days)}
-                    onChange={(e) => setForm({ ...form, cert_validity_days: Number(e.target.value) || 365 })}
-                    className="w-32 h-8 text-xs"
+                    value={form.cert_preset}
+                    onChange={(e) => setForm({ ...form, cert_preset: e.target.value as CredentialLifetimePreset })}
+                    className="w-44 h-8 text-xs"
                   >
-                    <option value="365">有效期 1 年</option>
-                    <option value="730">有效期 2 年</option>
-                    <option value="1095">有效期 3 年</option>
+                    <option value="2099">至 2099-12-31（超长效）</option>
+                    <option value="2299">至 2299-12-31（极长效）</option>
+                    <option value="10y">有效期 10 年</option>
+                    <option value="5y">有效期 5 年</option>
+                    <option value="3y">有效期 3 年</option>
+                    <option value="2y">有效期 2 年（兼容策略）</option>
+                    <option value="1y">有效期 1 年</option>
                   </Select>
                   <Button
                     size="sm"
@@ -1332,6 +1358,7 @@ export function OrgPermissionModal({
                             <div className="min-w-0">
                               <div className="font-mono text-[12px] text-slate-800 truncate">
                                 {p.name}
+                                {!p.required && <span className="font-sans text-slate-400 ml-1">(可选自管)</span>}
                                 {p.granted && p.matched_permission && p.matched_permission !== p.name && (
                                   <span className="font-sans text-[11px] text-amber-600 ml-1">
                                     (由 {p.matched_permission} 满足)
@@ -1342,8 +1369,12 @@ export function OrgPermissionModal({
                             </div>
                             {p.granted ? (
                               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                            ) : (
+                            ) : p.required ? (
                               <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                            ) : (
+                              <span className="text-[11px] text-slate-500 bg-slate-100 border border-slate-200 rounded px-1.5 py-0.5 shrink-0">
+                                未启用
+                              </span>
                             )}
                           </div>
                         ))}
@@ -1407,3 +1438,635 @@ export function OrgPermissionModal({
     </Modal>
   )
 }
+
+function buildOwnedByBootstrapSnippet(inv: OrgAppCredentialsInventory): string {
+  const isChina = inv.cloud_env === 'china'
+  const loginBase = isChina ? 'https://login.partner.microsoftonline.cn' : 'https://login.microsoftonline.com'
+  const graphHost = isChina ? 'https://microsoftgraph.chinacloudapi.cn' : 'https://graph.microsoft.com'
+  const graphBase = `${graphHost}/v1.0`
+  const spExpr = inv.service_principal_id
+    ? `'${inv.service_principal_id}'`
+    : `(Invoke-RestMethod -Headers $H -Uri '${graphBase}/servicePrincipals?$filter=appId%20eq%20''${inv.client_id}''&$select=id').value[0].id`
+
+  return [
+    `# 为组织「${inv.org_name}」开启 Application.ReadWrite.OwnedBy 最小权限自管（仅允许应用轮换自身凭证）`,
+    `$TenantId = '${inv.tenant_id}'; $AppObjId = '${inv.app_object_id}'`,
+    `$Dc = Invoke-RestMethod -Method POST -Uri "${loginBase}/$TenantId/oauth2/v2.0/devicecode" -Body @{ client_id='14d82eec-204b-4c2f-b7e8-296a70dab67e'; scope='${graphHost}/Application.ReadWrite.All ${graphHost}/AppRoleAssignment.ReadWrite.All' }`,
+    `Write-Host $Dc.message -ForegroundColor Yellow`,
+    `do { Start-Sleep -Seconds 3; try { $Tok = Invoke-RestMethod -Method POST -Uri "${loginBase}/$TenantId/oauth2/v2.0/token" -Body @{ grant_type='urn:ietf:params:oauth:grant-type:device_code'; client_id='14d82eec-204b-4c2f-b7e8-296a70dab67e'; device_code=$Dc.device_code } } catch {} } until ($Tok)`,
+    `$H = @{ Authorization = "Bearer $($Tok.access_token)"; 'Content-Type' = 'application/json' }`,
+    `$AppSpId = ${spExpr}`,
+    `$GraphSp = (Invoke-RestMethod -Headers $H -Uri '${graphBase}/servicePrincipals?$filter=appId%20eq%20''00000003-0000-0000-c000-000000000000''&$select=id,appRoles').value[0]`,
+    `$OwnedByRole = ($GraphSp.appRoles | Where-Object { $_.value -eq 'Application.ReadWrite.OwnedBy' })[0].id`,
+    `try { Invoke-RestMethod -Method POST -Headers $H -Uri "${graphBase}/servicePrincipals/$AppSpId/appRoleAssignments" -Body (@{ principalId=$AppSpId; resourceId=$GraphSp.id; appRoleId=$OwnedByRole } | ConvertTo-Json) | Out-Null } catch {}`,
+    `try { Invoke-RestMethod -Method POST -Headers $H -Uri ("${graphBase}/applications/$AppObjId/owners/" + '$ref') -Body (@{ '@odata.id'="${graphBase}/directoryObjects/$AppSpId" } | ConvertTo-Json) | Out-Null } catch {}`,
+    `Write-Host "✅ OwnedBy 自管授权已完成，请返回面板点击「刷新云端凭证」即可一键签发 2099 长效密钥/证书！" -ForegroundColor Green`,
+  ].join('\n')
+}
+
+export function OrgCredentialModal({
+  open,
+  org,
+  onClose,
+}: {
+  open: boolean
+  org: Organization | null
+  onClose: () => void
+}) {
+  const { user } = useAuth()
+  const { mergeOrgStatus, refreshOrgs } = useOrg()
+  const { showToast } = useToast()
+
+  const [inventory, setInventory] = useState<OrgAppCredentialsInventory | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [showEnableGuide, setShowEnableGuide] = useState(false)
+
+  const [credType, setCredType] = useState<OrgAuthType>('secret')
+  const [lifetimePreset, setLifetimePreset] = useState<CredentialLifetimePreset>('2099')
+  const [customEndDate, setCustomEndDate] = useState('')
+  const [displayName, setDisplayName] = useState('')
+  const [autoApply, setAutoApply] = useState(true)
+  const [autoFallbackPolicy, setAutoFallbackPolicy] = useState(true)
+  const [pruneExpired, setPruneExpired] = useState(false)
+  const [revealSecretOnce, setRevealSecretOnce] = useState(false)
+  const [password, setPassword] = useState('')
+  const [totpCode, setTotpCode] = useState('')
+
+  const [issuing, setIssuing] = useState(false)
+  const [issuedResult, setIssuedResult] = useState<IssuedAppCredentialResult | null>(null)
+  const [deletingTarget, setDeletingTarget] = useState<{
+    type: OrgAuthType
+    keyId: string
+    label: string
+  } | null>(null)
+  const [deleting, setDeleting] = useState(false)
+
+  const loadInventory = async (targetOrgId: string) => {
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const data = await api.listOrgAppCredentials(targetOrgId)
+      setInventory(data)
+    } catch (err: any) {
+      setLoadError(err.message || '读取云端凭证列表失败')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!open || !org) return
+    setInventory(null)
+    setLoadError(null)
+    setShowEnableGuide(false)
+    setCredType(org.auth_type === 'certificate' ? 'certificate' : 'secret')
+    setLifetimePreset('2099')
+    setCustomEndDate('')
+    setDisplayName('')
+    setAutoApply(true)
+    setAutoFallbackPolicy(true)
+    setPruneExpired(false)
+    setRevealSecretOnce(false)
+    setPassword('')
+    setTotpCode('')
+    setIssuedResult(null)
+    setDeletingTarget(null)
+    void loadInventory(org.id)
+  }, [open, org?.id])
+
+  const handleIssue = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!org || issuing) return
+    if (lifetimePreset === 'custom' && !customEndDate.trim()) {
+      showToast('请选择自定义到期日期', 'warning')
+      return
+    }
+    if (credType === 'secret' && revealSecretOnce && !password.trim()) {
+      showToast('单次查看新密钥明文需输入当前管理员密码', 'warning')
+      return
+    }
+    setIssuing(true)
+    setIssuedResult(null)
+    try {
+      const res = await api.issueOrgAppCredential(org.id, {
+        credential_type: credType,
+        lifetime_preset: lifetimePreset,
+        ...(lifetimePreset === 'custom' ? { custom_end_date: customEndDate.trim() } : {}),
+        ...(displayName.trim() ? { display_name: displayName.trim() } : {}),
+        auto_apply: autoApply,
+        auto_fallback_policy: autoFallbackPolicy,
+        prune_expired: pruneExpired,
+        reveal_secret_once: credType === 'secret' ? revealSecretOnce : false,
+        ...(credType === 'secret' && revealSecretOnce
+          ? {
+              password,
+              ...(user?.totp_enabled ? { totp_code: totpCode.trim() } : {}),
+            }
+          : {}),
+      })
+      setIssuedResult(res)
+      setInventory(res.inventory)
+      setPassword('')
+      setTotpCode('')
+      setDisplayName('')
+      if (res.organization) {
+        mergeOrgStatus(res.organization)
+      }
+      invalidate(`summary:${org.id}`)
+      invalidate('dashboard:')
+      await refreshOrgs()
+      showToast(
+        res.policy_fallback_applied
+          ? `已按租户策略上限自动降级签发（有效期至 ${formatDateOnly(res.effective_end_date_time)}）`
+          : `已成功签发长效${credType === 'certificate' ? ' X.509 证书' : '客户端密钥'}（至 ${formatDateOnly(res.effective_end_date_time)}）`,
+        res.policy_fallback_applied ? 'warning' : 'success',
+      )
+    } catch (err: any) {
+      showToast(err.message || '签发云端凭证失败', 'error')
+    } finally {
+      setIssuing(false)
+    }
+  }
+
+  const handleConfirmDelete = async () => {
+    if (!org || !deletingTarget || deleting) return
+    setDeleting(true)
+    try {
+      const updated = await api.deleteOrgAppCredential(org.id, deletingTarget.type, deletingTarget.keyId)
+      setInventory(updated)
+      setDeletingTarget(null)
+      showToast('已从 Entra 云端移除该旧凭证', 'success')
+    } catch (err: any) {
+      showToast(err.message || '移除云端凭证失败', 'error')
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  const renderRemainingBadge = (days: number | null, isExpired: boolean) => {
+    if (isExpired) return <Badge tone="danger">已过期</Badge>
+    if (days === null) return null
+    if (days <= 30) return <Badge tone="warning">剩 {days} 天</Badge>
+    if (days >= 3650) return <Badge tone="success">长效 ({Math.floor(days / 365)} 年)</Badge>
+    return <Badge tone="neutral">剩 {days} 天</Badge>
+  }
+
+  return (
+    <>
+      <Modal
+        open={open}
+        title={org ? `${org.name} · 云端长效凭证与无损轮换` : '云端长效凭证与无损轮换'}
+        subtitle="突破 Entra 网页端 24 个月限制，通过 Microsoft Graph API 签发 2099 长效密钥或 X.509 证书（MultiFernet 加密存储，常规界面永不回显明文）。"
+        size="lg"
+        busy={issuing || deleting}
+        onClose={() => !issuing && !deleting && onClose()}
+        footer={
+          <div className="w-full flex items-center justify-between gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={loading}
+              disabled={!org || issuing || deleting}
+              icon={<RefreshCw className="w-3.5 h-3.5" />}
+              onClick={() => org && void loadInventory(org.id)}
+            >
+              刷新云端凭证
+            </Button>
+            <Button size="sm" variant="primary" disabled={issuing || deleting} onClick={onClose}>
+              关闭
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs text-slate-600 leading-relaxed space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-slate-800">Microsoft Graph 长效凭证机制与策略自适应</span>
+              {inventory && (
+                <Badge
+                  tone={
+                    inventory.can_manage_credentials
+                      ? 'success'
+                      : inventory.write_permission_mode === 'missing_owner'
+                        ? 'warning'
+                        : 'neutral'
+                  }
+                >
+                  {inventory.write_permission_mode === 'owned_by'
+                    ? 'OwnedBy 最小自管已就绪'
+                    : inventory.write_permission_mode === 'tenant_wide'
+                      ? '应用写权已就绪'
+                      : inventory.write_permission_mode === 'missing_owner'
+                        ? '已授权 OwnedBy · 待绑定 Owner'
+                        : '只读盘点模式（未启用 OwnedBy 自管）'}
+                </Badge>
+              )}
+            </div>
+            <p>
+              Microsoft Entra 管理中心网页端创建密钥最长仅支持 24 个月。本功能通过 Graph API{' '}
+              <code className="font-mono">POST /v1.0/applications/&#123;objectId&#125;/addPassword</code> 或{' '}
+              <code className="font-mono">keyCredentials</code> 传入自定义 <code className="font-mono">endDateTime</code>
+              （如 <code className="font-mono">2099-12-31T23:59:59Z</code>）；若目标租户受{' '}
+              <code className="font-mono">appManagementPolicy</code> 策略约束，系统将自动降级至该租户允许的最长有效期并完成无损热切换。
+            </p>
+          </div>
+
+          {loading && !inventory ? (
+            <DetailSkeleton />
+          ) : loadError ? (
+            <Notice
+              tone="danger"
+              action={
+                org ? (
+                  <Button size="xs" variant="secondary" onClick={() => void loadInventory(org.id)}>
+                    重试
+                  </Button>
+                ) : undefined
+              }
+            >
+              {loadError}
+            </Notice>
+          ) : inventory ? (
+            <>
+              {!inventory.can_manage_credentials && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-xs space-y-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1 text-amber-900">
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                        当前应用尚未开启云端凭证自管写权（仍可实时盘点下方现有密钥与证书）
+                      </div>
+                      <p className="text-amber-800 leading-relaxed">
+                        为保障多全局隔离安全，面板不要求全租户高权 <code className="font-mono">Application.ReadWrite.All</code>，
+                        仅需授予最小自管权限 <code className="font-mono">Application.ReadWrite.OwnedBy</code> 并将该企业应用设为自身
+                        Owner。你可重新运行最新版 <code className="font-mono">bootstrap-multi-orgs</code> 脚本，或展开下方一键开启命令。
+                      </p>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      icon={<Terminal className="w-3.5 h-3.5" />}
+                      onClick={() => setShowEnableGuide((v) => !v)}
+                    >
+                      {showEnableGuide ? '收起授权命令' : '一键开启自管命令'}
+                    </Button>
+                  </div>
+                  {showEnableGuide && (
+                    <div className="bg-slate-900 text-slate-100 rounded-lg p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                        <span>Windows PowerShell（设备码浏览器登录，自动绑定当前应用 OwnedBy + Owner）</span>
+                        <CopyButton value={buildOwnedByBootstrapSnippet(inventory)} label="复制命令" />
+                      </div>
+                      <pre className="font-mono text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all">
+                        {buildOwnedByBootstrapSnippet(inventory)}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Issuance & Rotation Form */}
+              <form
+                onSubmit={handleIssue}
+                className="rounded-xl border border-slate-200 bg-white p-4 space-y-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
+                    <KeyRound className="w-4 h-4 text-blue-600" />
+                    在线签发长效凭证与热轮换
+                  </div>
+                  <span className="text-xs text-slate-500 font-mono">
+                    当前面板认证：{inventory.current_auth_type === 'certificate' ? 'X.509 证书' : '客户端密钥'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {(
+                    [
+                      {
+                        key: 'secret',
+                        title: '客户端密钥 (Graph addPassword)',
+                        sub: 'POST /applications/{id}/addPassword',
+                      },
+                      {
+                        key: 'certificate',
+                        title: 'X.509 证书（推荐 · 零明文密钥）',
+                        sub: 'RSA-2048 自签名公钥自动上传绑定',
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = credType === opt.key
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        disabled={issuing}
+                        onClick={() => {
+                          setCredType(opt.key)
+                          if (opt.key !== 'secret') setRevealSecretOnce(false)
+                        }}
+                        className={`px-3 py-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                          active
+                            ? 'border-blue-500 bg-blue-50/60 text-blue-900'
+                            : 'border-slate-200 hover:border-slate-300 text-slate-700'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{opt.title}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">{opt.sub}</div>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Field label="目标到期时间 (endDateTime)" required>
+                    <Select
+                      value={lifetimePreset}
+                      disabled={issuing}
+                      onChange={(e) => setLifetimePreset(e.target.value as CredentialLifetimePreset)}
+                    >
+                      <option value="2099">2099-12-31T23:59:59Z（超长效 · 推荐）</option>
+                      <option value="2299">2299-12-31T23:59:59Z（极长效上限）</option>
+                      <option value="10y">10 年有效期</option>
+                      <option value="5y">5 年有效期</option>
+                      <option value="3y">3 年有效期</option>
+                      <option value="2y">2 年 / 729 天（兼容严格策略租户）</option>
+                      <option value="1y">1 年有效期</option>
+                      <option value="custom">自定义到期日期…</option>
+                    </Select>
+                  </Field>
+
+                  {lifetimePreset === 'custom' ? (
+                    <Field label="自定义到期日 (UTC 23:59:59Z)" required>
+                      <Input
+                        type="date"
+                        disabled={issuing}
+                        value={customEndDate}
+                        onChange={(e) => setCustomEndDate(e.target.value)}
+                        required
+                      />
+                    </Field>
+                  ) : (
+                    <Field label="凭证显示名称（选填）">
+                      <Input
+                        disabled={issuing}
+                        value={displayName}
+                        maxLength={60}
+                        placeholder="留空自动生成，如 O365Mgr-20261230"
+                        onChange={(e) => setDisplayName(e.target.value)}
+                      />
+                    </Field>
+                  )}
+                </div>
+
+                <div className="space-y-2 pt-0.5">
+                  <Checkbox
+                    checked={autoApply}
+                    disabled={issuing}
+                    onChange={(e) => setAutoApply(e.target.checked)}
+                    label="签发并实测 OAuth2 令牌连通后，自动加密切换为当前面板活跃凭证（零停机热轮换）"
+                  />
+                  <Checkbox
+                    checked={autoFallbackPolicy}
+                    disabled={issuing}
+                    onChange={(e) => setAutoFallbackPolicy(e.target.checked)}
+                    label="遇租户 appManagementPolicy 寿命上限拦截时，自动降级至该租户允许的最长有效期"
+                  />
+                  <Checkbox
+                    checked={pruneExpired}
+                    disabled={issuing}
+                    onChange={(e) => setPruneExpired(e.target.checked)}
+                    label="同步清理 Entra 云端已过期的历史旧凭证"
+                  />
+                  {credType === 'secret' && (
+                    <Checkbox
+                      checked={revealSecretOnce}
+                      disabled={issuing}
+                      onChange={(e) => setRevealSecretOnce(e.target.checked)}
+                      label={`签发后单次显示密钥明文（仅用于外部灾备记录，需验证管理员密码${user?.totp_enabled ? '与 2FA 动态口令' : ''}）`}
+                    />
+                  )}
+                </div>
+
+                {credType === 'secret' && revealSecretOnce && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg bg-amber-50/60 border border-amber-200 p-3">
+                    <Field label="当前管理员密码" required>
+                      <Input
+                        type="password"
+                        autoComplete="current-password"
+                        disabled={issuing}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="输入当前管理员密码"
+                        required
+                      />
+                    </Field>
+                    {user?.totp_enabled && (
+                      <Field label="6 位两步验证动态口令" required>
+                        <Input
+                          inputMode="numeric"
+                          autoComplete="one-time-code"
+                          maxLength={6}
+                          disabled={issuing}
+                          value={totpCode}
+                          onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          placeholder="000000"
+                          className="font-mono tracking-[0.2em]"
+                          required
+                        />
+                      </Field>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    loading={issuing}
+                    disabled={
+                      credType === 'secret' &&
+                      revealSecretOnce &&
+                      (!password.trim() || Boolean(user?.totp_enabled && totpCode.trim().length < 6))
+                    }
+                    icon={<KeyRound className="w-3.5 h-3.5" />}
+                  >
+                    {issuing
+                      ? '正在向 Microsoft Graph 签发并验证…'
+                      : autoApply
+                        ? `一键签发并热切换${credType === 'certificate' ? '长效证书' : '长效密钥'}`
+                        : `仅在云端签发${credType === 'certificate' ? '长效证书' : '长效密钥'}`}
+                  </Button>
+                </div>
+              </form>
+
+              {issuedResult && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 text-xs space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-emerald-900 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      已成功签发「{issuedResult.display_name}」· 实际到期时间：
+                      <span className="font-mono">{issuedResult.effective_end_date_time}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {issuedResult.token_verified && <Badge tone="success">STS 令牌实测通过</Badge>}
+                      {issuedResult.auto_applied && <Badge tone="primary">已加密切换至本面板</Badge>}
+                    </div>
+                  </div>
+                  {issuedResult.policy_fallback_applied && (
+                    <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                      提示：该租户启用了 <code className="font-mono">appManagementPolicy</code> 凭证寿命上限（原始请求{' '}
+                      <code className="font-mono">{issuedResult.requested_end_date_time}</code> 被策略拦截），系统已自动回退并签发该租户策略允许的最长有效期。
+                    </p>
+                  )}
+                  {issuedResult.secret_text_once && (
+                    <div className="bg-white border border-amber-300 rounded-lg p-2.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-amber-900">
+                          单次明文密钥（关闭弹窗后永不再回显，请妥善加密保管）：
+                        </span>
+                        <CopyButton value={issuedResult.secret_text_once} label="复制密钥" />
+                      </div>
+                      <div className="font-mono text-[11.5px] text-slate-900 break-all select-all">
+                        {issuedResult.secret_text_once}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Live Entra Credentials Inventory */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-700">
+                    <span>X.509 公钥证书 ({inventory.certificates.length})</span>
+                    {org && inventory.current_auth_type === 'certificate' && org.has_certificate && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          api
+                            .downloadOrgCertificate(org.id, `${org.name}.cer`)
+                            .catch((e) => showToast(e.message || '下载失败', 'error'))
+                        }
+                        className="text-blue-600 hover:underline font-normal cursor-pointer"
+                      >
+                        下载当前 .cer
+                      </button>
+                    )}
+                  </div>
+                  {inventory.certificates.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-400">云端暂无 X.509 公钥证书</div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 text-xs">
+                      {inventory.certificates.map((c) => (
+                        <div key={c.key_id} className="p-2.5 flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-medium text-slate-800 truncate">{c.display_name}</span>
+                              {c.is_active_in_panel && <Badge tone="primary">当前面板使用中</Badge>}
+                              {renderRemainingBadge(c.days_remaining, c.is_expired)}
+                            </div>
+                            {c.thumbprint && (
+                              <div className="font-mono text-[11px] text-slate-500 truncate" title={c.thumbprint}>
+                                指纹: {c.thumbprint.slice(0, 16)}…
+                              </div>
+                            )}
+                            <div className="text-[11px] text-slate-400 tabular-nums">
+                              到期: {c.end_date_time ? formatDateOnly(c.end_date_time) : '未知'}
+                            </div>
+                          </div>
+                          {inventory.can_manage_credentials && !c.is_active_in_panel && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={issuing || deleting}
+                              title="从 Entra 移除此旧证书"
+                              onClick={() =>
+                                setDeletingTarget({
+                                  type: 'certificate',
+                                  keyId: c.key_id,
+                                  label: `证书「${c.display_name}」`,
+                                })
+                              }
+                            >
+                              <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                            </Button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-700">
+                    <span>客户端密钥 Client Secrets ({inventory.secrets.length})</span>
+                    <span className="text-[11px] font-normal text-slate-400">仅显示掩码前缀</span>
+                  </div>
+                  {inventory.secrets.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-400">云端暂无客户端密钥（纯证书零密钥更安全）</div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 text-xs">
+                      {inventory.secrets.map((s) => (
+                        <div key={s.key_id} className="p-2.5 flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-medium text-slate-800 truncate">{s.display_name}</span>
+                              {s.is_active_in_panel && <Badge tone="primary">当前面板使用中</Badge>}
+                              {renderRemainingBadge(s.days_remaining, s.is_expired)}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-500 truncate">
+                              掩码: {s.hint ? `${s.hint}••••••••` : '••••••••'} · ID: {s.key_id.slice(0, 8)}
+                            </div>
+                            <div className="text-[11px] text-slate-400 tabular-nums">
+                              到期: {s.end_date_time ? formatDateOnly(s.end_date_time) : '未知'}
+                            </div>
+                          </div>
+                          {inventory.can_manage_credentials && !s.is_active_in_panel && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={issuing || deleting}
+                              title="从 Entra 移除此旧密钥"
+                              onClick={() =>
+                                setDeletingTarget({
+                                  type: 'secret',
+                                  keyId: s.key_id,
+                                  label: `密钥「${s.display_name}」`,
+                                })
+                              }
+                            >
+                              <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                            </Button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          ) : null}
+        </div>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deletingTarget)}
+        title="移除云端旧凭证"
+        message={
+          <>
+            确定从 Microsoft Entra 应用注册中永久移除 <strong>{deletingTarget?.label}</strong> 吗？请确保没有其他外部程序仍在使用该旧凭证。
+          </>
+        }
+        confirmText="确认移除"
+        danger
+        loading={deleting}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeletingTarget(null)}
+      />
+    </>
+  )
+}
+
