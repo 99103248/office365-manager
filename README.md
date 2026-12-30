@@ -107,18 +107,18 @@ m365.example.com {
 
 ### 4. 多全局本地一键批量初始化脚本（免手点网页、防串号关联）
 
-当需要接入多个开发版 / 教育版全局时，可在**你自己的本地电脑**运行仓库自带的交互式批量初始化脚本（基于微软官方 Azure CLI `az login --use-device-code`），无需逐个去 Entra 网页后台手动点选：
+当需要接入多个开发版 / 教育版全局时，可在**你自己的本地电脑**运行仓库自带的交互式批量初始化脚本（基于微软官方 `Microsoft Graph Command Line Tools` 纯内存 OAuth 2.0 设备码授权流，**无需安装 Azure CLI**），无需逐个去 Entra 网页后台手动点选：
 
-- **跨环境物理隔离**：采用设备码模式，可在每个全局各自独立的指纹浏览器窗口或无痕窗口确认授权（零浏览器 Cookie 混用、全局管理员账密绝不经过云服务器机房 IP），每完成 1 个全局立即彻底销毁临时 `AZURE_CONFIG_DIR` 令牌缓存。
+- **跨环境物理隔离**：采用设备码模式，可在每个全局各自独立的指纹浏览器窗口或无痕窗口确认授权（零浏览器 Cookie 混用、零本地令牌缓存落盘、全局管理员账密绝不经过云服务器机房 IP），并在登录后自动预检当前账号是否具备全局管理员权限。
 - **一户一证 + 最小权限**：为每个全局独立生成全新 RSA-2048 X.509 证书，自动创建应用注册、上传公钥、授予上述 **6 项最小应用权限**管理员同意并分配 **`User Administrator`** 角色，增量汇总至同一个 `o365_orgs_import.json`（仅当前系统用户可读）。
 
 ```powershell
-# Windows (支持 Windows PowerShell 5.1 与 PowerShell 7+，仅需安装 Azure CLI: winget install -e --id Microsoft.AzureCLI)
-powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap-multi-orgs.ps1
+# Windows (零外部依赖，原生支持 Windows PowerShell 5.1 与 PowerShell 7+)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-multi-orgs.ps1
 ```
 
 ```bash
-# macOS / Linux (需安装 az、openssl、python3)
+# macOS / Linux (仅需系统自带 openssl 与 python3，无需安装 az CLI)
 ./scripts/bootstrap-multi-orgs.sh
 ```
 
