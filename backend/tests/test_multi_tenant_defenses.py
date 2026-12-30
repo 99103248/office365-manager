@@ -584,6 +584,7 @@ sys.exit(0)
 
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["O365_BOOTSTRAP_AUTH_MODE"] = "az"
 
     proc = subprocess.run(
         [str(script_path), "--output", str(out_json), "--days", "365"],
@@ -667,4 +668,39 @@ sys.exit(0)
         pkcs1_pem,
     )
     assert len(jwt_token.split(".")) == 3
+
+
+def test_bootstrap_ps1_utf8_bom_and_graph_cli_oauth_scopes():
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    ps1_path = repo_root / "scripts" / "bootstrap-multi-orgs.ps1"
+    sh_path = repo_root / "scripts" / "bootstrap-multi-orgs.sh"
+
+    ps1_bytes = ps1_path.read_bytes()
+    # Windows PowerShell 5.1 strictly requires a 3-byte UTF-8 BOM to avoid CP936 misparsing of Chinese literals
+    assert ps1_bytes.startswith(b"\xef\xbb\xbf"), "bootstrap-multi-orgs.ps1 must start with UTF-8 BOM for PowerShell 5.1"
+
+    ps1_text = ps1_bytes.decode("utf-8-sig")
+    sh_text = sh_path.read_text(encoding="utf-8")
+
+    # Both scripts must use Microsoft Graph Command Line Tools (14d82eec-...) rather than Azure CLI's 04b07795
+    # so AppRoleAssignment.ReadWrite.All and RoleManagement.ReadWrite.Directory delegated scopes are granted
+    required_Scopes = [
+        "14d82eec-204b-4c2f-b7e8-296a70dab67e",
+        "AppRoleAssignment.ReadWrite.All",
+        "RoleManagement.ReadWrite.Directory",
+        "Application.ReadWrite.All",
+        "Organization.Read.All",
+        "Directory.Read.All",
+    ]
+    for token in required_Scopes:
+        assert token in ps1_text, f"Missing {token} in bootstrap-multi-orgs.ps1"
+        assert token in sh_text, f"Missing {token} in bootstrap-multi-orgs.sh"
+
+    assert "& az " not in ps1_text
+    assert "az.cmd" not in ps1_text
+    assert ps1_text.count("{") == ps1_text.count("}")
+    assert ps1_text.count("(") == ps1_text.count(")")
+
 

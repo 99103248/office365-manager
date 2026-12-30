@@ -10,7 +10,7 @@
     4. 严格执行「最小权限安全模式」：仅授予 6 项 Graph 应用程序权限 + User Administrator 目录角色，
        从微软云端底层硬件级隔离全局管理员。
     5. 每完成 1 个全局即刻增量保存至 JSON 文件（仅当前系统用户可读，按 tenant_id 自动防重/更新），
-       并立即彻底销毁本轮临时 AZURE_CONFIG_DIR 令牌缓存。
+       并立即清空本轮内存访问令牌与临时目录（无需安装 Azure CLI，零本地令牌缓存落盘）。
 
 .PARAMETER OutputFile
     导出的面板批量导入 JSON 文件路径（默认：.\o365_orgs_import.json）
@@ -44,11 +44,12 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Net.Http
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
-    Write-Host "❌ 未检测到 Azure CLI (az)。请先在终端执行以下命令安装后重开窗口：" -ForegroundColor Red
-    Write-Host "   winget install -e --id Microsoft.AzureCLI" -ForegroundColor Yellow
-    exit 1
-}
+# 微软官方第一方公开客户端: Microsoft Graph Command Line Tools (Connect-MgGraph 官方 AppId)
+# 相比 Azure CLI (04b07795-...) 仅预授权 Directory.AccessAsUser.All，该官方客户端支持显式申请
+# AppRoleAssignment.ReadWrite.All 与 RoleManagement.ReadWrite.Directory 委托权限（无需本机安装 az CLI）
+$GraphCliClientId = "14d82eec-204b-4c2f-b7e8-296a70dab67e"
+$GlobalAdminTemplateId = "62e90394-69f5-4237-9190-012177145e10"
+$PrivRoleAdminTemplateId = "e8611ab8-c189-46e8-94e1-60213ab1f814"
 
 function Write-Utf8NoBom {
     param([string]$Path, [string]$Content)
@@ -286,24 +287,147 @@ $RequiredPerms = @(
     "Domain.Read.All"
 )
 
-$origAzConfigDir = $env:AZURE_CONFIG_DIR
-$activeTmpDir = $null
+$script:activeTmpDir = $null
+
+function Decode-JwtPayload {
+    param([string]$Jwt)
+    try {
+        $parts = $Jwt.Split('.')
+        if ($parts.Length -lt 2) { return $null }
+        $b64 = $parts[1].Replace('-', '+').Replace('_', '/')
+        switch ($b64.Length % 4) {
+            2 { $b64 += "==" }
+            3 { $b64 += "=" }
+        }
+        $bytes = [Convert]::FromBase64String($b64)
+        return ([System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json)
+    }
+    catch {
+        return $null
+    }
+}
+
+function Invoke-OAuthFormPost {
+    param(
+        [string]$Url,
+        [hashtable]$Fields
+    )
+    $pairs = foreach ($k in $Fields.Keys) {
+        "{0}={1}" -f [Uri]::EscapeDataString([string]$k), [Uri]::EscapeDataString([string]$Fields[$k])
+    }
+    $bodyStr = $pairs -join "&"
+    $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, $Url)
+    try {
+        $req.Content = New-Object System.Net.Http.StringContent($bodyStr, [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded")
+        $resp = $script:graphHttpClient.SendAsync($req).GetAwaiter().GetResult()
+        try {
+            $bytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+            $text = if ($bytes -and $bytes.Length -gt 0) { [System.Text.Encoding]::UTF8.GetString($bytes) } else { "{}" }
+            return @{
+                StatusCode = [int]$resp.StatusCode
+                Body       = ($text | ConvertFrom-Json)
+                RawText    = $text
+            }
+        }
+        finally {
+            $resp.Dispose()
+        }
+    }
+    finally {
+        $req.Dispose()
+    }
+}
+
+function Invoke-GraphDeviceCodeLogin {
+    param(
+        [string]$CloudEnv,
+        [string]$GraphResource,
+        [string]$TenantHint = "organizations"
+    )
+    $authHost = if ($CloudEnv -eq "china") { "https://login.partner.microsoftonline.cn" } else { "https://login.microsoftonline.com" }
+    $authBase = "$authHost/$TenantHint/oauth2/v2.0"
+    $scopes = (@(
+        "openid",
+        "profile",
+        "$GraphResource/User.Read",
+        "$GraphResource/Directory.Read.All",
+        "$GraphResource/Organization.Read.All",
+        "$GraphResource/Application.ReadWrite.All",
+        "$GraphResource/AppRoleAssignment.ReadWrite.All",
+        "$GraphResource/RoleManagement.ReadWrite.Directory"
+    ) -join " ")
+
+    $dcResp = Invoke-OAuthFormPost -Url "$authBase/devicecode" -Fields @{
+        client_id = $GraphCliClientId
+        scope     = $scopes
+    }
+    if ($dcResp.StatusCode -ne 200 -or -not $dcResp.Body.device_code) {
+        throw "发起设备码请求失败 (HTTP $($dcResp.StatusCode)): $($dcResp.RawText)"
+    }
+
+    $dc = $dcResp.Body
+    $copiedHint = ""
+    try {
+        Set-Clipboard -Value ([string]$dc.user_code) -ErrorAction Stop
+        $copiedHint = " (已自动复制到剪贴板，可直接 Ctrl+V 粘贴)"
+    }
+    catch {}
+
+    Write-Host ""
+    Write-Host "🔒 请在【该全局管理员所属的独立浏览器窗口 / 无痕窗口】中完成设备码授权：" -ForegroundColor Green
+    Write-Host "   1. 打开网址 : " -NoNewline
+    Write-Host "$($dc.verification_uri)" -ForegroundColor Cyan
+    Write-Host "   2. 输入代码 : " -NoNewline
+    Write-Host "$($dc.user_code)" -ForegroundColor Yellow -NoNewline
+    Write-Host "$copiedHint" -ForegroundColor DarkGray
+    Write-Host "   3. 请务必登录该租户的【全局管理员 (Global Administrator)】账号，并在权限确认页点击【接受 / Accept】！" -ForegroundColor White
+    Write-Host ""
+    Write-Host "⏳ 正在等待浏览器完成授权确认..." -ForegroundColor DarkGray
+
+    $pollInterval = if ($dc.interval -and [int]$dc.interval -gt 0) { [int]$dc.interval } else { 5 }
+    $expiresIn = if ($dc.expires_in -and [int]$dc.expires_in -gt 0) { [int]$dc.expires_in } else { 900 }
+    $deadline = [DateTime]::UtcNow.AddSeconds($expiresIn)
+
+    while ([DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Seconds $pollInterval
+        $tokResp = Invoke-OAuthFormPost -Url "$authBase/token" -Fields @{
+            grant_type  = "urn:ietf:params:oauth:grant-type:device_code"
+            client_id   = $GraphCliClientId
+            device_code = [string]$dc.device_code
+        }
+        if ($tokResp.StatusCode -eq 200 -and $tokResp.Body.access_token) {
+            return [string]$tokResp.Body.access_token
+        }
+        $errCode = [string]$tokResp.Body.error
+        if ($errCode -eq "authorization_pending") {
+            continue
+        }
+        elseif ($errCode -eq "slow_down") {
+            $pollInterval += 5
+            continue
+        }
+        elseif ($errCode -eq "authorization_declined") {
+            throw "你在浏览器中拒绝了授权请求"
+        }
+        elseif ($errCode -eq "expired_token") {
+            throw "设备码已超时过期，请重试"
+        }
+        else {
+            throw "令牌获取失败 ($errCode): $($tokResp.Body.error_description)"
+        }
+    }
+    throw "等待浏览器设备码确认超时"
+}
 
 function Clear-RoundSession {
     $script:currentGraphToken = $null
     if ($script:activeTmpDir -and (Test-Path -LiteralPath $script:activeTmpDir)) {
-        try {
-            $env:AZURE_CONFIG_DIR = $script:activeTmpDir
-            & az logout --only-show-errors 2>$null | Out-Null
-        }
-        catch {}
         try {
             Remove-Item -LiteralPath $script:activeTmpDir -Recurse -Force -ErrorAction SilentlyContinue
         }
         catch {}
     }
     $script:activeTmpDir = $null
-    $env:AZURE_CONFIG_DIR = $script:origAzConfigDir
 }
 
 Write-Host "========================================================================" -ForegroundColor Cyan
@@ -313,6 +437,7 @@ Write-Host "  输出文件 : $resolvedOut (仅当前系统用户可读写)"
 Write-Host "  应用名称 : $AppName"
 Write-Host "  证书期限 : $CertDays 天 (每户独立签发全新 RSA-2048 证书)"
 Write-Host "  权限模式 : 6 项最小 Graph 应用权限 + User Administrator (物理隔离全局管理员)"
+Write-Host "  登录机制 : 纯内存 OAuth2 设备码流 (无需安装 Azure CLI，零本地令牌落盘)"
 Write-Host "========================================================================" -ForegroundColor Cyan
 
 $round = 0
@@ -344,25 +469,28 @@ try {
             continue
         }
 
-        $azCloudName = if ($cloudEnv -eq "china") { "AzureChinaCloud" } else { "AzureCloud" }
+        $tenantHint = "organizations"
+        if ($cloudEnv -eq "china") {
+            $cnInput = (Read-Host "请输入世纪互联租户域名或 Tenant ID (例如 xxx.partner.onmschina.cn)").Trim()
+            if ([string]::IsNullOrWhiteSpace($cnInput)) {
+                Write-Host "⚠️ 世纪互联设备码登录需指定租户域名或 Tenant ID。" -ForegroundColor Yellow
+                $round--
+                continue
+            }
+            $tenantHint = $cnInput
+        }
+
         $graphResource = if ($cloudEnv -eq "china") { "https://microsoftgraph.chinacloudapi.cn" } else { "https://graph.microsoft.com" }
         $graphBase = "$graphResource/v1.0"
 
-        # 创建本轮独立临时 AZURE_CONFIG_DIR，物理隔离跨全局会话缓存
-        $activeTmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("o365-bootstrap-" + [Guid]::NewGuid().ToString("N"))
-        New-Item -ItemType Directory -Path $activeTmpDir -Force | Out-Null
-        $env:AZURE_CONFIG_DIR = $activeTmpDir
+        $script:activeTmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("o365-bootstrap-" + [Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $script:activeTmpDir -Force | Out-Null
 
-        & az cloud set --name $azCloudName --only-show-errors | Out-Null
-
-        Write-Host ""
-        Write-Host "🔒 请在【该全局专属的独立浏览器窗口 / 无痕窗口】中打开下方提示的网址并输入设备码：" -ForegroundColor Green
-        Write-Host "   （提示：若独立浏览器窗口已登录该全局管理员，直接确认即可，无需重输密码）" -ForegroundColor DarkGray
-        Write-Host ""
-
-        $loginOut = & az login --use-device-code --allow-no-subscriptions --only-show-errors -o json
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "❌ 登录已取消或失败，已清理本轮临时会话。" -ForegroundColor Red
+        try {
+            $script:currentGraphToken = Invoke-GraphDeviceCodeLogin -CloudEnv $cloudEnv -GraphResource $graphResource -TenantHint $tenantHint
+        }
+        catch {
+            Write-Host "❌ 登录已取消或失败: $($_.Exception.Message)" -ForegroundColor Red
             Clear-RoundSession
             $cont = Read-Host "是否继续下一个全局？[Y/n]"
             if ($cont -match '^[Nn]') { break }
@@ -370,28 +498,58 @@ try {
         }
 
         try {
-            $loggedTenantId = ""
+            # 预检当前登录账号身份与激活的管理员目录角色，防止误用非全局管理员账号导致半途 403
+            $meInfo = Invoke-AzGraphRest -Method "GET" -Url "$graphBase/me?`$select=id,displayName,userPrincipalName"
+            $upn = if ($meInfo -and $meInfo.userPrincipalName) { [string]$meInfo.userPrincipalName } else { "未知账号" }
+            $roleNames = @()
+            $hasPrivAdmin = $false
+            $roleQuerySucceeded = $false
+
+            $myRolesResp = $null
             try {
-                $parsedLogin = (($loginOut -join "`n") | ConvertFrom-Json)
-                if ($parsedLogin) {
-                    $firstEntry = @($parsedLogin)[0]
-                    if ($firstEntry.tenantId) { $loggedTenantId = [string]$firstEntry.tenantId }
-                    elseif ($firstEntry.homeTenantId) { $loggedTenantId = [string]$firstEntry.homeTenantId }
+                $myRolesResp = Invoke-AzGraphRest -Method "GET" -Url "$graphBase/me/transitiveMemberOf/microsoft.graph.directoryRole?`$select=id,displayName,roleTemplateId"
+                $roleQuerySucceeded = $true
+            }
+            catch {
+                try {
+                    $myRolesResp = Invoke-AzGraphRest -Method "GET" -Url "$graphBase/me/memberOf/microsoft.graph.directoryRole?`$select=id,displayName,roleTemplateId"
+                    $roleQuerySucceeded = $true
+                }
+                catch {}
+            }
+
+            if ($myRolesResp -and $myRolesResp.value) {
+                foreach ($dr in $myRolesResp.value) {
+                    if ($dr.displayName) { $roleNames += [string]$dr.displayName }
+                    $tplId = ([string]$dr.roleTemplateId).ToLowerInvariant()
+                    if ($tplId -in @($GlobalAdminTemplateId, $PrivRoleAdminTemplateId)) {
+                        $hasPrivAdmin = $true
+                    }
                 }
             }
-            catch {}
 
-            $tokArgs = @("account", "get-access-token", "--resource", $graphResource, "--query", "accessToken", "-o", "tsv", "--only-show-errors")
-            if (-not [string]::IsNullOrWhiteSpace($loggedTenantId)) {
-                $tokArgs += @("--tenant", $loggedTenantId)
+            $jwtClaims = Decode-JwtPayload -Jwt $script:currentGraphToken
+            if ($jwtClaims -and $jwtClaims.wids) {
+                foreach ($wid in @($jwtClaims.wids)) {
+                    $widLower = ([string]$wid).ToLowerInvariant()
+                    if ($widLower -in @($GlobalAdminTemplateId, $PrivRoleAdminTemplateId)) {
+                        $hasPrivAdmin = $true
+                        if ($roleNames.Count -eq 0) {
+                            $roleNames += "Global/Privileged Role Administrator"
+                        }
+                    }
+                }
             }
-            $tokOut = & az @tokArgs
-            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($tokOut -join "").Trim())) {
-                $tokOut = & az account get-access-token --resource-type ms-graph --query accessToken -o tsv --only-show-errors
+
+            $roleSummary = if ($roleNames.Count -gt 0) { ($roleNames -join ", ") } else { "普通成员 / 无激活管理员角色" }
+            Write-Host "👤 当前登录账号: $upn | 目录角色: $roleSummary" -ForegroundColor Cyan
+
+            $grantedScopes = if ($jwtClaims -and $jwtClaims.scp) { ([string]$jwtClaims.scp).Split(' ') } else { @() }
+            if ($roleQuerySucceeded -and (-not $hasPrivAdmin)) {
+                throw "当前浏览器登录的账号「$upn」不具备全局管理员权限（当前角色: $roleSummary）。授予 Microsoft Graph 应用权限必须使用【全局管理员 (Global Administrator)】或【特权角色管理员】账号登录（若租户启用了 PIM，请先在 Entra 后台激活角色）。"
             }
-            $script:currentGraphToken = ($tokOut -join "").Trim()
-            if ([string]::IsNullOrWhiteSpace($script:currentGraphToken)) {
-                throw "无法从 Azure CLI 获取 Microsoft Graph 访问令牌"
+            if ($grantedScopes.Count -gt 0 -and ($grantedScopes -notcontains "AppRoleAssignment.ReadWrite.All")) {
+                throw "当前访问令牌缺少 AppRoleAssignment.ReadWrite.All 委托权限（已获取: $($jwtClaims.scp)），请在设备码登录弹窗中点击「接受 / Accept」完成授权。"
             }
 
             Write-Host "⏳ 正在读取租户基本信息..."
@@ -470,7 +628,7 @@ try {
                 }
             )
 
-            $appPayloadPath = Join-Path $activeTmpDir "app_payload.json"
+            $appPayloadPath = Join-Path $script:activeTmpDir "app_payload.json"
             $clientId = ""
             if ($existingApps.value -and $existingApps.value.Count -gt 0) {
                 $appObj = $existingApps.value[0]
@@ -480,19 +638,9 @@ try {
                 if ($appObj.keyCredentials) {
                     foreach ($kc in $appObj.keyCredentials) {
                         $normEnd = Format-GraphIsoDate -Value $kc.endDateTime
-                        $normStart = Format-GraphIsoDate -Value $kc.startDateTime
                         $endStr = if ($normEnd) { $normEnd } else { "9999" }
                         if ($endStr -gt $nowIso) {
-                            $keptCreds += @{
-                                customKeyIdentifier = $kc.customKeyIdentifier
-                                displayName         = $kc.displayName
-                                endDateTime         = $normEnd
-                                key                 = $null
-                                keyId               = $kc.keyId
-                                startDateTime       = $normStart
-                                type                = $kc.type
-                                usage               = $kc.usage
-                            }
+                            $keptCreds += $kc
                         }
                     }
                 }
@@ -502,7 +650,15 @@ try {
                     keyCredentials         = ($keptCreds + @($newKeyCred))
                 }
                 Write-Utf8NoBom -Path $appPayloadPath -Content ($patchObj | ConvertTo-Json -Depth 10 -Compress)
-                Invoke-AzGraphRest -Method "PATCH" -Url "$graphBase/applications/$appObjId" -BodyFile $appPayloadPath | Out-Null
+                try {
+                    Invoke-AzGraphRest -Method "PATCH" -Url "$graphBase/applications/$appObjId" -BodyFile $appPayloadPath | Out-Null
+                }
+                catch {
+                    # 若保留历史证书元数据触发 Graph 时间戳精度或配额校验，安全回退为仅绑定本次全新证书
+                    $patchObj.keyCredentials = @($newKeyCred)
+                    Write-Utf8NoBom -Path $appPayloadPath -Content ($patchObj | ConvertTo-Json -Depth 10 -Compress)
+                    Invoke-AzGraphRest -Method "PATCH" -Url "$graphBase/applications/$appObjId" -BodyFile $appPayloadPath | Out-Null
+                }
             }
             else {
                 $createObj = @{
@@ -519,7 +675,7 @@ try {
             # 4. 确保服务主体就绪并授予 6 项最小权限管理员同意
             Write-Host "⏳ [4/5] 正在确保企业应用服务主体就绪并授予 6 项最小权限管理员同意..."
             $appSpId = ""
-            $spCreateFile = Join-Path $activeTmpDir "sp_create.json"
+            $spCreateFile = Join-Path $script:activeTmpDir "sp_create.json"
             Write-Utf8NoBom -Path $spCreateFile -Content (@{ appId = $clientId } | ConvertTo-Json -Compress)
 
             for ($attempt = 1; $attempt -le 5; $attempt++) {
@@ -556,7 +712,7 @@ try {
             foreach ($perm in $RequiredPerms) {
                 $rid = $roleIdMap[$perm]
                 if ($grantedRoleIds.ContainsKey($rid)) { continue }
-                $grantFile = Join-Path $activeTmpDir "grant_$rid.json"
+                $grantFile = Join-Path $script:activeTmpDir "grant_$rid.json"
                 Write-Utf8NoBom -Path $grantFile -Content (@{
                     principalId = $appSpId
                     resourceId  = $graphSpId
@@ -571,6 +727,9 @@ try {
                         break
                     }
                     catch {
+                        if ($_.Exception.Message -match "Permission being assigned already exists") {
+                            break
+                        }
                         if ($attempt -eq 4) { throw }
                         Start-Sleep -Seconds 2
                     }
@@ -600,8 +759,9 @@ try {
             }
             catch {}
 
+            $lastUaErr = ""
             if (-not $hasUa) {
-                $uaBodyFile = Join-Path $activeTmpDir "assign_ua.json"
+                $uaBodyFile = Join-Path $script:activeTmpDir "assign_ua.json"
                 Write-Utf8NoBom -Path $uaBodyFile -Content (@{
                     principalId      = $appSpId
                     roleDefinitionId = $uaRoleDefId
@@ -615,6 +775,11 @@ try {
                         break
                     }
                     catch {
+                        if ($_.Exception.Message -match "RoleAssignmentExists|conflicting object") {
+                            $hasUa = $true
+                            break
+                        }
+                        $lastUaErr = $_.Exception.Message
                         Start-Sleep -Seconds 2
                     }
                 }
@@ -624,7 +789,7 @@ try {
                 Write-Host "   ✓ 已分配 User Administrator 目录角色（未授予任何特权角色管理员权限）" -ForegroundColor Green
             }
             else {
-                Write-Host "   ⚠️ 自动分配 User Administrator 未成功，请确认登录账号具备全局管理员权限。" -ForegroundColor Yellow
+                Write-Host "   ⚠️ 自动分配 User Administrator 未成功: $lastUaErr" -ForegroundColor Yellow
             }
 
             # 6. 增量写入输出 JSON 文件并彻底清理本轮会话
