@@ -169,7 +169,7 @@ export function Menu({
             ? 'inline-flex items-center justify-center rounded-lg transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed'
             : cn(
                 'inline-flex items-center justify-center gap-1.5 font-medium bg-white text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 hover:border-slate-300 shadow-xs transition-colors whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed',
-                size === 'sm' ? 'h-10 px-3 text-sm' : 'h-11 px-3.5 text-sm',
+                size === 'sm' ? 'h-8 px-3 text-xs' : 'h-9 px-3.5 text-sm',
               ),
           className,
         )}

@@ -115,6 +115,7 @@ export function UserList({
   const [statusFilter, setStatusFilter] = useState('')
   const [roleFilter, setRoleFilter] = useState('')
   const [domainFilter, setDomainFilter] = useState('')
+  const [skuFilter, setSkuFilter] = useState('')
   const [showAllRoles, setShowAllRoles] = useState(false)
 
   const [selection, setSelectedIds] = useState<string[]>([])
@@ -132,7 +133,13 @@ export function UserList({
   const [disableRevoke, setDisableRevoke] = useState(true)
   const [allowPrivilegedDisable, setAllowPrivilegedDisable] = useState(false)
   const [batchConfirm, setBatchConfirm] = useState<null | {
-    action: 'enable' | 'disable' | 'revoke_sessions' | 'delete'
+    action:
+      | 'enable'
+      | 'disable'
+      | 'revoke_sessions'
+      | 'delete'
+      | 'disable_password_expiration'
+      | 'enable_password_expiration'
     ids: string[]
     labels: string[]
   }>(null)
@@ -145,11 +152,23 @@ export function UserList({
   }>(null)
 
   const waiting = searchInput.trim() !== search
-  const queryKey = 'users:' + orgId + ':' + JSON.stringify([search, expanded, roleFilter, domainFilter, statusFilter, page, pageSize])
+  const queryKey =
+    'users:' +
+    orgId +
+    ':' +
+    JSON.stringify([search, expanded, roleFilter, domainFilter, skuFilter, statusFilter, page, pageSize])
   const { data, error, fetching: reading, refetch } = useQuery<PaginatedResponse<UserRow>>(
     waiting ? null : queryKey,
     (signal, refresh) => api.listUsers(orgId, {
-      refresh, search, expanded, role_id: roleFilter, domain: domainFilter, account_enabled: statusFilter, page, page_size: pageSize,
+      refresh,
+      search,
+      expanded,
+      role_id: roleFilter,
+      domain: domainFilter,
+      sku_id: skuFilter,
+      account_enabled: statusFilter,
+      page,
+      page_size: pageSize,
     }, signal),
     { staleTime: 60_000 },
   )
@@ -157,7 +176,7 @@ export function UserList({
   const locked = fetching || !!error || !data
   const loading = locked && !error
   const optimistic = useOrgOptimistic(orgId)
-  const noFilters = !search && !roleFilter && !domainFilter && !statusFilter
+  const noFilters = !search && !roleFilter && !domainFilter && !skuFilter && !statusFilter
 
   const rawUsers = data?.items || []
   const { users, total, hiddenCount, prependedIds } = useMemo(() => {
@@ -241,8 +260,8 @@ export function UserList({
   const stateUnknown = selectedUsers.some(u => u.account_enabled == null)
   const stateHint = stateUnknown ? '请先取消选择状态未核实的账号' : undefined
   const hasProtected = selectedUsers.some((u) => u.roles_unknown || u.roles.length > 0)
-  const hasFilters = Boolean(searchInput.trim() || statusFilter || roleFilter || domainFilter)
-  const filterCount = [statusFilter, roleFilter, domainFilter].filter(Boolean).length
+  const hasFilters = Boolean(searchInput.trim() || statusFilter || roleFilter || domainFilter || skuFilter)
+  const filterCount = [statusFilter, roleFilter, domainFilter, skuFilter].filter(Boolean).length
   const roleOptions = showAllRoles && allRoles.length > 0 ? allRoles : activatedRoles
 
   const clearFilters = () => {
@@ -250,6 +269,7 @@ export function UserList({
     setStatusFilter('')
     setRoleFilter('')
     setDomainFilter('')
+    setSkuFilter('')
     setPage(1)
   }
 
@@ -282,6 +302,7 @@ export function UserList({
     if (search) qs.set('search', search)
     if (roleFilter) qs.set('role_id', roleFilter)
     if (domainFilter) qs.set('domain', domainFilter)
+    if (skuFilter) qs.set('sku_id', skuFilter)
     if (statusFilter === 'true' || statusFilter === 'false') qs.set('account_enabled', statusFilter)
     setExporting(true)
     downloadFile(`/api/orgs/${orgId}/users/export?${qs}`, `users.${fmt}`)
@@ -326,6 +347,10 @@ export function UserList({
           markUsersDeleted(orgId, okIds, total)
         } else if (action === 'enable' || action === 'disable') {
           markUsersPatched(orgId, okIds, { account_enabled: action === 'enable' })
+        } else if (action === 'disable_password_expiration' || action === 'enable_password_expiration') {
+          markUsersPatched(orgId, okIds, {
+            password_never_expires: action === 'disable_password_expiration',
+          })
         } else if (action === 'assign_licenses' && opts.skuIds?.length) {
           const addLicenses = opts.skuIds.map((sid) => ({
             sku_id: sid,
@@ -480,6 +505,23 @@ export function UserList({
               className="sm:w-auto sm:min-w-[130px]" aria-label="状态筛选">
               <option value="">全部状态</option><option value="true">仅启用</option><option value="false">仅禁用</option>
             </Select>
+            <Select
+              value={skuFilter}
+              onChange={(e) => {
+                setPage(1)
+                setSkuFilter(e.target.value)
+              }}
+              className="sm:w-auto sm:max-w-[260px]"
+              aria-label="按许可筛选"
+            >
+              <option value="">全部许可</option>
+              <option value="unlicensed">未分配许可</option>
+              {sortCoreSkusFirst(skus).map((s) => (
+                <option key={s.sku_id} value={s.sku_id}>
+                  {s.product_name}
+                </option>
+              ))}
+            </Select>
             {verifiedDomains.length > 1 && <Select value={domainFilter}
               onChange={e => { setPage(1); setDomainFilter(e.target.value) }}
               className="sm:w-auto sm:max-w-[275px]" aria-label="按域名筛选">
@@ -565,6 +607,7 @@ export function UserList({
                   const isProtected = Boolean(u.roles_unknown || u.roles.length > 0)
                   const orderedLics = sortCoreSkusFirst(u.licenses)
                   const extraLics = Math.max(0, orderedLics.length - 2)
+                  const deptTitle = [u.department, u.job_title].filter(Boolean).join(' · ')
                   return (
                     <div
                       key={u.id}
@@ -582,7 +625,7 @@ export function UserList({
                       </label>
                       <UserAvatar name={u.display_name} upn={u.user_principal_name} size="md" className="mt-0.5" />
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                           <button type="button" className="text-sm text-left font-semibold text-slate-900 truncate" aria-label={`打开 ${u.user_principal_name}`}>{u.display_name || u.user_principal_name}</button>
                           {prependedIds.has(u.id) && <Badge tone="primary">同步中</Badge>}
                           {u.account_enabled == null ? <Badge tone="warning">状态未核实</Badge> : u.account_enabled ? (
@@ -590,6 +633,8 @@ export function UserList({
                           ) : (
                             <Badge tone="danger">禁用</Badge>
                           )}
+                          {u.password_never_expires && <Badge tone="neutral">永不过期</Badge>}
+                          {u.on_premises_sync_enabled && <Badge tone="neutral">AD 同步</Badge>}
                           {u.roles_unknown ? (
                             <Badge tone="warning">未核实</Badge>
                           ) : u.roles.length > 0 ? (
@@ -602,6 +647,7 @@ export function UserList({
                         <div className="text-[12.5px] font-mono text-slate-500 break-all leading-tight mt-0.5">
                           {u.user_principal_name}
                         </div>
+                        {deptTitle && <div className="text-xs text-slate-400 truncate mt-0.5">{deptTitle}</div>}
                         {u.licenses_unknown && <Badge tone="warning">许可待核实</Badge>}
                         {orderedLics.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1 mt-1">
@@ -624,6 +670,27 @@ export function UserList({
                           items={[
                             { label: '管理', icon: <Users className="w-4 h-4" />, onClick: () => onOpenUser(u) },
                             { label: '重置密码', icon: <KeyRound className="w-4 h-4" />, onClick: () => onResetPassword(u) },
+                            u.password_never_expires
+                              ? {
+                                  label: '恢复默认密码过期',
+                                  icon: <KeyRound className="w-4 h-4" />,
+                                  onClick: () =>
+                                    setBatchConfirm({
+                                      action: 'enable_password_expiration',
+                                      ids: [u.id],
+                                      labels: [u.user_principal_name],
+                                    }),
+                                }
+                              : {
+                                  label: '设为密码永不过期',
+                                  icon: <KeyRound className="w-4 h-4" />,
+                                  onClick: () =>
+                                    setBatchConfirm({
+                                      action: 'disable_password_expiration',
+                                      ids: [u.id],
+                                      labels: [u.user_principal_name],
+                                    }),
+                                },
                             u.account_enabled == null ? { label: '状态未核实', disabled: true } : u.account_enabled
                               ? {
                                   label: '禁用',
@@ -700,6 +767,7 @@ export function UserList({
                     const extraRoles = Math.max(0, u.roles.length - 2)
                     const orderedLics = sortCoreSkusFirst(u.licenses)
                     const extraLics = Math.max(0, orderedLics.length - 2)
+                    const deptTitle = [u.department, u.job_title].filter(Boolean).join(' · ')
                     const metaInfo = [
                       u.usage_location || '',
                       u.created_at ? formatDateOnly(u.created_at) : '',
@@ -720,12 +788,13 @@ export function UserList({
                           />
                         </td>
                         <td>
-                          <div className="flex items-center gap-2.5 min-w-0 max-w-[235px]">
+                          <div className="flex items-center gap-2.5 min-w-0 max-w-[270px]">
                             <UserAvatar name={u.display_name} upn={u.user_principal_name} />
                             <div className="min-w-0 leading-tight">
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <button type="button" className="text-sm text-left font-semibold text-slate-900 truncate" aria-label={`打开 ${u.user_principal_name}`}>{u.display_name || u.user_principal_name}</button>
                                 {prependedIds.has(u.id) && <Badge tone="primary">同步中</Badge>}
+                                {u.on_premises_sync_enabled && <Badge tone="neutral">AD 同步</Badge>}
                               </div>
                               <div className="inline-flex items-center gap-1 max-w-full mt-0.5">
                                 <span className="font-mono text-[12.5px] text-slate-500 truncate">
@@ -737,13 +806,21 @@ export function UserList({
                                   className="w-5 h-5 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
                                 />
                               </div>
+                              {deptTitle && (
+                                <div className="text-[11.5px] text-slate-400 truncate mt-0.5" title={deptTitle}>
+                                  {deptTitle}
+                                </div>
+                              )}
                             </div>
                           </div>
                         </td>
                         <td className="whitespace-nowrap">
-                          <Badge tone={u.account_enabled == null ? 'warning' : u.account_enabled ? 'success' : 'danger'}>
-                            {u.account_enabled == null ? '未核实' : u.account_enabled ? '启用' : '禁用'}
-                          </Badge>
+                          <div className="inline-flex flex-wrap items-center gap-1">
+                            <Badge tone={u.account_enabled == null ? 'warning' : u.account_enabled ? 'success' : 'danger'}>
+                              {u.account_enabled == null ? '未核实' : u.account_enabled ? '启用' : '禁用'}
+                            </Badge>
+                            {u.password_never_expires && <Badge tone="neutral">永不过期</Badge>}
+                          </div>
                         </td>
                         <td className="whitespace-nowrap">
                           <div
@@ -807,6 +884,27 @@ export function UserList({
                               items={[
                                 { label: '管理', icon: <Users className="w-4 h-4" />, onClick: () => onOpenUser(u) },
                                 { label: '重置密码', icon: <KeyRound className="w-4 h-4" />, onClick: () => onResetPassword(u) },
+                                u.password_never_expires
+                                  ? {
+                                      label: '恢复默认密码过期',
+                                      icon: <KeyRound className="w-4 h-4" />,
+                                      onClick: () =>
+                                        setBatchConfirm({
+                                          action: 'enable_password_expiration',
+                                          ids: [u.id],
+                                          labels: [u.user_principal_name],
+                                        }),
+                                    }
+                                  : {
+                                      label: '设为密码永不过期',
+                                      icon: <KeyRound className="w-4 h-4" />,
+                                      onClick: () =>
+                                        setBatchConfirm({
+                                          action: 'disable_password_expiration',
+                                          ids: [u.id],
+                                          labels: [u.user_principal_name],
+                                        }),
+                                    },
                                 u.account_enabled == null ? { label: '状态未核实', disabled: true } : u.account_enabled
                                   ? {
                                       label: '禁用',
@@ -986,8 +1084,31 @@ export function UserList({
           label="更多"
           items={[
             {
+              label: '设为密码永不过期',
+              disabled: largeBatch,
+              icon: <KeyRound className="w-4 h-4" />,
+              onClick: () =>
+                setBatchConfirm({
+                  action: 'disable_password_expiration',
+                  ids: selectedIds,
+                  labels: selectedUsers.map((u) => u.user_principal_name),
+                }),
+            },
+            {
+              label: '恢复默认密码过期',
+              disabled: largeBatch,
+              icon: <KeyRound className="w-4 h-4" />,
+              onClick: () =>
+                setBatchConfirm({
+                  action: 'enable_password_expiration',
+                  ids: selectedIds,
+                  labels: selectedUsers.map((u) => u.user_principal_name),
+                }),
+            },
+            {
               label: '回收许可',
               disabled: largeBatch,
+              divider: true,
               icon: <CreditCard className="w-4 h-4" />,
               onClick: () => {
                 setBatchSkuIds([])
@@ -1123,6 +1244,10 @@ export function UserList({
           batchConfirm?.action === 'disable' &&
           (allowPrivilegedDisable ||
             users.some((u) => batchConfirm.ids.includes(u.id) && u.roles && u.roles.length > 0))
+        const isDangerAction =
+          batchConfirm?.action === 'disable' ||
+          batchConfirm?.action === 'revoke_sessions' ||
+          batchConfirm?.action === 'delete'
         return (
           <ConfirmDialog
             open={Boolean(batchConfirm)}
@@ -1134,9 +1259,13 @@ export function UserList({
                   ? '禁用账号'
                   : batchConfirm?.action === 'revoke_sessions'
                     ? '撤销登录会话'
-                    : '删除用户'
+                    : batchConfirm?.action === 'disable_password_expiration'
+                      ? '设为密码永不过期'
+                      : batchConfirm?.action === 'enable_password_expiration'
+                        ? '恢复默认密码过期'
+                        : '删除用户'
             }
-            danger={batchConfirm?.action !== 'enable'}
+            danger={isDangerAction}
             loading={batchRunning}
             loadingMessage={
               batchConfirm?.action === 'delete'
@@ -1150,7 +1279,11 @@ export function UserList({
                   ? '确认禁用'
                   : batchConfirm?.action === 'revoke_sessions'
                     ? '确认撤销'
-                    : '确认删除'
+                    : batchConfirm?.action === 'disable_password_expiration'
+                      ? '确认设为永不过期'
+                      : batchConfirm?.action === 'enable_password_expiration'
+                        ? '确认恢复默认过期'
+                        : '确认删除'
             }
             requireText={batchConfirm?.action === 'delete' && batchConfirm.ids.length > 1 ? orgName : undefined}
             requireCheckLabel={
@@ -1182,6 +1315,16 @@ export function UserList({
                     </div>
                   ))}
                 </div>
+                {batchConfirm?.action === 'disable_password_expiration' && (
+                  <div className="text-xs text-slate-600">
+                    将为所选账号写入云端 <code className="font-mono">DisablePasswordExpiration</code> 策略，防止 90 天密码过期锁死。
+                  </div>
+                )}
+                {batchConfirm?.action === 'enable_password_expiration' && (
+                  <div className="text-xs text-slate-600">
+                    将移除 <code className="font-mono">DisablePasswordExpiration</code> 策略，恢复遵循租户默认密码有效期。
+                  </div>
+                )}
                 {batchConfirm?.action === 'delete' && (
                   <div className="text-xs space-y-1">
                     <div>将移入回收站，30 天内可恢复。</div>
@@ -1221,7 +1364,11 @@ export function UserList({
                       ? '批量启用'
                       : batchConfirm.action === 'delete'
                         ? '批量删除'
-                        : '批量撤销会话',
+                        : batchConfirm.action === 'disable_password_expiration'
+                          ? '设为密码永不过期'
+                          : batchConfirm.action === 'enable_password_expiration'
+                            ? '恢复默认密码过期'
+                            : '批量撤销会话',
                 })
               }
             }}
@@ -1240,8 +1387,19 @@ export function UserList({
           if (!resultDialog || locked) return
           const { action, skuIds, revoke, title } = resultDialog
           setResultDialog(null)
-          if (action === 'delete' || action === 'disable' || action === 'enable' || action === 'revoke_sessions') {
-            setBatchConfirm({ action, ids: failedIds, labels: resultDialog.items.filter(i => failedIds.includes(i.id)).map(i => i.label) })
+          if (
+            action === 'delete' ||
+            action === 'disable' ||
+            action === 'enable' ||
+            action === 'revoke_sessions' ||
+            action === 'disable_password_expiration' ||
+            action === 'enable_password_expiration'
+          ) {
+            setBatchConfirm({
+              action,
+              ids: failedIds,
+              labels: resultDialog.items.filter((i) => failedIds.includes(i.id)).map((i) => i.label),
+            })
           } else {
             void runQuickBatch(action, failedIds, { skuIds, revoke, title })
           }

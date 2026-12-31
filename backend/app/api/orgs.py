@@ -10,12 +10,12 @@ from sqlalchemy.orm import Session, defer
 from app.core.security import (
     build_content_disposition,
     cipher,
+    consume_admin_totp_step,
     generate_self_signed_certificate,
     get_client_ip,
     get_current_admin,
     login_rate_limiter,
     verify_password,
-    verify_totp_code,
 )
 from app.db.database import begin_sqlite_tx, get_db
 from app.db.models import (
@@ -43,12 +43,14 @@ from app.services.org_service import (
     get_org_certificate_pem,
     get_org_credentials,
     get_org_domains,
+    get_org_domains_diagnostics,
     get_org_skus,
     get_secret_warning_days,
     get_tenant_summary,
     import_orgs_file,
     issue_org_app_credential,
     list_org_app_credentials,
+    list_org_groups,
     org_csv_template,
     resolve_credential_target_end_dt,
     serialize_org,
@@ -146,6 +148,9 @@ def _verify_admin_secret_export(
     password: Optional[str],
     totp_code: Optional[str],
     audit_prefix: str,
+    org_id: Optional[str] = None,
+    password_fail_suffix: str = "验证失败",
+    password_error_detail: str = "需要输入正确的当前管理员密码以导出应用密钥",
 ) -> None:
     login_rate_limiter.check(rate_key)
     account = db.scalar(select(AdminUser).where(AdminUser.username == admin))
@@ -153,26 +158,35 @@ def _verify_admin_secret_export(
         login_rate_limiter.record_failure(rate_key)
         record_audit(
             "organization",
-            f"{audit_prefix}验证失败",
+            f"{audit_prefix}{password_fail_suffix}",
             status="failed",
             actor=admin,
+            org_id=org_id,
             ip_address=ip,
             db=db,
         )
-        raise HTTPException(status_code=400, detail="需要输入正确的当前管理员密码以导出应用密钥")
+        raise HTTPException(status_code=400, detail=password_error_detail)
+    verified_hash = account.password_hash
+    begin_sqlite_tx(db, immediate=True)
+    db.refresh(account)
+    if account.password_hash != verified_hash:
+        db.rollback()
+        raise HTTPException(status_code=401, detail="密码已更新，请重新登录")
     if account.totp_enabled and account.totp_secret_enc:
-        secret = cipher.decrypt(account.totp_secret_enc)
-        if not verify_totp_code(secret, totp_code):
+        if not consume_admin_totp_step(db, account, totp_code, commit=True):
             login_rate_limiter.record_failure(rate_key)
             record_audit(
                 "organization",
                 f"{audit_prefix}两步验证失败",
                 status="failed",
                 actor=admin,
+                org_id=org_id,
                 ip_address=ip,
                 db=db,
             )
             raise HTTPException(status_code=400, detail="请输入有效的 6 位两步验证动态口令")
+    else:
+        db.commit()
     login_rate_limiter.reset(rate_key)
 
 
@@ -787,6 +801,41 @@ async def org_domains(
         raise HTTPException(status_code=502, detail=exc.message)
 
 
+@router.get("/{org_id}/domains/diagnostics")
+async def org_domains_diagnostics(
+    org_id: str,
+    domain: str = "",
+    live_dns: bool = True,
+    refresh: bool = False,
+    admin: str = Depends(get_current_admin),
+) -> Dict[str, Any]:
+    try:
+        return await get_org_domains_diagnostics(
+            org_id, domain=domain, live_dns=live_dns, force_refresh=refresh
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到" in msg else 400, detail=msg)
+    except GraphAPIError as exc:
+        raise HTTPException(status_code=502, detail=exc.message)
+
+
+@router.get("/{org_id}/groups")
+async def org_groups(
+    org_id: str,
+    search: str = "",
+    refresh: bool = False,
+    admin: str = Depends(get_current_admin),
+) -> Dict[str, Any]:
+    try:
+        return await list_org_groups(org_id, search=search, force_refresh=refresh)
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
+    except GraphAPIError as exc:
+        raise HTTPException(status_code=502, detail=exc.message)
+
+
 @router.get("/{org_id}/skus")
 async def org_skus(
     org_id: str,
@@ -849,36 +898,18 @@ async def issue_org_credential(
     cred_mode = (payload.credential_type or "secret").strip().lower()
 
     if payload.reveal_secret_once and cred_mode == "secret":
-        rate_key = f"org_cred_reveal:{ip}:{admin}"
-        login_rate_limiter.check(rate_key)
-        account = db.scalar(select(AdminUser).where(AdminUser.username == admin))
-        if not payload.password or not account or not verify_password(payload.password, account.password_hash):
-            login_rate_limiter.record_failure(rate_key)
-            record_audit(
-                "organization",
-                "签发密钥单次明文查看密码校验失败",
-                status="failed",
-                actor=admin,
-                org_id=org_id,
-                ip_address=ip,
-                db=db,
-            )
-            raise HTTPException(status_code=400, detail="需要输入正确的当前管理员密码以单次查看新签发的密钥明文")
-        if account.totp_enabled and account.totp_secret_enc:
-            secret = cipher.decrypt(account.totp_secret_enc)
-            if not verify_totp_code(secret, payload.totp_code):
-                login_rate_limiter.record_failure(rate_key)
-                record_audit(
-                    "organization",
-                    "签发密钥单次明文查看两步验证失败",
-                    status="failed",
-                    actor=admin,
-                    org_id=org_id,
-                    ip_address=ip,
-                    db=db,
-                )
-                raise HTTPException(status_code=400, detail="请输入有效的 6 位两步验证动态口令")
-        login_rate_limiter.reset(rate_key)
+        _verify_admin_secret_export(
+            db,
+            admin=admin,
+            ip=ip,
+            rate_key=f"org_cred_reveal:{ip}:{admin}",
+            password=payload.password,
+            totp_code=payload.totp_code,
+            audit_prefix="签发密钥单次明文查看",
+            org_id=org_id,
+            password_fail_suffix="密码校验失败",
+            password_error_detail="需要输入正确的当前管理员密码以单次查看新签发的密钥明文",
+        )
 
     try:
         res = await issue_org_app_credential(

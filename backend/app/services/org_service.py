@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+import httpx
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
@@ -1865,6 +1866,67 @@ def is_free_or_viral_sku(sku_part: str, product_name: str = "") -> bool:
     return False
 
 
+SERVICE_PLAN_LABELS: Dict[str, str] = {
+    "EXCHANGE_S_ENTERPRISE": "Exchange Online (计划 2)",
+    "EXCHANGE_S_STANDARD": "Exchange Online (计划 1)",
+    "EXCHANGE_S_FOUNDATION": "Exchange Online 基础版",
+    "OFFICESUBSCRIPTION": "Microsoft 365 桌面应用",
+    "SHAREPOINTENTERPRISE": "SharePoint Online (计划 2)",
+    "SHAREPOINTSTANDARD": "SharePoint Online (计划 1)",
+    "SHAREPOINTWAC": "Office 网页版 (Web Apps)",
+    "TEAMS1": "Microsoft Teams",
+    "MCOSTANDARD": "Teams 商务语音 / Skype",
+    "AAD_PREMIUM_P2": "Microsoft Entra ID P2",
+    "AAD_PREMIUM": "Microsoft Entra ID P1",
+    "INTUNE_A": "Microsoft Intune",
+    "RMS_S_ENTERPRISE": "Azure 信息保护 (AIP)",
+    "WINDEFATP": "Defender for Endpoint P2",
+    "DEFENDER_ENDPOINT_P1": "Defender for Endpoint P1",
+    "POWER_BI_PRO": "Power BI Pro",
+    "POWER_BI_STANDARD": "Power BI (免费版)",
+    "FLOW_O365_P2": "Power Automate",
+    "POWERAPPS_O365_P2": "Power Apps",
+    "PROJECTWORKMANAGEMENT": "Microsoft Planner",
+    "FORMS_PLAN_E5": "Microsoft Forms",
+    "SWAY": "Microsoft Sway",
+}
+
+_SERVICE_PLAN_PRIORITY: Dict[str, int] = {k: idx for idx, k in enumerate(SERVICE_PLAN_LABELS.keys())}
+
+
+def _extract_sku_service_plans(sku: Dict[str, Any]) -> List[Dict[str, str]]:
+    raw_plans = sku.get("servicePlans")
+    if not isinstance(raw_plans, list) or not raw_plans:
+        return []
+    candidates: List[Tuple[int, int, str, Dict[str, str]]] = []
+    for sp in raw_plans:
+        if not isinstance(sp, dict):
+            continue
+        sp_name = str(sp.get("servicePlanName") or "").strip()
+        if not sp_name:
+            continue
+        upper_name = sp_name.upper()
+        mapped = SERVICE_PLAN_LABELS.get(upper_name)
+        label = mapped or sp_name.replace("_", " ").title()
+        tier = 0 if mapped else 1
+        prio = _SERVICE_PLAN_PRIORITY.get(upper_name, 999)
+        candidates.append(
+            (
+                tier,
+                prio,
+                sp_name,
+                {
+                    "name": sp_name,
+                    "label": label,
+                    "status": str(sp.get("provisioningStatus") or "Success"),
+                    "applies_to": str(sp.get("appliesTo") or "User"),
+                },
+            )
+        )
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [c[3] for c in candidates[:16]]
+
+
 def enrich_skus_with_alerts(
     raw_skus: List[Dict[str, Any]],
     subscriptions: List[Dict[str, Any]],
@@ -1963,6 +2025,7 @@ def enrich_skus_with_alerts(
                 "is_low_stock": is_low_stock,
                 "is_expiring_soon": is_expiring_soon,
                 "alerts": alerts,
+                "service_plans": _extract_sku_service_plans(sku),
             }
         )
 
@@ -1990,6 +2053,8 @@ async def get_org_domains(org_id: str, force_refresh: bool = False) -> Dict[str,
                     "is_verified": is_verified,
                     "is_default": is_default,
                     "is_initial": bool(d.get("isInitial", False)),
+                    "authentication_type": str(d.get("authenticationType") or "Managed"),
+                    "supported_services": [str(s) for s in (d.get("supportedServices") or []) if s],
                 }
             )
             if is_verified and is_default:
@@ -1997,7 +2062,7 @@ async def get_org_domains(org_id: str, force_refresh: bool = False) -> Dict[str,
 
         if not default_domain:
             for d in domains:
-                if d["is_verified"] and not d["id"].endswith(".onmicrosoft.com"):
+                if d["is_verified"] and not d["id"].endswith(".onmicrosoft.com") and not d["id"].endswith(".onmschina.cn"):
                     default_domain = d["id"]
                     break
         if not default_domain:
@@ -2046,6 +2111,180 @@ async def get_org_skus(org_id: str, force_refresh: bool = False) -> List[Dict[st
 
 
 _SUMMARY_COUNTED_ROLES = {"Global Administrator", "Privileged Role Administrator"}
+
+
+def _build_security_posture(
+    *,
+    privilege_mode: Optional[str],
+    perm_status: Optional[str],
+    auth_type: str,
+    secret_expires_at: Optional[datetime],
+    secret_warn_days: int,
+    global_admin_count: Optional[int],
+    ga_members: Optional[List[Dict[str, Any]]],
+    directory_quota: Optional[Dict[str, Any]],
+    licenses: List[Dict[str, Any]],
+    alerts_count: int,
+) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    checks: List[Dict[str, Any]] = []
+
+    # 1. Least privilege app governance
+    if privilege_mode == "least_privilege":
+        lp_status, lp_pts, lp_detail = "pass", 20, "已采用最小权限模式（未授予高危角色任免或全目录写权限）"
+    elif privilege_mode == "full_admin":
+        lp_status, lp_pts, lp_detail = "warn", 12, "应用持有高特权角色或全目录写权限，建议收敛至最小权限模式"
+    elif privilege_mode in ("partial", "error") or perm_status in ("partial", "error"):
+        lp_status, lp_pts, lp_detail = "fail", 5, "应用授权不完整或权限检测异常，请运行权限检测修复"
+    else:
+        lp_status, lp_pts, lp_detail = "unknown", 14, "尚未执行应用权限健康检测，建议前往组织列表执行权限检测"
+    checks.append(
+        {
+            "key": "least_privilege",
+            "label": "应用最小权限治理",
+            "status": lp_status,
+            "detail": lp_detail,
+            "score": lp_pts,
+            "max_score": 20,
+        }
+    )
+
+    # 2. Credential hygiene (X.509 certificate vs client secret & expiration)
+    days_rem: Optional[int] = None
+    if secret_expires_at is not None:
+        exp_dt = secret_expires_at if secret_expires_at.tzinfo else secret_expires_at.replace(tzinfo=timezone.utc)
+        days_rem = (exp_dt - now).days
+
+    norm_auth = (auth_type or "secret").strip().lower()
+    if days_rem is not None and days_rem < 0:
+        ch_status, ch_pts, ch_detail = "fail", 0, "应用凭据已过期，请立即轮换密钥或 X.509 证书"
+    elif days_rem is not None and days_rem <= secret_warn_days:
+        ch_status, ch_pts, ch_detail = "warn", 8, f"应用凭据将在 {days_rem} 天内到期，请及时轮换"
+    elif norm_auth == "certificate":
+        suffix = f"（剩余 {days_rem} 天）" if days_rem is not None else ""
+        ch_status, ch_pts, ch_detail = "pass", 20, f"已启用高安全 X.509 非对称证书认证{suffix}"
+    elif days_rem is not None:
+        ch_status, ch_pts, ch_detail = "pass", 18, f"客户端密钥在有效期内（剩余 {days_rem} 天），推荐升级 X.509 证书"
+    else:
+        ch_status, ch_pts, ch_detail = "warn", 12, "使用客户端密钥且未登记到期时间，建议运行权限检测同步到期日或切换 X.509 证书"
+    checks.append(
+        {
+            "key": "credential_hygiene",
+            "label": "应用凭据与证书健康",
+            "status": ch_status,
+            "detail": ch_detail,
+            "score": ch_pts,
+            "max_score": 20,
+        }
+    )
+
+    # 3. Global Administrator count (Microsoft recommended 2-4)
+    if global_admin_count is None:
+        ga_status, ga_pts, ga_detail = "unknown", 12, "未能读取全局管理员数量，请核查角色读取权限"
+    elif global_admin_count == 0:
+        ga_status, ga_pts, ga_detail = "fail", 0, "未检测到活跃的全局管理员，目录存在管理失控风险"
+    elif 2 <= global_admin_count <= 4:
+        ga_status, ga_pts, ga_detail = "pass", 20, f"全局管理员数量为 {global_admin_count} 人，符合微软推荐的 2–4 人最佳实践"
+    elif global_admin_count == 1:
+        ga_status, ga_pts, ga_detail = "warn", 10, "仅有 1 名全局管理员，存在单点故障锁定风险（建议配置 2–4 人）"
+    else:
+        ga_status, ga_pts, ga_detail = "warn", 10, f"全局管理员达 {global_admin_count} 人，特权面过大（建议收敛至 2–4 人）"
+    checks.append(
+        {
+            "key": "global_admin_count",
+            "label": "全局管理员冗余与收敛",
+            "status": ga_status,
+            "detail": ga_detail,
+            "score": ga_pts,
+            "max_score": 20,
+        }
+    )
+
+    # 4. Cloud-native emergency / break-glass Global Administrator (.onmicrosoft.com / .onmschina.cn)
+    if global_admin_count is None or ga_members is None:
+        cn_status, cn_pts, cn_detail = "unknown", 14, "未能核实全局管理员 UPN 域名类型"
+    elif global_admin_count == 0:
+        cn_status, cn_pts, cn_detail = "fail", 0, "未检测到可用的云原生全局管理员账号"
+    else:
+        has_upn_field = any(isinstance(m, dict) and bool(m.get("userPrincipalName")) for m in ga_members)
+        if not has_upn_field:
+            cn_status, cn_pts, cn_detail = "unknown", 14, "未能核实全局管理员 UPN 域名类型"
+        else:
+            cloud_native_count = 0
+            for m in ga_members:
+                if not isinstance(m, dict) or m.get("accountEnabled") is False:
+                    continue
+                upn = str(m.get("userPrincipalName") or "").strip().lower()
+                if upn and "#ext#" not in upn and (upn.endswith(".onmicrosoft.com") or upn.endswith(".onmschina.cn")):
+                    cloud_native_count += 1
+            if cloud_native_count >= 1:
+                cn_status, cn_pts, cn_detail = (
+                    "pass",
+                    20,
+                    f"已保留 {cloud_native_count} 个启用的云原生 (.onmicrosoft.com/.onmschina.cn) 全局管理员账号",
+                )
+            else:
+                cn_status, cn_pts, cn_detail = (
+                    "warn",
+                    8,
+                    "未发现启用的云原生 (.onmicrosoft.com/.onmschina.cn) 全局管理员，建议预留应急防锁死账号",
+                )
+    checks.append(
+        {
+            "key": "cloud_native_admin",
+            "label": "云原生应急管理员账号",
+            "status": cn_status,
+            "detail": cn_detail,
+            "score": cn_pts,
+            "max_score": 20,
+        }
+    )
+
+    # 5. Directory quota & core subscriptions health
+    quota_pct = float(directory_quota["usage_percent"]) if isinstance(directory_quota, dict) and "usage_percent" in directory_quota else None
+    critical_skus = [
+        lic
+        for lic in licenses
+        if not lic.get("is_free_or_viral") and lic.get("capability_status") in ("Suspended", "LockedOut", "Expired")
+    ]
+    if (quota_pct is not None and quota_pct >= 95.0) or critical_skus:
+        qs_status, qs_pts, qs_detail = "fail", 5, "存在已停用/过期订阅或目录对象配额即将耗尽，请立即核查"
+    elif (quota_pct is not None and quota_pct >= 80.0) or alerts_count > 0:
+        qs_status, qs_pts, qs_detail = "warn", 12, f"存在 {alerts_count} 项订阅预警或目录配额占用较高，请关注席位与续期"
+    else:
+        q_suffix = f"，目录配额已用 {quota_pct}%" if quota_pct is not None else ""
+        qs_status, qs_pts, qs_detail = "pass", 20, f"核心订阅状态正常{q_suffix}"
+    checks.append(
+        {
+            "key": "quota_and_subscriptions",
+            "label": "目录配额与订阅健康",
+            "status": qs_status,
+            "detail": qs_detail,
+            "score": qs_pts,
+            "max_score": 20,
+        }
+    )
+
+    score = max(0, min(100, sum(c["score"] for c in checks)))
+    if score >= 85:
+        grade, grade_label = "excellent", "优秀"
+    elif score >= 70:
+        grade, grade_label = "good", "良好"
+    elif score >= 50:
+        grade, grade_label = "warning", "需关注"
+    else:
+        grade, grade_label = "critical", "高危"
+
+    return {
+        "score": score,
+        "grade": grade,
+        "grade_label": grade_label,
+        "passed_count": sum(1 for c in checks if c["status"] == "pass"),
+        "warning_count": sum(1 for c in checks if c["status"] == "warn"),
+        "failed_count": sum(1 for c in checks if c["status"] == "fail"),
+        "unknown_count": sum(1 for c in checks if c["status"] == "unknown"),
+        "checks": checks,
+    }
 
 
 async def get_tenant_summary(org_id: str, force_refresh: bool = False, *, background=False) -> Dict[str, Any]:
@@ -2113,7 +2352,10 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False, *, backgr
             _safe(get_org_domains(org_id, force_refresh=force_refresh), {"domains": [], "default_domain": None}),
             _safe(
                 graph_client.request(
-                    creds, "GET", "/organization", params={"$select": "displayName,countryLetterCode,verifiedDomains"}
+                    creds,
+                    "GET",
+                    "/organization",
+                    params={"$select": "displayName,countryLetterCode,verifiedDomains,directorySizeQuota"},
                 ),
                 {},
             ),
@@ -2151,9 +2393,11 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False, *, backgr
         role_summary: List[Dict[str, Any]] = []
         global_admin_count: Optional[int] = 0
         privileged_admin_count: Optional[int] = 0
+        ga_members: Optional[List[Dict[str, Any]]] = []
         sem = asyncio.Semaphore(4)
 
         async def _count_role(role: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal ga_members
             rid = role.get("id")
             rname = role.get("displayName") or ""
             if rname not in _SUMMARY_COUNTED_ROLES or not rid:
@@ -2164,11 +2408,16 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False, *, backgr
                     "member_count": None,
                 }
             safe_rid = encode_graph_ref(str(rid), "角色 ID")
+            select_param = "id,userPrincipalName,accountEnabled" if rname == "Global Administrator" else "id"
             async with sem:
                 members = await _safe(
-                    graph_client.get_all_pages(creds, f"/directoryRoles/{safe_rid}/members", params={"$select": "id"}),
+                    graph_client.get_all_pages(
+                        creds, f"/directoryRoles/{safe_rid}/members", params={"$select": select_param}
+                    ),
                     None,
                 )
+            if rname == "Global Administrator":
+                ga_members = members
             return {
                 "id": rid,
                 "display_name": rname,
@@ -2190,6 +2439,7 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False, *, backgr
         )
         if roles_unknown:
             global_admin_count = privileged_admin_count = None
+            ga_members = None
 
         total_users: Optional[int] = None
         if total_users_raw is not None:
@@ -2216,21 +2466,56 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False, *, backgr
 
         country_code = ""
         tenant_display_name = org_name
+        directory_quota: Optional[Dict[str, Any]] = None
         if isinstance(org_info, dict) and org_info.get("value"):
             org_rec = org_info["value"][0]
             raw_cc = org_rec.get("countryLetterCode")
             if raw_cc and isinstance(raw_cc, str) and len(raw_cc.strip()) == 2:
                 country_code = raw_cc.strip().upper()
             tenant_display_name = org_rec.get("displayName") or org_name
+            raw_quota = org_rec.get("directorySizeQuota")
+            if isinstance(raw_quota, dict):
+                try:
+                    total_q = int(raw_quota.get("total") or 0)
+                    used_q = max(0, int(raw_quota.get("used") or 0))
+                    if total_q > 0:
+                        directory_quota = {
+                            "used": used_q,
+                            "total": total_q,
+                            "usage_percent": round((used_q / total_q) * 100, 1),
+                        }
+                except (TypeError, ValueError):
+                    directory_quota = None
 
         verified_domains = [
-            {"id": d.get("id"), "is_default": bool(d.get("is_default")), "is_initial": bool(d.get("is_initial"))}
+            {
+                "id": d.get("id"),
+                "is_default": bool(d.get("is_default")),
+                "is_initial": bool(d.get("is_initial")),
+                "authentication_type": str(
+                    d.get("authentication_type") or d.get("authenticationType") or "Managed"
+                ),
+                "supported_services": [
+                    str(s)
+                    for s in (
+                        d.get("supported_services")
+                        if "supported_services" in d
+                        else (d.get("supportedServices") or [])
+                    )
+                    if s
+                ],
+            }
             for d in (domains_payload or {}).get("domains", [])
             if d.get("is_verified") and d.get("id")
         ]
 
         with db_session() as db:
             alert_cfg = get_alert_settings(db)
+            org_row = db.get(Organization, org_id)
+            org_priv_mode = org_row.privilege_mode if org_row else None
+            org_perm_status = (org_row.perm_status or org_row.permission_status) if org_row else None
+            org_auth_type = (org_row.auth_type or "secret") if org_row else "secret"
+            org_secret_exp = org_row.secret_expires_at if org_row else None
 
         incomplete = []
         if roles_unknown:
@@ -2245,10 +2530,25 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False, *, backgr
             incomplete.append("续期")
         alerts_count = sum(len(l["alerts"]) for l in licenses)
 
+        security_posture = _build_security_posture(
+            privilege_mode=org_priv_mode,
+            perm_status=org_perm_status,
+            auth_type=org_auth_type,
+            secret_expires_at=org_secret_exp,
+            secret_warn_days=alert_cfg.get("secret_expiry_days", 30),
+            global_admin_count=global_admin_count,
+            ga_members=ga_members,
+            directory_quota=directory_quota,
+            licenses=licenses,
+            alerts_count=alerts_count,
+        )
+
         result = {
             "incomplete": incomplete,
             "tenant_display_name": tenant_display_name,
             "country_code": country_code,
+            "directory_quota": directory_quota,
+            "security_posture": security_posture,
             "total_users": total_users,
             "global_admin_count": global_admin_count,
             "privileged_admin_count": privileged_admin_count,
@@ -2269,3 +2569,472 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False, *, backgr
     if "organization" not in response:
         raise ValueError("组织数据已变化，请刷新查看最新概况")
     return response
+
+
+# ---------------------------------------------------------------------------
+# Domain DNS Configuration & Live DoH Health Diagnostics
+# ---------------------------------------------------------------------------
+
+_DOH_ENDPOINT = "https://cloudflare-dns.com/dns-query"
+_DNS_TYPE_CODES: Dict[str, int] = {"CNAME": 5, "MX": 15, "TXT": 16, "SRV": 33}
+
+
+def _norm_dns_token(val: str) -> str:
+    s = (val or "").strip()
+    if s.startswith('"') and s.endswith('"') and len(s) >= 2:
+        segments = re.findall(r'"([^"]*)"', s)
+        s = "".join(segments) if segments else s.strip('"')
+    return s.strip().strip('"').rstrip(".").strip().lower()
+
+
+def _parse_graph_dns_record(rec: Dict[str, Any], dom_id: str, is_verified: bool) -> Optional[Dict[str, Any]]:
+    if not isinstance(rec, dict):
+        return None
+    rtype = str(rec.get("recordType") or "").strip().upper()
+    if not rtype:
+        odata = str(rec.get("@odata.type") or "").lower()
+        if "mxrecord" in odata:
+            rtype = "MX"
+        elif "txtrecord" in odata:
+            rtype = "TXT"
+        elif "cnamerecord" in odata:
+            rtype = "CNAME"
+        elif "srvrecord" in odata:
+            rtype = "SRV"
+    if rtype not in ("MX", "TXT", "CNAME", "SRV"):
+        return None
+
+    raw_label = str(rec.get("label") or dom_id).strip().rstrip(".")
+    if raw_label in ("", "@"):
+        fqdn = dom_id
+    elif not raw_label.lower().endswith(dom_id.lower()) and "." not in raw_label:
+        fqdn = f"{raw_label}.{dom_id}"
+    else:
+        fqdn = raw_label
+
+    if rtype == "SRV":
+        srv_service = str(rec.get("service") or "").strip()
+        srv_proto = str(rec.get("protocol") or "").strip()
+        if srv_service and srv_proto and not fqdn.lower().startswith(f"{srv_service.lower()}."):
+            fqdn = f"{srv_service}.{srv_proto}.{fqdn}"
+
+    supported_service = str(rec.get("supportedService") or ("DomainVerification" if not is_verified else "")).strip()
+    is_optional = bool(rec.get("isOptional", False))
+    try:
+        ttl = int(rec.get("ttl") or 3600)
+    except (TypeError, ValueError):
+        ttl = 3600
+
+    expected_value = ""
+    match_meta: Dict[str, Any] = {}
+    if rtype == "MX":
+        mx_host = str(rec.get("mailExchange") or "").strip().rstrip(".")
+        pref = rec.get("preference")
+        expected_value = f"{pref} {mx_host}".strip() if pref is not None else mx_host
+        match_meta["mx_host"] = mx_host
+    elif rtype == "TXT":
+        txt_val = str(rec.get("text") or "").strip()
+        expected_value = txt_val
+        match_meta["text"] = txt_val
+    elif rtype == "CNAME":
+        cname_val = str(rec.get("canonicalName") or "").strip().rstrip(".")
+        expected_value = cname_val
+        match_meta["cname"] = cname_val
+    elif rtype == "SRV":
+        target = str(rec.get("nameTarget") or "").strip().rstrip(".")
+        port = rec.get("port")
+        prio = rec.get("priority")
+        weight = rec.get("weight")
+        expected_value = (
+            f"{prio if prio is not None else 100} "
+            f"{weight if weight is not None else 1} "
+            f"{port if port is not None else 443} "
+            f"{target}"
+        ).strip()
+        match_meta["target"] = target
+        match_meta["port"] = str(port) if port is not None else ""
+
+    if not expected_value:
+        return None
+
+    return {
+        "id": str(rec.get("id") or f"{rtype}:{fqdn}"),
+        "record_type": rtype,
+        "label": fqdn,
+        "supported_service": supported_service,
+        "is_optional": is_optional,
+        "ttl": ttl,
+        "expected_value": expected_value,
+        "_match_meta": match_meta,
+    }
+
+
+def _evaluate_dns_record_match(rec: Dict[str, Any], doh_ok: bool, live_values: List[str]) -> str:
+    if not doh_ok:
+        return "skipped"
+    if not live_values:
+        return "missing"
+
+    rtype = rec["record_type"]
+    meta = rec.get("_match_meta") or {}
+    norm_live = [_norm_dns_token(v) for v in live_values if v]
+    if not norm_live:
+        return "missing"
+
+    if rtype == "MX":
+        want_mx = _norm_dns_token(meta.get("mx_host") or rec["expected_value"])
+        for lv in norm_live:
+            parts = lv.split()
+            if lv == want_mx or (parts and _norm_dns_token(parts[-1]) == want_mx):
+                return "matched"
+        return "mismatch"
+
+    if rtype == "CNAME":
+        want_cname = _norm_dns_token(meta.get("cname") or rec["expected_value"])
+        return "matched" if any(lv == want_cname for lv in norm_live) else "mismatch"
+
+    if rtype == "TXT":
+        want_txt = _norm_dns_token(meta.get("text") or rec["expected_value"])
+        for lv in norm_live:
+            if lv == want_txt:
+                return "matched"
+            if want_txt.startswith("v=spf1") and lv.startswith("v=spf1"):
+                if want_txt in lv:
+                    return "matched"
+                if "spf.protection.outlook.com" in want_txt and "include:spf.protection.outlook.com" in lv:
+                    return "matched"
+                if "spf.protection.partner.outlook.cn" in want_txt and "include:spf.protection.partner.outlook.cn" in lv:
+                    return "matched"
+        return "mismatch"
+
+    if rtype == "SRV":
+        want_expected = _norm_dns_token(rec["expected_value"])
+        want_target = _norm_dns_token(meta.get("target") or "")
+        want_port = str(meta.get("port") or "").strip()
+        for lv in norm_live:
+            if lv == want_expected:
+                return "matched"
+            if want_target and lv.endswith(want_target):
+                if not want_port or want_port in lv.split():
+                    return "matched"
+        return "mismatch"
+
+    return "mismatch"
+
+
+async def get_org_domains_diagnostics(
+    org_id: str,
+    domain: str = "",
+    live_dns: bool = True,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    creds, org_name = get_org_credentials(org_id)
+    dom_payload = await get_org_domains(org_id, force_refresh=force_refresh)
+    all_domains = list((dom_payload or {}).get("domains") or [])
+
+    clean_domain = (domain or "").strip().lower()
+    if clean_domain:
+        selected = [d for d in all_domains if str(d.get("id") or "").strip().lower() == clean_domain]
+        if not selected:
+            raise ValueError(f"未在当前组织中找到域名: {clean_domain}")
+    else:
+        sorted_domains = sorted(
+            all_domains,
+            key=lambda d: (
+                not bool(d.get("is_default")),
+                bool(d.get("is_initial")),
+                not bool(d.get("is_verified")),
+                str(d.get("id") or "").lower(),
+            ),
+        )
+        selected = sorted_domains[:5]
+
+    graph_sem = asyncio.Semaphore(4)
+
+    async def _fetch_domain_records(d: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Optional[str]]:
+        dom_id = str(d.get("id") or "").strip()
+        safe_dom = encode_graph_ref(dom_id, "域名")
+        is_verified = bool(d.get("is_verified"))
+        endpoint = (
+            f"/domains/{safe_dom}/serviceConfigurationRecords"
+            if is_verified
+            else f"/domains/{safe_dom}/verificationDnsRecords"
+        )
+        async with graph_sem:
+            try:
+                raw_recs = await graph_client.get_all_pages(creds, endpoint)
+            except GraphAPIError as exc:
+                if exc.status_code in (400, 403, 404):
+                    return d, [], exc.message
+                raise
+        parsed: List[Dict[str, Any]] = []
+        for r in raw_recs or []:
+            p = _parse_graph_dns_record(r, dom_id, is_verified)
+            if p is not None:
+                parsed.append(p)
+        return d, parsed, None
+
+    fetched_domains = await asyncio.gather(*[_fetch_domain_records(d) for d in selected])
+
+    doh_cache: Dict[Tuple[str, str], Tuple[bool, List[str]]] = {}
+    if live_dns:
+        unique_queries = sorted(
+            {
+                (rec["label"].lower(), rec["record_type"])
+                for _, recs, _ in fetched_domains
+                for rec in recs
+            }
+        )
+        if unique_queries:
+            dns_sem = asyncio.Semaphore(4)
+            try:
+                async with httpx.AsyncClient(timeout=2.5) as dns_client:
+                    async def _resolve_one(q_name: str, q_type: str) -> None:
+                        async with dns_sem:
+                            try:
+                                resp = await dns_client.get(
+                                    _DOH_ENDPOINT,
+                                    params={"name": q_name, "type": q_type},
+                                    headers={"Accept": "application/dns-json"},
+                                )
+                                if resp.status_code != 200:
+                                    doh_cache[(q_name, q_type)] = (False, [])
+                                    return
+                                body = resp.json()
+                                if not isinstance(body, dict):
+                                    doh_cache[(q_name, q_type)] = (False, [])
+                                    return
+                                want_code = _DNS_TYPE_CODES.get(q_type)
+                                vals: List[str] = []
+                                for ans in body.get("Answer") or []:
+                                    if not isinstance(ans, dict):
+                                        continue
+                                    ans_type = ans.get("type")
+                                    if ans_type is None or ans_type == want_code or str(ans_type).upper() == q_type:
+                                        raw_data = str(ans.get("data") or "").strip()
+                                        if raw_data:
+                                            if raw_data.startswith('"') and raw_data.endswith('"') and len(raw_data) >= 2:
+                                                segs = re.findall(r'"([^"]*)"', raw_data)
+                                                clean_data = "".join(segs) if segs else raw_data.strip('"')
+                                            else:
+                                                clean_data = raw_data.rstrip(".")
+                                            vals.append(clean_data)
+                                doh_cache[(q_name, q_type)] = (True, vals)
+                            except Exception:
+                                doh_cache[(q_name, q_type)] = (False, [])
+
+                    await asyncio.gather(*[_resolve_one(qn, qt) for qn, qt in unique_queries])
+            except Exception:
+                pass
+
+    domain_results: List[Dict[str, Any]] = []
+    for d, parsed_recs, rec_err in fetched_domains:
+        dom_id = str(d.get("id") or "").strip()
+        is_verified = bool(d.get("is_verified"))
+        out_records: List[Dict[str, Any]] = []
+        for rec in parsed_recs:
+            if live_dns:
+                doh_ok, live_vals = doh_cache.get((rec["label"].lower(), rec["record_type"]), (False, []))
+            else:
+                doh_ok, live_vals = False, []
+            dns_status = _evaluate_dns_record_match(rec, doh_ok, live_vals)
+            out_records.append(
+                {
+                    "id": rec["id"],
+                    "record_type": rec["record_type"],
+                    "label": rec["label"],
+                    "supported_service": rec["supported_service"],
+                    "is_optional": rec["is_optional"],
+                    "ttl": rec["ttl"],
+                    "expected_value": rec["expected_value"],
+                    "live_values": live_vals,
+                    "dns_status": dns_status,
+                }
+            )
+
+        if not is_verified:
+            health_status = "unverified"
+        elif rec_err:
+            health_status = "unknown"
+        elif not out_records:
+            health_status = "healthy" if bool(d.get("is_initial")) else ("unknown" if not live_dns else "healthy")
+        else:
+            eval_set = [r for r in out_records if not r["is_optional"]] or out_records
+            if any(r["dns_status"] in ("missing", "mismatch") for r in eval_set):
+                health_status = "warning"
+            elif all(r["dns_status"] == "skipped" for r in eval_set):
+                health_status = "unknown"
+            else:
+                health_status = "healthy"
+
+        domain_results.append(
+            {
+                "id": dom_id,
+                "is_verified": is_verified,
+                "is_default": bool(d.get("is_default")),
+                "is_initial": bool(d.get("is_initial")),
+                "authentication_type": str(d.get("authentication_type") or "Managed"),
+                "supported_services": list(d.get("supported_services") or []),
+                "health_status": health_status,
+                "records_error": rec_err,
+                "error": rec_err,
+                "records_total": len(out_records),
+                "matched_count": sum(1 for r in out_records if r["dns_status"] == "matched"),
+                "issue_count": sum(1 for r in out_records if r["dns_status"] in ("missing", "mismatch")),
+                "records": out_records,
+            }
+        )
+
+    return {
+        "org_id": org_id,
+        "org_name": org_name,
+        "default_domain": (dom_payload or {}).get("default_domain"),
+        "live_dns": bool(live_dns),
+        "live_dns_checked": bool(live_dns),
+        "checked_at": to_utc_iso(utcnow()),
+        "total_domains": len(domain_results),
+        "healthy_count": sum(1 for item in domain_results if item["health_status"] == "healthy"),
+        "warning_count": sum(1 for item in domain_results if item["health_status"] == "warning"),
+        "unverified_count": sum(1 for item in domain_results if item["health_status"] == "unverified"),
+        "domains": domain_results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Directory Groups & Group-Based Licensing Explorer
+# ---------------------------------------------------------------------------
+
+
+def _classify_org_group(g: Dict[str, Any]) -> Tuple[str, str, bool]:
+    gtypes = {str(t) for t in (g.get("groupTypes") or [])}
+    is_dynamic = ("DynamicMembership" in gtypes) or bool(g.get("membershipRule"))
+    if "Unified" in gtypes:
+        return ("m365", "Microsoft 365 群组", is_dynamic)
+    if g.get("mailEnabled") and g.get("securityEnabled"):
+        return ("mail_security", "邮件安全组", is_dynamic)
+    if g.get("securityEnabled"):
+        return ("security", "安全组", is_dynamic)
+    return ("distribution", "通讯组", is_dynamic)
+
+
+async def list_org_groups(org_id: str, search: str = "", force_refresh: bool = False) -> Dict[str, Any]:
+    cache_key = f"{org_id}:groups"
+
+    async def _load_all() -> List[Dict[str, Any]]:
+        creds, _ = get_org_credentials(org_id)
+
+        async def _safe_skus() -> List[Dict[str, Any]]:
+            try:
+                return await get_org_skus(org_id, force_refresh=force_refresh)
+            except Exception:
+                return []
+
+        grp_params = {
+            "$select": (
+                "id,displayName,description,mail,groupTypes,mailEnabled,"
+                "securityEnabled,assignedLicenses,membershipRule,createdDateTime"
+            ),
+            "$top": "100",
+        }
+
+        async def _fetch_groups() -> List[Dict[str, Any]]:
+            try:
+                return await graph_client.get_all_pages(creds, "/groups", params=grp_params, max_pages=3)
+            except GraphAPIError as exc:
+                if "目录分页未完成" not in (exc.message or ""):
+                    raise
+                collected: List[Dict[str, Any]] = []
+                next_url: Optional[str] = "/groups"
+                cur_params: Optional[Dict[str, Any]] = grp_params
+                for _ in range(3):
+                    if not next_url:
+                        break
+                    page_data = await graph_client.request(creds, "GET", next_url, params=cur_params)
+                    cur_params = None
+                    if not isinstance(page_data, dict) or not isinstance(page_data.get("value"), list):
+                        break
+                    collected.extend(page_data["value"])
+                    nxt = page_data.get("@odata.nextLink")
+                    next_url = str(nxt) if nxt else None
+                return collected
+
+        raw_groups, skus_list = await asyncio.gather(
+            _fetch_groups(),
+            _safe_skus(),
+        )
+        sku_name_by_id = {
+            str(s["sku_id"]): str(s.get("product_name") or s["sku_id"])
+            for s in (skus_list or [])
+            if isinstance(s, dict) and s.get("sku_id")
+        }
+        sku_part_by_id = {
+            str(s["sku_id"]): str(s.get("sku_part_number") or s["sku_id"])
+            for s in (skus_list or [])
+            if isinstance(s, dict) and s.get("sku_id")
+        }
+
+        items: List[Dict[str, Any]] = []
+        for g in raw_groups or []:
+            if not isinstance(g, dict) or not g.get("id"):
+                continue
+            gid = str(g["id"])
+            gtype, glabel, is_dyn = _classify_org_group(g)
+            raw_lics = g.get("assignedLicenses") if isinstance(g.get("assignedLicenses"), list) else []
+            licenses: List[Dict[str, Any]] = []
+            for lic in raw_lics:
+                if not isinstance(lic, dict) or not lic.get("skuId"):
+                    continue
+                sid = str(lic["skuId"])
+                licenses.append(
+                    {
+                        "sku_id": sid,
+                        "sku_part_number": sku_part_by_id.get(sid, sid),
+                        "product_name": sku_name_by_id.get(sid, sid),
+                        "disabled_plans_count": len(lic.get("disabledPlans") or []),
+                    }
+                )
+            items.append(
+                {
+                    "id": gid,
+                    "display_name": g.get("displayName") or gid,
+                    "description": g.get("description") or "",
+                    "mail": g.get("mail") or "",
+                    "group_type": gtype,
+                    "group_type_label": glabel,
+                    "mail_enabled": bool(g.get("mailEnabled")),
+                    "security_enabled": bool(g.get("securityEnabled")),
+                    "is_dynamic": is_dyn,
+                    "membership_rule": g.get("membershipRule") or "",
+                    "has_licenses": bool(licenses),
+                    "licenses": licenses,
+                    "created_at": g.get("createdDateTime"),
+                }
+            )
+        items.sort(key=lambda x: (not x["has_licenses"], -len(x["licenses"]), (x["display_name"] or "").lower()))
+        return items
+
+    all_items = await get_or_load_async(org_cache, cache_key, 120.0, _load_all, force_refresh=force_refresh)
+    q = (search or "").strip().lower()
+    if q:
+        filtered = [
+            it
+            for it in all_items
+            if q
+            in " ".join([
+                it["display_name"],
+                it["description"],
+                it["mail"],
+                it["group_type_label"],
+                " ".join(lic["product_name"] for lic in it["licenses"]),
+            ]).lower()
+        ]
+    else:
+        filtered = list(all_items)
+
+    return {
+        "org_id": org_id,
+        "total": len(filtered),
+        "licensed_groups_count": sum(1 for it in filtered if it["has_licenses"]),
+        "dynamic_groups_count": sum(1 for it in filtered if it["is_dynamic"]),
+        "items": filtered,
+    }

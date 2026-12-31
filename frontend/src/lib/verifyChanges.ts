@@ -62,6 +62,8 @@ export function useVerifyChanges(
             const have = new Set(row.licenses.map(l => l.sku_id))
             if ((['account_enabled', 'display_name', 'given_name', 'surname', 'usage_location'] as const)
               .some(field => patch[field] !== undefined && patch[field] !== row[field]) ||
+              (['password_never_expires', 'department', 'job_title'] as const)
+                .some(field => patch[field] !== undefined && row[field] !== undefined && patch[field] !== row[field]) ||
               patch.addLicenses?.some(l => !have.has(l.sku_id)) ||
               patch.removeLicenseIds?.some(sid => have.has(sid))) mismatch = true
           }

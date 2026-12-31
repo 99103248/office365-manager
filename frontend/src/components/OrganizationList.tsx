@@ -8,6 +8,7 @@ import {
   KeyRound,
   ListPlus,
   MoreHorizontal,
+  Pin,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import type { Organization, Overview } from '../api/types'
+import { useOrg } from '../context/OrgContext'
 import { useVisibleSummaries } from '../lib/inventory'
 import { Badge, Button, Card, IconButton, Menu, ProgressBar, StatusDot, cn, type MenuItem } from '../ui'
 import { formatDateOnly, formatDateTime, formatRelativeTime } from '../utils/format'
@@ -315,6 +317,7 @@ export function OrganizationCardGrid({
 }) {
   const navigate = useNavigate()
   const { showToast } = useToast()
+  const { pinned, togglePin } = useOrg()
   const rows = orgs.flatMap((o) => byId.get(o.id) || [])
   const { root, status } = useVisibleSummaries(rows, !tools.scanning)
 
@@ -328,7 +331,13 @@ export function OrganizationCardGrid({
         const userCount = item?.total_users
         const adminCount = item?.global_admin_count
         const prevUsers = item?.last_known?.total_users
+        const isPinned = pinned.includes(org.id)
         const more: MenuItem[] = [
+          {
+            label: isPinned ? '取消置顶' : '置顶组织',
+            icon: <Pin size={16} />,
+            onClick: () => togglePin(org.id),
+          },
           ...(onTask
             ? [{ label: '新建批量任务', icon: <ListPlus size={16} />, onClick: () => onTask(org) }]
             : []),
@@ -366,14 +375,17 @@ export function OrganizationCardGrid({
               <OrgMark org={org} />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => tools.setSummary(org)}
-                    title={org.name}
-                    className="font-semibold text-[15px] text-slate-900 hover:text-blue-700 truncate text-left"
-                  >
-                    {org.name}
-                  </button>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => tools.setSummary(org)}
+                      title={org.name}
+                      className="font-semibold text-[15px] text-slate-900 hover:text-blue-700 truncate text-left"
+                    >
+                      {org.name}
+                    </button>
+                    {isPinned && <Pin size={13} className="text-blue-600 shrink-0" aria-label="已置顶" />}
+                  </div>
                   <CardStatusBadge org={org} item={item} status={rowStatus} />
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
@@ -484,6 +496,7 @@ export function OrganizationList({
 }) {
   const navigate = useNavigate()
   const { showToast } = useToast()
+  const { pinned, togglePin } = useOrg()
   const rows = orgs.flatMap((o) => byId.get(o.id) || [])
   const { root, status } = useVisibleSummaries(rows, !tools.scanning)
   return (
@@ -492,7 +505,13 @@ export function OrganizationList({
         const item = byId.get(org.id)
         const domain = item?.default_domain || org.default_domain
         const country = item?.country_code
+        const isPinned = pinned.includes(org.id)
         const more: MenuItem[] = [
+          {
+            label: isPinned ? '取消置顶' : '置顶组织',
+            icon: <Pin size={16} />,
+            onClick: () => togglePin(org.id),
+          },
           ...(onTask
             ? [{ label: '新建批量任务', icon: <ListPlus size={16} />, onClick: () => onTask(org) }]
             : []),
@@ -546,6 +565,7 @@ export function OrganizationList({
                   >
                     {org.name}
                   </button>
+                  {isPinned && <Pin size={13} className="text-blue-600 shrink-0" aria-label="已置顶" />}
                   <OrgCredentialBadges org={org} onOpenCredentials={tools.setCredentialOrg} />
                 </div>
                 <span className="block text-xs text-slate-500 truncate mt-0.5">

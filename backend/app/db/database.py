@@ -39,6 +39,9 @@ def configure_database() -> None:
         cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA temp_store=MEMORY")
+        cursor.execute("PRAGMA cache_size=-32000")
+        cursor.execute("PRAGMA journal_size_limit=67108864")
         cursor.close()
 
     engine = new_engine

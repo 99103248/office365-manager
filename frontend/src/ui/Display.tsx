@@ -243,8 +243,8 @@ export function UserAvatar({
     size === 'sm'
       ? 'w-8 h-8 text-xs'
       : size === 'lg'
-        ? 'w-9 h-9 text-xs'
-        : 'w-10 h-10 text-xs'
+        ? 'w-10 h-10 text-sm'
+        : 'w-9 h-9 text-xs'
   return (
     <span
       aria-hidden="true"

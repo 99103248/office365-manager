@@ -91,6 +91,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               <span className="flex-1 break-words leading-snug">{t.message}</span>
               <button
                 type="button"
+                aria-label="关闭通知"
                 onClick={() => remove(t.id)}
                 className="text-slate-400 hover:text-slate-700 transition-colors shrink-0"
               >

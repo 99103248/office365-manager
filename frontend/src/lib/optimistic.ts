@@ -9,10 +9,15 @@ export interface OptimisticPatch {
   given_name?: string
   surname?: string
   usage_location?: string
+  password_never_expires?: boolean
+  department?: string
+  job_title?: string
   addLicenses?: { sku_id: string; product_name: string }[]
   removeLicenseIds?: string[]
   expiresAt: number
 }
+
+export type UserPatch = Omit<OptimisticPatch, 'expiresAt'>
 
 interface OrgOverlayState {
   deletedIds: Map<string, number>
@@ -138,7 +143,7 @@ export function markUsersDeleted(
 export function markUsersPatched(
   orgId: string,
   ids: string[],
-  patch: Omit<OptimisticPatch, 'expiresAt'>,
+  patch: UserPatch,
   durationMs = DEFAULT_TTL_MS,
 ) {
   if (!orgId || !ids.length) return
@@ -158,6 +163,9 @@ export function markUsersPatched(
       given_name: patch.given_name ?? prev?.given_name,
       surname: patch.surname ?? prev?.surname,
       usage_location: patch.usage_location ?? prev?.usage_location,
+      password_never_expires: patch.password_never_expires ?? prev?.password_never_expires,
+      department: patch.department ?? prev?.department,
+      job_title: patch.job_title ?? prev?.job_title,
       addLicenses: addMap.size ? Array.from(addMap.values()) : undefined,
       removeLicenseIds: remSet.size ? Array.from(remSet) : undefined,
       expiresAt: exp,
@@ -268,6 +276,18 @@ export function reconcileActiveUsers(
     for (const field of ['display_name', 'given_name', 'surname', 'usage_location'] as const) {
       if (patch[field] !== undefined && srv[field] !== patch[field]) matches = false
     }
+    if (
+      patch.password_never_expires !== undefined &&
+      srv.password_never_expires !== undefined &&
+      srv.password_never_expires !== patch.password_never_expires
+    ) {
+      matches = false
+    }
+    for (const field of ['department', 'job_title'] as const) {
+      if (patch[field] !== undefined && srv[field] !== undefined && (srv[field] || '') !== patch[field]) {
+        matches = false
+      }
+    }
     if (patch.addLicenses?.length) {
       const ids = new Set(srv.licenses.map((l) => l.sku_id))
       if (!patch.addLicenses.every((l) => ids.has(l.sku_id))) matches = false
@@ -348,6 +368,9 @@ export function applyPatchToUserRow(row: UserRow, patch: OptimisticPatch): UserR
     given_name: patch.given_name ?? row.given_name,
     surname: patch.surname ?? row.surname,
     usage_location: patch.usage_location ?? row.usage_location,
+    password_never_expires: patch.password_never_expires ?? row.password_never_expires,
+    department: patch.department ?? row.department,
+    job_title: patch.job_title ?? row.job_title,
     licenses,
   }
 }

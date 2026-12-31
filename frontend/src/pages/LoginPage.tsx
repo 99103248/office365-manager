@@ -64,7 +64,7 @@ export function LoginPage() {
 
           <form
             onSubmit={handleSubmit}
-            className="w-full max-w-[440px] mx-auto bg-white border border-slate-200/90 rounded-3xl p-6 sm:p-8 shadow-[0_16px_64px_rgba(42,67,124,0.09)] space-y-5"
+            className="w-full max-w-[440px] mx-auto bg-white border border-slate-200/90 rounded-3xl p-6 sm:p-8 shadow-lg space-y-5"
           >
             <div>
               <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">

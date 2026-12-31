@@ -25,6 +25,7 @@ _SCHEMA_MIGRATIONS: Dict[str, List[Tuple[str, str]]] = {
     "admin_users": [
         ("totp_secret_enc", "TEXT"),
         ("totp_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("totp_last_used_step", "INTEGER"),
     ],
     "organizations": [
         ("auth_type", "VARCHAR(16) NOT NULL DEFAULT 'secret'"),
@@ -40,6 +41,9 @@ _SCHEMA_MIGRATIONS: Dict[str, List[Tuple[str, str]]] = {
         ("secret_expires_at", "DATETIME"),
         ("cached_total_users", "INTEGER"),
         ("cached_alerts_count", "INTEGER"),
+    ],
+    "registration_campaigns": [
+        ("password_never_expires", "BOOLEAN NOT NULL DEFAULT 0"),
     ],
 }
 

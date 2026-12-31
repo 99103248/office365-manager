@@ -1,7 +1,7 @@
 import React from 'react'
 import type { Organization } from '../api/types'
 
-const colors = ['#3e68eb', '#7a53d3', '#00897f', '#bc5940', '#3779a5']
+const colors = ['#3e68eb', '#0284c7', '#00897f', '#bc5940', '#3779a5']
 
 export function OrgMark({ org, small = false }: { org: Organization; small?: boolean }) {
   const index = Array.from(org.id).reduce((n, c) => (n * 31 + c.charCodeAt(0)) % colors.length, 0)

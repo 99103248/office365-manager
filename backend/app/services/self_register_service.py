@@ -382,6 +382,11 @@ def _validate_campaign_payload(
             if "force_change_password" in data
             else (existing.force_change_password if existing else True)
         ),
+        "password_never_expires": bool(
+            data.get("password_never_expires")
+            if "password_never_expires" in data
+            else (existing.password_never_expires if existing else False)
+        ),
         "display_name_mode": display_name_mode,
         "prefix_min_len": prefix_min_len,
         "prefix_max_len": prefix_max_len,
@@ -470,6 +475,7 @@ def serialize_campaign(db: Session, campaign: RegistrationCampaign, totals=None,
         "usage_location": campaign.usage_location,
         "password_mode": campaign.password_mode,
         "force_change_password": campaign.force_change_password,
+        "password_never_expires": bool(campaign.password_never_expires),
         "display_name_mode": campaign.display_name_mode,
         "prefix_min_len": campaign.prefix_min_len,
         "prefix_max_len": campaign.prefix_max_len,
@@ -666,6 +672,7 @@ def clone_campaign(db: Session, campaign_id: str) -> Dict[str, Any]:
         usage_location=src.usage_location,
         password_mode=src.password_mode,
         force_change_password=src.force_change_password,
+        password_never_expires=bool(src.password_never_expires),
         display_name_mode=src.display_name_mode,
         prefix_min_len=src.prefix_min_len,
         prefix_max_len=src.prefix_max_len,
@@ -1304,6 +1311,7 @@ def get_public_campaign_info(db: Session, slug: str) -> Dict[str, Any]:
         "default_domain": campaign.default_domain,
         "password_mode": campaign.password_mode,
         "force_change_password": campaign.force_change_password,
+        "password_never_expires": bool(campaign.password_never_expires),
         "display_name_mode": campaign.display_name_mode,
         "prefix_min_len": campaign.prefix_min_len,
         "prefix_max_len": campaign.prefix_max_len,
@@ -1409,6 +1417,7 @@ async def submit_public_registration(
         usage_loc_cfg = (campaign.usage_location or "").strip().upper()
         password_mode = campaign.password_mode
         force_change = bool(campaign.force_change_password)
+        password_never_expires = bool(campaign.password_never_expires)
         display_name_mode = campaign.display_name_mode
         success_message = campaign.success_message or ""
 
@@ -1522,7 +1531,7 @@ async def submit_public_registration(
         loc = usage_loc_cfg or await get_tenant_country_code(creds)
     except GraphAPIError as exc:
         raise HTTPException(503, "暂时无法确认使用地区，请联系管理员。注册码未消耗。") from exc
-    payload = {
+    user_payload: Dict[str, Any] = {
         "accountEnabled": True,
         "userType": "Member",
         "displayName": display_name,
@@ -1531,6 +1540,8 @@ async def submit_public_registration(
         "usageLocation": loc,
         "passwordProfile": {"forceChangePasswordNextSignIn": force_change, "password": initial_password},
     }
+    if password_never_expires:
+        user_payload["passwordPolicies"] = "DisablePasswordExpiration"
     record_id = review.reserve(
         RegistrationRecord(
             campaign_id=campaign_id,
@@ -1553,7 +1564,7 @@ async def submit_public_registration(
     public_submit_rate_limiter.record_failure(client_ip)
 
     try:
-        created = await graph_client.request(creds, "POST", "/users", json_body=payload)
+        created = await graph_client.request(creds, "POST", "/users", json_body=user_payload)
         uid = created.get("id") if isinstance(created, dict) else None
         if not uid:
             raise GraphAPIError("创建结果待核实", error_code="WriteUncertain")
@@ -1598,6 +1609,7 @@ async def submit_public_registration(
         "password": initial_password if password_mode == "auto_generate" else None,
         "password_mode": password_mode,
         "force_change_password": force_change,
+        "password_never_expires": password_never_expires,
         "cloud_env": cloud_env,
         "login_url": login_url,
         "success_message": success_message,

@@ -186,6 +186,7 @@ async def security_and_cache_headers(request: Request, call_next):
         response.headers["Cache-Control"] = "private, no-store"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", _PERMISSIONS_POLICY)
     if not (settings.enable_api_docs and path in ("/docs", "/redoc")):

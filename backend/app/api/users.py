@@ -25,6 +25,7 @@ from app.services.org_service import get_org_credentials
 from app.services.user_service import (
     DirectoryConflict,
     _check_high_privilege_guard,
+    _read_by_id,
     assign_licenses_with_retry,
     batch_deleted_users_action,
     create_user,
@@ -35,6 +36,7 @@ from app.services.user_service import (
     list_deleted_users,
     list_protected_admin_principals,
     list_users,
+    merge_password_policies,
     permanent_delete_user,
     read_changed_users,
     removal_exclusions,
@@ -56,6 +58,11 @@ class CreateUserRequest(BaseModel):
     surname: Optional[str] = None
     password: Optional[str] = None
     force_change_password: bool = True
+    password_never_expires: bool = False
+    department: Optional[str] = None
+    job_title: Optional[str] = None
+    office_location: Optional[str] = None
+    mobile_phone: Optional[str] = None
     usage_location: Optional[str] = None
     account_enabled: bool = True
     sku_ids: List[str] = []
@@ -66,6 +73,11 @@ class UpdateUserRequest(BaseModel):
     display_name: Optional[str] = None
     given_name: Optional[str] = None
     surname: Optional[str] = None
+    department: Optional[str] = None
+    job_title: Optional[str] = None
+    office_location: Optional[str] = None
+    mobile_phone: Optional[str] = None
+    password_never_expires: Optional[bool] = None
     usage_location: Optional[str] = None
     account_enabled: Optional[bool] = None
     new_password: Optional[str] = None
@@ -91,7 +103,7 @@ class UpdateRolesRequest(BaseModel):
 
 class QuickBatchUsersRequest(BaseModel):
     user_ids: List[str]
-    action: str  # enable | disable | delete | assign_licenses | remove_licenses | revoke_sessions
+    action: str  # enable | disable | delete | assign_licenses | remove_licenses | revoke_sessions | disable_password_expiration | enable_password_expiration
     sku_ids: List[str] = []
     revoke_sessions: bool = False
     allow_privileged: bool = False
@@ -108,6 +120,7 @@ async def get_users(
     search: str = "",
     role_id: str = "",
     domain: str = "",
+    sku_id: str = "",
     account_enabled: Optional[bool] = None,
     expanded: bool = True,
     page: int = Query(1, ge=1),
@@ -122,6 +135,7 @@ async def get_users(
             expanded=expanded,
             role_id=role_id,
             domain=domain,
+            sku_id=sku_id,
             account_enabled=account_enabled,
             page=page,
             page_size=page_size,
@@ -159,6 +173,11 @@ async def add_user(
             surname=payload.surname,
             password=clean_password,
             force_change_password=payload.force_change_password,
+            password_never_expires=payload.password_never_expires,
+            department=payload.department,
+            job_title=payload.job_title,
+            office_location=payload.office_location,
+            mobile_phone=payload.mobile_phone,
             usage_location=payload.usage_location,
             account_enabled=payload.account_enabled,
             sku_ids=payload.sku_ids,
@@ -192,7 +211,16 @@ async def quick_batch_users(
 ) -> Dict[str, Any]:
     if not payload.user_ids:
         raise HTTPException(status_code=400, detail="请至少选择一个用户")
-    valid_actions = {"enable", "disable", "delete", "assign_licenses", "remove_licenses", "revoke_sessions"}
+    valid_actions = {
+        "enable",
+        "disable",
+        "delete",
+        "assign_licenses",
+        "remove_licenses",
+        "revoke_sessions",
+        "disable_password_expiration",
+        "enable_password_expiration",
+    }
     if payload.action not in valid_actions:
         raise HTTPException(status_code=400, detail="不支持的批量操作")
     if payload.action in ("assign_licenses", "remove_licenses") and not payload.sku_ids:
@@ -226,9 +254,26 @@ async def quick_batch_users(
             raise HTTPException(status_code=400, detail=str(exc))
 
     results: List[Dict[str, Any]] = []
-    if payload.action in ("delete", "enable", "disable", "revoke_sessions"):
+    if payload.action in (
+        "delete",
+        "enable",
+        "disable",
+        "revoke_sessions",
+        "disable_password_expiration",
+        "enable_password_expiration",
+    ):
+        existing_rows: Dict[str, Any] = {}
+        if payload.action in ("disable_password_expiration", "enable_password_expiration"):
+            id_only_uids = [uid for uid in clean_user_ids if "@" not in uid]
+            if id_only_uids:
+                try:
+                    existing_rows = await _read_by_id(creds, id_only_uids, "id,passwordPolicies")
+                except Exception:
+                    existing_rows = {}
+
         specs: List[Dict[str, Any]] = []
         for idx, safe_uid in enumerate(encoded_ids):
+            uid = clean_user_ids[idx]
             if payload.action == "delete":
                 specs.append({"id": str(idx), "method": "DELETE", "url": f"/users/{safe_uid}"})
             elif payload.action == "enable":
@@ -246,6 +291,18 @@ async def quick_batch_users(
                     "url": f"/users/{safe_uid}",
                     "headers": {"Content-Type": "application/json"},
                     "body": {"accountEnabled": False},
+                })
+            elif payload.action in ("disable_password_expiration", "enable_password_expiration"):
+                merged_pol = merge_password_policies(
+                    (existing_rows.get(uid) or {}).get("passwordPolicies"),
+                    payload.action == "disable_password_expiration",
+                )
+                specs.append({
+                    "id": str(idx),
+                    "method": "PATCH",
+                    "url": f"/users/{safe_uid}",
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"passwordPolicies": merged_pol},
                 })
             elif payload.action == "revoke_sessions":
                 specs.append({"id": str(idx), "method": "POST", "url": f"/users/{safe_uid}/revokeSignInSessions"})
@@ -413,6 +470,7 @@ async def export_users(
     search: str = "",
     role_id: str = "",
     domain: str = "",
+    sku_id: str = "",
     account_enabled: Optional[bool] = None,
     expanded: bool = True,
     page: int = Query(1, ge=1),
@@ -428,6 +486,7 @@ async def export_users(
             search=search,
             role_id=role_id,
             domain=domain,
+            sku_id=sku_id,
             account_enabled=account_enabled,
             page_size=200 if scope == "all" else page_size,
             expanded=expanded,
@@ -481,7 +540,21 @@ async def export_users(
 
 
 def _render_user_export(items: List[Dict[str, Any]], fmt: str, page: int) -> Response:
-    headers = ["显示名称", "姓", "名", "登录名 (UPN)", "邮箱", "状态", "地区", "目录角色", "许可证", "创建时间"]
+    headers = [
+        "显示名称",
+        "姓",
+        "名",
+        "登录名 (UPN)",
+        "邮箱",
+        "状态",
+        "密码策略",
+        "部门",
+        "职位",
+        "地区",
+        "目录角色",
+        "许可证",
+        "创建时间",
+    ]
     rows = (
         [
             sanitize_spreadsheet_cell(u["display_name"]),
@@ -490,6 +563,9 @@ def _render_user_export(items: List[Dict[str, Any]], fmt: str, page: int) -> Res
             sanitize_spreadsheet_cell(u["user_principal_name"]),
             sanitize_spreadsheet_cell(u["mail"]),
             "未核实" if u["account_enabled"] is None else ("启用" if u["account_enabled"] else "禁用"),
+            "永不过期" if u.get("password_never_expires") else "默认过期",
+            sanitize_spreadsheet_cell(u.get("department") or ""),
+            sanitize_spreadsheet_cell(u.get("job_title") or ""),
             sanitize_spreadsheet_cell(u["usage_location"]),
             "未核实" if u.get("roles_unknown") else sanitize_spreadsheet_cell("; ".join(r["display_name"] for r in u["roles"])),
             "未核实" if u.get("licenses_unknown") else sanitize_spreadsheet_cell("; ".join(l["product_name"] for l in u["licenses"])),
@@ -582,6 +658,11 @@ async def patch_user(
             display_name=payload.display_name,
             given_name=payload.given_name,
             surname=payload.surname,
+            department=payload.department,
+            job_title=payload.job_title,
+            office_location=payload.office_location,
+            mobile_phone=payload.mobile_phone,
+            password_never_expires=payload.password_never_expires,
             usage_location=payload.usage_location,
             account_enabled=payload.account_enabled,
             new_password=clean_new_password,

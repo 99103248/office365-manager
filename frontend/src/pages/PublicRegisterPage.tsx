@@ -62,6 +62,17 @@ function loadTurnstileScript(): Promise<void> {
   })
 }
 
+function resolveEffectiveTheme(): 'dark' | 'light' {
+  if (typeof document === 'undefined') return 'light'
+  return document.documentElement.dataset.theme === 'dark' ||
+    (!document.documentElement.dataset.theme &&
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches)
+    ? 'dark'
+    : 'light'
+}
+
 export function PublicRegisterPage() {
   const { slug = '' } = useParams<{ slug: string }>()
   const [config, setConfig] = useState<PublicRegisterConfig | null>(null)
@@ -91,6 +102,29 @@ export function PublicRegisterPage() {
   const checkSeqRef = useRef(0)
   const [turnstileToken, setTurnstileToken] = useState('')
   const [turnstileLoadError, setTurnstileLoadError] = useState('')
+  const [effectiveTheme, setEffectiveTheme] = useState<'dark' | 'light'>(resolveEffectiveTheme)
+
+  useEffect(() => {
+    const syncTheme = () => setEffectiveTheme(resolveEffectiveTheme())
+    syncTheme()
+
+    const observer = new MutationObserver(syncTheme)
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    })
+
+    const mql =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null
+    mql?.addEventListener?.('change', syncTheme)
+
+    return () => {
+      observer.disconnect()
+      mql?.removeEventListener?.('change', syncTheme)
+    }
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -127,11 +161,20 @@ export function PublicRegisterPage() {
     return () => controller.abort()
   }, [slug])
 
-  // Render Cloudflare Turnstile widget when enabled
+  // Render Cloudflare Turnstile widget when enabled (re-renders live on theme change)
   useEffect(() => {
     if (!config?.available || !config.turnstile_enabled || !config.turnstile_site_key || successData || awaitingReview || !checkResult?.available) return
     let cancelled = false
     setTurnstileLoadError('')
+    setTurnstileToken('')
+    if (turnstileWidgetId.current && window.turnstile) {
+      try {
+        window.turnstile.remove(turnstileWidgetId.current)
+      } catch {
+        // ignore
+      }
+      turnstileWidgetId.current = null
+    }
     loadTurnstileScript()
       .then(() => {
         if (cancelled || !turnstileRef.current || !window.turnstile) return
@@ -145,6 +188,7 @@ export function PublicRegisterPage() {
         }
         turnstileWidgetId.current = window.turnstile.render(turnstileRef.current, {
           sitekey: config.turnstile_site_key,
+          theme: effectiveTheme,
           size: window.innerWidth < 410 ? 'compact' : 'normal',
           callback: (token: string) => setTurnstileToken(token),
           'expired-callback': () => setTurnstileToken(''),
@@ -167,7 +211,15 @@ export function PublicRegisterPage() {
         turnstileWidgetId.current = null
       }
     }
-  }, [config?.available, config?.turnstile_enabled, config?.turnstile_site_key, successData, awaitingReview, checkResult?.available])
+  }, [
+    config?.available,
+    config?.turnstile_enabled,
+    config?.turnstile_site_key,
+    successData,
+    awaitingReview,
+    checkResult?.available,
+    effectiveTheme,
+  ])
 
   const resetTurnstile = useCallback(() => {
     setTurnstileToken('')
@@ -317,7 +369,7 @@ export function PublicRegisterPage() {
       </header>
 
       <main className="flex-1 flex items-center justify-center px-4 pt-4 pb-16">
-        <div className="w-full min-w-0 break-words max-w-[520px] bg-white border border-slate-200/90 rounded-3xl p-5 sm:p-7 shadow-[0_16px_64px_rgba(42,67,124,0.08)]">
+        <div className="w-full min-w-0 break-words max-w-[520px] bg-white border border-slate-200/90 rounded-3xl p-5 sm:p-7 shadow-lg">
           {loading ? (
             <div className="py-14 flex items-center justify-center">
               <LoadingSpinner text="正在加载注册页面…" />
@@ -424,7 +476,7 @@ export function PublicRegisterPage() {
                 href={successData.login_url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="w-full h-10 inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium transition-colors"
+                className="w-full h-10 inline-flex items-center justify-center gap-2 rounded-xl primary-action bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-white text-sm font-medium transition-colors"
               >
                 前往 Microsoft 365 登录
                 <ExternalLink className="w-4 h-4" />

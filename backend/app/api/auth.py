@@ -14,6 +14,7 @@ from app.core.security import (
     build_totp_uri,
     check_admin_password_strength,
     cipher,
+    consume_admin_totp_step,
     generate_totp_secret,
     get_client_ip,
     get_current_admin,
@@ -23,9 +24,9 @@ from app.core.security import (
     session_digest,
     verify_dummy_password,
     verify_password,
-    verify_totp_code,
+    verify_totp_code_with_step,
 )
-from app.db.database import get_db
+from app.db.database import begin_sqlite_tx, get_db
 from app.db.models import AdminSession, AdminUser, SystemSetting, utcnow
 from app.services.audit_service import record_audit
 
@@ -88,8 +89,8 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     ip = get_client_ip(request)
     username = (payload.username or "admin").strip()[:64] or "admin"
     rate_key = f"login:{ip}:{username.lower()}"
-    login_rate_limiter.check(rate_key)
     _ip_flood_limiter.check(ip)
+    login_rate_limiter.check(rate_key)
 
     user = db.scalar(select(AdminUser).where(AdminUser.username == username))
     if not user:
@@ -105,14 +106,28 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         record_audit("auth", "管理员登录失败", status="failed", actor=username, ip_address=ip, db=db)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户名或密码错误")
 
+    verified_hash = user.password_hash
+    if user.totp_enabled and user.totp_secret_enc and (not payload.totp_code or not payload.totp_code.strip()):
+        return JSONResponse(
+            {"detail": "请输入 6 位两步验证动态口令", "totp_required": True},
+            status_code=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # Acquire SQLite write lock before verifying/consuming TOTP step and issuing session.
+    begin_sqlite_tx(db, immediate=True)
+    db.refresh(user)
+    if user.password_hash != verified_hash:
+        db.rollback()
+        raise HTTPException(401, "密码已更新，请重新登录")
+
     if user.totp_enabled and user.totp_secret_enc:
         if not payload.totp_code or not payload.totp_code.strip():
+            db.rollback()
             return JSONResponse(
                 {"detail": "请输入 6 位两步验证动态口令", "totp_required": True},
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
-        secret = cipher.decrypt(user.totp_secret_enc)
-        if not verify_totp_code(secret, payload.totp_code):
+        if not consume_admin_totp_step(db, user, payload.totp_code, commit=False):
             login_rate_limiter.record_failure(rate_key)
             _ip_flood_limiter.record_failure(ip)
             record_audit("auth", "两步验证口令错误", status="failed", actor=user.username, ip_address=ip, db=db)
@@ -120,13 +135,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
 
     login_rate_limiter.reset(rate_key)
     now = int(time.time())
-    # Recheck under SQLite's write lock in case a password reset raced this login.
-    verified_hash = user.password_hash
     db.execute(delete(AdminSession).where(AdminSession.expires <= now))
-    db.refresh(user)
-    if user.password_hash != verified_hash:
-        raise HTTPException(401, "密码已更新，请重新登录")
-
     token = _issue_session_cookie(response, db, user.username)
     record_audit("auth", "管理员登录成功", status="success", actor=user.username, ip_address=ip, db=db)
     return {
@@ -145,7 +154,13 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)) 
     if tok:
         db.execute(delete(AdminSession).where(AdminSession.digest == session_digest(tok)))
         db.commit()
-    response.delete_cookie(key=settings.cookie_name, path="/")
+    response.delete_cookie(
+        key=settings.cookie_name,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
+    )
     return {"ok": True}
 
 
@@ -290,13 +305,26 @@ def totp_enable(
     user = db.scalar(select(AdminUser).where(AdminUser.username == admin))
     if not user or not verify_password(payload.password, user.password_hash):
         login_rate_limiter.record_failure(rate_key)
+        record_audit("auth", "启用管理员两步验证密码校验失败", status="failed", actor=admin, ip_address=ip, db=db)
         raise HTTPException(status_code=400, detail="当前管理员密码不正确")
-    if not verify_totp_code(payload.secret, payload.code):
+    verified_hash = user.password_hash
+    begin_sqlite_tx(db, immediate=True)
+    db.refresh(user)
+    if user.password_hash != verified_hash:
+        db.rollback()
+        raise HTTPException(status_code=401, detail="密码已更新，请重新登录")
+    clean_secret = payload.secret.strip().upper()
+    ok_totp, matched_step = verify_totp_code_with_step(
+        clean_secret, payload.code, last_used_step=user.totp_last_used_step
+    )
+    if not ok_totp:
         login_rate_limiter.record_failure(rate_key)
+        record_audit("auth", "启用管理员两步验证动态口令校验失败", status="failed", actor=admin, ip_address=ip, db=db)
         raise HTTPException(status_code=400, detail="动态口令校验失败，请核对验证器时间")
     login_rate_limiter.reset(rate_key)
-    user.totp_secret_enc = cipher.encrypt(payload.secret.strip().upper())
+    user.totp_secret_enc = cipher.encrypt(clean_secret)
     user.totp_enabled = True
+    user.totp_last_used_step = matched_step
     user.updated_at = utcnow()
     db.commit()
     record_audit("auth", "启用管理员两步验证 (TOTP)", status="success", actor=admin, ip_address=ip, db=db)
@@ -316,11 +344,18 @@ def totp_disable(
     user = db.scalar(select(AdminUser).where(AdminUser.username == admin))
     if not user or not verify_password(payload.password, user.password_hash):
         login_rate_limiter.record_failure(rate_key)
+        record_audit("auth", "关闭管理员两步验证密码校验失败", status="failed", actor=admin, ip_address=ip, db=db)
         raise HTTPException(status_code=400, detail="当前管理员密码不正确")
+    verified_hash = user.password_hash
+    begin_sqlite_tx(db, immediate=True)
+    db.refresh(user)
+    if user.password_hash != verified_hash:
+        db.rollback()
+        raise HTTPException(status_code=401, detail="密码已更新，请重新登录")
     if user.totp_enabled and user.totp_secret_enc:
-        secret = cipher.decrypt(user.totp_secret_enc)
-        if not verify_totp_code(secret, payload.code):
+        if not consume_admin_totp_step(db, user, payload.code, commit=False):
             login_rate_limiter.record_failure(rate_key)
+            record_audit("auth", "关闭管理员两步验证动态口令错误", status="failed", actor=admin, ip_address=ip, db=db)
             raise HTTPException(status_code=400, detail="动态口令不正确")
     login_rate_limiter.reset(rate_key)
     user.totp_secret_enc = None

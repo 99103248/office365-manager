@@ -43,6 +43,12 @@ export interface OverviewLicense {
   capability_status: string
 }
 
+export interface DirectoryQuota {
+  used: number
+  total: number
+  usage_percent: number
+}
+
 export interface Overview {
   id: string
   checked_at: string | null
@@ -68,6 +74,7 @@ export interface Overview {
   seats_total?: number
   seats_available?: number
   licenses?: OverviewLicense[]
+  directory_quota?: DirectoryQuota | null
 }
 
 export type ScanKind = 'connection' | 'permissions' | 'summary'
@@ -264,6 +271,15 @@ export interface DomainInfo {
   is_verified?: boolean
   is_default: boolean
   is_initial: boolean
+  authentication_type?: string
+  supported_services?: string[]
+}
+
+export interface SkuServicePlan {
+  name: string
+  label: string
+  status: string
+  applies_to: string
 }
 
 export interface SkuInfo {
@@ -285,6 +301,7 @@ export interface SkuInfo {
   is_low_stock: boolean
   is_expiring_soon: boolean
   alerts: string[]
+  service_plans?: SkuServicePlan[]
 }
 
 export interface RoleSummary {
@@ -293,6 +310,98 @@ export interface RoleSummary {
   role_template_id?: string
   member_count?: number
   description?: string
+}
+
+export interface SecurityPostureCheck {
+  key: string
+  label: string
+  status: 'pass' | 'warn' | 'fail' | 'unknown'
+  detail: string
+  score?: number
+  max_score?: number
+}
+
+export interface SecurityPosture {
+  score: number
+  grade: 'excellent' | 'good' | 'warning' | 'critical'
+  grade_label: string
+  passed_count?: number
+  warning_count?: number
+  failed_count?: number
+  unknown_count?: number
+  checks: SecurityPostureCheck[]
+}
+
+export interface DomainDiagnosticRecord {
+  id: string
+  record_type: string
+  supported_service: string
+  label: string
+  expected_value: string
+  priority?: number | null
+  ttl?: number | null
+  is_optional?: boolean
+  dns_status: 'matched' | 'mismatch' | 'missing' | 'skipped'
+  live_values: string[]
+}
+
+export interface DomainDiagnosticItem {
+  id: string
+  is_verified: boolean
+  is_default: boolean
+  is_initial: boolean
+  authentication_type: string
+  supported_services: string[]
+  health_status: 'healthy' | 'warning' | 'unverified' | 'unknown'
+  records_error?: string | null
+  error?: string | null
+  records_total?: number
+  matched_count?: number
+  issue_count?: number
+  records: DomainDiagnosticRecord[]
+}
+
+export interface OrgDomainsDiagnosticsResult {
+  org_id: string
+  org_name?: string
+  default_domain?: string | null
+  live_dns?: boolean
+  live_dns_checked?: boolean
+  checked_at?: string | null
+  total_domains?: number
+  healthy_count?: number
+  warning_count?: number
+  unverified_count?: number
+  domains: DomainDiagnosticItem[]
+}
+
+export interface DirectoryGroupItem {
+  id: string
+  display_name: string
+  description: string
+  mail: string
+  group_type: 'm365' | 'mail_security' | 'security' | 'distribution'
+  group_type_label: string
+  mail_enabled?: boolean
+  security_enabled?: boolean
+  is_dynamic: boolean
+  membership_rule?: string
+  has_licenses?: boolean
+  licenses: {
+    sku_id: string
+    product_name: string
+    sku_part_number?: string
+    disabled_plans_count?: number
+  }[]
+  created_at?: string | null
+}
+
+export interface OrgGroupsResult {
+  org_id: string
+  total: number
+  licensed_groups_count: number
+  dynamic_groups_count: number
+  items: DirectoryGroupItem[]
 }
 
 export interface TenantSummary {
@@ -309,6 +418,8 @@ export interface TenantSummary {
   roles: RoleSummary[]
   verified_domains: DomainInfo[]
   licenses: SkuInfo[]
+  directory_quota?: DirectoryQuota | null
+  security_posture?: SecurityPosture | null
   alerts_count: number
   alert_settings: {
     low_threshold: number
@@ -330,15 +441,46 @@ export interface UserRow {
   account_enabled: boolean | null
   usage_location: string
   created_at: string | null
+  password_never_expires?: boolean
+  department?: string
+  job_title?: string
+  on_premises_sync_enabled?: boolean
   roles: { id: string; display_name: string }[]
   licenses: { inherited?: boolean; source_unknown?: boolean; sku_id: string; product_name: string }[]
+}
+
+export interface UserGroupItem {
+  id: string
+  display_name: string
+  mail: string
+  group_type: string
+  group_type_label: string
+  is_dynamic: boolean
 }
 
 export interface UserDetail extends UserRow {
   user_type: string
   last_password_change_at: string | null
+  password_never_expires?: boolean
+  password_policies?: string
+  department?: string
+  job_title?: string
+  office_location?: string
+  mobile_phone?: string
+  on_premises_sync_enabled?: boolean
+  groups_unknown?: boolean
+  groups?: UserGroupItem[]
   roles: { assignment_id?: string; id: string; display_name: string }[]
-  licenses: { inherited?: boolean; source_unknown?: boolean; sku_id: string; sku_part_number: string; product_name: string }[]
+  licenses: {
+    inherited?: boolean
+    source_unknown?: boolean
+    assigned_by_group_id?: string | null
+    assigned_by_group_name?: string | null
+    disabled_plans_count?: number
+    sku_id: string
+    sku_part_number: string
+    product_name: string
+  }[]
 }
 
 export interface PaginatedResponse<T> {
@@ -427,6 +569,7 @@ export interface CsvPreviewRow {
   upn: string
   password: string
   auto_password: boolean
+  password_never_expires?: boolean
   sku_ids: string[]
   usage_location: string
   valid: boolean
@@ -550,6 +693,7 @@ export interface RegistrationCampaign {
   usage_location: string
   password_mode: RegistrationPasswordMode
   force_change_password: boolean
+  password_never_expires?: boolean
   display_name_mode: RegistrationDisplayNameMode
   prefix_min_len: number
   prefix_max_len: number
@@ -583,6 +727,7 @@ export interface RegistrationCampaignPayload {
   usage_location?: string
   password_mode?: RegistrationPasswordMode
   force_change_password?: boolean
+  password_never_expires?: boolean
   display_name_mode?: RegistrationDisplayNameMode
   prefix_min_len?: number
   prefix_max_len?: number

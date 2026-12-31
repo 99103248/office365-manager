@@ -34,6 +34,10 @@ const MAIN_NAV = [
   { to: '/orgs', name: '组织管理', icon: Building2 },
 ]
 
+const IS_MAC =
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+const SEARCH_SHORTCUT_LABEL = IS_MAC ? '⌘K' : 'Ctrl+K'
+
 function GlobalUserSearchModal({
   open,
   onClose,
@@ -47,17 +51,29 @@ function GlobalUserSearchModal({
   const [query, setQuery] = useState('')
   const debounced = useDebouncedValue(query.trim(), 280)
   const [hits, setHits] = useState<GlobalUserSearchHit[]>([])
+  const [activeIndex, setActiveIndex] = useState(0)
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
+  const listRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (!open) {
       setQuery('')
       setHits([])
+      setActiveIndex(0)
       setErr('')
       setLoading(false)
     }
   }, [open])
+
+  useEffect(() => {
+    setActiveIndex(0)
+  }, [hits])
+
+  useEffect(() => {
+    if (!open || !hits.length) return
+    listRef.current?.querySelector<HTMLElement>('[data-active="true"]')?.scrollIntoView({ block: 'nearest' })
+  }, [open, activeIndex, hits.length])
 
   useEffect(() => {
     if (!open) return
@@ -112,8 +128,25 @@ function GlobalUserSearchModal({
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <Input
             autoFocus
+            role="combobox"
+            aria-expanded={hits.length > 0}
+            aria-controls="global-user-search-results"
+            aria-activedescendant={hits[activeIndex] ? `global-hit-${activeIndex}` : undefined}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || !hits.length) return
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setActiveIndex((prev) => (prev + 1) % hits.length)
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setActiveIndex((prev) => (prev - 1 + hits.length) % hits.length)
+              } else if (e.key === 'Enter' && hits[activeIndex]) {
+                e.preventDefault()
+                handlePick(hits[activeIndex])
+              }
+            }}
             placeholder="输入至少 2 个字符，如姓名、邮箱前缀…"
             className="pl-9 pr-9"
           />
@@ -124,35 +157,51 @@ function GlobalUserSearchModal({
 
         {err && <Notice tone="danger">{err}</Notice>}
 
-        <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl bg-slate-50/40 scrollbar-thin">
+        <div
+          ref={listRef}
+          id="global-user-search-results"
+          role="listbox"
+          className="max-h-80 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl bg-slate-50/40 scrollbar-thin"
+        >
           {debounced.length < 2 ? (
             <div className="py-10 text-center text-xs text-slate-400">
-              请输入至少 2 个字符开始跨租户检索（快捷键 Ctrl+K / ⌘K）
+              请输入至少 2 个字符开始跨租户检索（快捷键 {SEARCH_SHORTCUT_LABEL}）
             </div>
           ) : !loading && hits.length === 0 ? (
             <div className="py-10 text-center text-xs text-slate-400">未在已接入的组织中找到匹配用户</div>
           ) : (
-            hits.map((hit) => (
-              <button
-                key={`${hit.org_id}:${hit.id}`}
-                type="button"
-                onClick={() => handlePick(hit)}
-                className="w-full px-3.5 py-2.5 text-left bg-white hover:bg-blue-50/60 transition-colors flex items-center justify-between gap-3 cursor-pointer"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="text-sm font-medium text-slate-900 truncate">
-                      {hit.display_name || hit.user_principal_name}
-                    </span>
-                    {hit.account_enabled === false && <Badge tone="neutral">已禁用</Badge>}
+            hits.map((hit, idx) => {
+              const isActive = idx === activeIndex
+              return (
+                <button
+                  key={`${hit.org_id}:${hit.id}`}
+                  id={`global-hit-${idx}`}
+                  role="option"
+                  aria-selected={isActive}
+                  data-active={isActive}
+                  type="button"
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={() => handlePick(hit)}
+                  className={cn(
+                    'w-full px-3.5 py-2.5 text-left transition-colors flex items-center justify-between gap-3 cursor-pointer',
+                    isActive ? 'bg-blue-50 text-blue-900' : 'bg-white hover:bg-blue-50/60',
+                  )}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-sm font-medium text-slate-900 truncate">
+                        {hit.display_name || hit.user_principal_name}
+                      </span>
+                      {hit.account_enabled === false && <Badge tone="neutral">已禁用</Badge>}
+                    </div>
+                    <div className="text-xs font-mono text-slate-500 truncate">{hit.user_principal_name}</div>
                   </div>
-                  <div className="text-xs font-mono text-slate-500 truncate">{hit.user_principal_name}</div>
-                </div>
-                <div className="shrink-0 text-right">
-                  <Badge tone={hit.cloud_env === 'china' ? 'primary' : 'neutral'}>{hit.org_name}</Badge>
-                </div>
-              </button>
-            ))
+                  <div className="shrink-0 text-right">
+                    <Badge tone={hit.cloud_env === 'china' ? 'primary' : 'neutral'}>{hit.org_name}</Badge>
+                  </div>
+                </button>
+              )
+            })
           )}
         </div>
       </div>
@@ -318,7 +367,7 @@ export function Layout() {
                   {user?.is_default_password && (
                     <span
                       title="仍在使用默认密码"
-                      className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-amber-400 ring-2 ring-white"
+                      className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-amber-400 ring-2 ring-[rgb(var(--surface-rgb))]"
                     />
                   )}
                 </span>
@@ -342,7 +391,7 @@ export function Layout() {
                 },
               },
               {
-                label: `版本 v${user?.version || '2.8.1'}`,
+                label: `版本 v${user?.version || '2.9.0'}`,
                 disabled: true,
                 divider: true,
               },
@@ -420,13 +469,13 @@ export function Layout() {
               <button
                 type="button"
                 onClick={() => setGlobalSearchOpen(true)}
-                title="跨组织搜索用户 (Ctrl+K / ⌘K)"
+                title={`跨组织搜索用户 (${SEARCH_SHORTCUT_LABEL})`}
                 className="inline-flex items-center gap-2 h-9 px-2.5 sm:px-3 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-100 text-xs text-slate-600 transition-colors cursor-pointer"
               >
                 <Search className="w-3.5 h-3.5 text-slate-400" />
                 <span className="hidden sm:inline">跨组织搜用户</span>
                 <kbd className="hidden md:inline-block px-1.5 py-0.5 text-[10.5px] font-mono bg-white border border-slate-200 rounded text-slate-400">
-                  ⌘K
+                  {SEARCH_SHORTCUT_LABEL}
                 </kbd>
               </button>
             )}

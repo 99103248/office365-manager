@@ -17,13 +17,13 @@ from app.core.security import (
     check_password_complexity,
     cipher,
     claim_operation,
+    consume_admin_totp_step,
     get_client_ip,
     get_current_admin,
     login_rate_limiter,
     verify_password,
-    verify_totp_code,
 )
-from app.db.database import db_session, get_db
+from app.db.database import begin_sqlite_tx, db_session, get_db
 from app.db.models import AdminUser, BatchTask, BatchTaskItem, to_utc_iso, utcnow
 from app.services.audit_service import record_audit
 from app.services.cache import TTLCache
@@ -252,6 +252,12 @@ async def create_task(
                     raise HTTPException(400, "CSV 中有密码不符合规则")
                 if r.get("usage_location") and not re.fullmatch("[A-Za-z]{2}", r["usage_location"]):
                     raise HTTPException(400, "地区代码应为两位字母")
+                raw_pne = r.get("password_never_expires")
+                row_pne = (
+                    raw_pne
+                    if isinstance(raw_pne, bool)
+                    else str(raw_pne or "").strip().lower() in ("1", "true", "yes", "y", "是")
+                )
                 prebuilt_items.append(
                     {
                         "target_upn": upn,
@@ -262,6 +268,7 @@ async def create_task(
                         "extra": {
                             "sku_ids": r.get("sku_ids") or [],
                             "usage_location": r.get("usage_location") or "",
+                            "password_never_expires": row_pne,
                         },
                     }
                 )
@@ -655,9 +662,14 @@ def get_credentials(
             db=db,
         )
         raise HTTPException(400, "管理员密码不正确")
+    verified_hash = account.password_hash
+    begin_sqlite_tx(db, immediate=True)
+    db.refresh(account)
+    if account.password_hash != verified_hash:
+        db.rollback()
+        raise HTTPException(401, "密码已更新，请重新登录")
     if account.totp_enabled and account.totp_secret_enc:
-        secret = cipher.decrypt(account.totp_secret_enc)
-        if not verify_totp_code(secret, payload.totp_code):
+        if not consume_admin_totp_step(db, account, payload.totp_code, commit=True):
             login_rate_limiter.record_failure(rate_key)
             record_audit(
                 "task",
@@ -669,6 +681,8 @@ def get_credentials(
                 db=db,
             )
             raise HTTPException(400, "请输入有效的 6 位两步验证动态口令")
+    else:
+        db.commit()
 
     login_rate_limiter.reset(rate_key)
     task = db.get(BatchTask, task_id)

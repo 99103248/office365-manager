@@ -121,6 +121,8 @@ def save_snapshot(db, org, summary):
     row.stale = False
     totals = {k: summary[k] for k in ("total_users", "global_admin_count", "roles_unknown", "incomplete")}
     totals["country_code"] = summary.get("country_code")
+    if summary.get("directory_quota") is not None:
+        totals["directory_quota"] = summary["directory_quota"]
     # Never let the last good value count towards a current total when a field is missing.
     last_known = {}
     for field in ("total_users", "global_admin_count"):
@@ -150,6 +152,7 @@ def _project(org_id, row, totals, cfg, now, sku_map=None):
         "retry_at": retry_at,
         "id": org_id, "checked_at": to_utc_iso(row.checked_at), "stale": stale,
         "default_domain": row.default_domain, "country_code": totals.get("country_code"),
+        "directory_quota": totals.get("directory_quota"),
         "total_users": totals["total_users"],
         "global_admin_count": totals["global_admin_count"], "roles_unknown": totals["roles_unknown"],
         "last_known": totals.get("last_known", {}), "incomplete": totals["incomplete"],

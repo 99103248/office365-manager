@@ -129,6 +129,7 @@ export function TaskWizard({
   const [customPassword, setCustomPassword] = useState('')
   const { required: forceChangePw, setChoice: setForceChangePw, loading: policyLoading, error: policyError } =
     usePasswordPolicy(open, true)
+  const [passwordNeverExpires, setPasswordNeverExpires] = useState(false)
   const [burnAfterReading, setBurnAfterReading] = useState(false)
   const [unknown, setUnknown] = useState('')
   const [usageLocation, setUsageLocation] = useState('')
@@ -164,6 +165,7 @@ export function TaskWizard({
     setSuffixType('random_digits')
     setPreviewSeed(0)
     setForceChangePw(undefined)
+    setPasswordNeverExpires(false)
     setBurnAfterReading(false)
     setUnknown('')
     setRevokeSessions(true)
@@ -291,7 +293,7 @@ export function TaskWizard({
 
   const requestClose = useUnsaved(open && !unknown && step > 1 && !!(upnText !== (initialUpns || '') ||
     customPassword || taskName || csvPreview || prefixValue || selectedSkus.length || removeSkus.length ||
-    deleteAllNormal || excludeText || totalCount !== 10 || accountEnabledTarget !== null), handleClose)
+    deleteAllNormal || excludeText || totalCount !== 10 || accountEnabledTarget !== null || passwordNeverExpires), handleClose)
 
   const pickType = (kind: BatchTaskType) => {
     if (taskType !== kind) {
@@ -460,6 +462,7 @@ export function TaskWizard({
           password_rule: passwordRule,
           custom_password: passwordRule === 'same' ? customPassword.trim() : undefined,
           force_change_password: forceChangePw,
+          password_never_expires: passwordNeverExpires,
           burn_after_reading: burnAfterReading,
           usage_location: usageLocation || undefined,
           sku_ids: selectedSkus,
@@ -467,6 +470,7 @@ export function TaskWizard({
       } else if (taskType === 'batch_create_csv') {
         if (!csvPreview || csvPreview.valid_count === 0) throw new Error('请先上传包含有效行的 CSV 文件')
         config.force_change_password = forceChangePw
+        config.password_never_expires = passwordNeverExpires
         config.burn_after_reading = burnAfterReading
         config.usage_location = usageLocation || undefined
         payload.csv_rows = csvPreview.rows
@@ -1258,7 +1262,9 @@ export function TaskWizard({
                 usageLocation ? `地区 ${usageLocation}` : '自动地区'
               }${
                 isCreate || taskType === 'batch_reset_password'
-                  ? `${forceChangePw ? ' · 首次改密' : ' · 不强制改密'}${burnAfterReading ? ' · 阅后即焚' : ''}`
+                  ? `${forceChangePw ? ' · 首次改密' : ' · 不强制改密'}${
+                      isCreate && passwordNeverExpires ? ' · 密码永不过期' : ''
+                    }${burnAfterReading ? ' · 阅后即焚' : ''}`
                   : ''
               }`}
             >
@@ -1304,6 +1310,13 @@ export function TaskWizard({
                     onChange={(e) => setForceChangePw(e.target.checked)}
                     label="首次登录须修改密码"
                   />
+                  {isCreate && (
+                    <Checkbox
+                      checked={passwordNeverExpires}
+                      onChange={(e) => setPasswordNeverExpires(e.target.checked)}
+                      label="密码永不过期 (DisablePasswordExpiration)"
+                    />
+                  )}
                   <Checkbox
                     checked={burnAfterReading}
                     onChange={(e) => setBurnAfterReading(e.target.checked)}
@@ -1366,6 +1379,8 @@ export function TaskWizard({
                               ? '统一密码'
                               : '每人随机'
                         } · ${forceChangePw ? '首次改密' : '不强制改密'}${
+                          isCreate && passwordNeverExpires ? ' · 密码永不过期' : ''
+                        }${
                           taskType === 'batch_reset_password' && revokeSessions ? ' · 撤销会话' : ''
                         }${burnAfterReading ? ' · 阅后即焚' : ''}`,
                       },

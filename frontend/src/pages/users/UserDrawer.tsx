@@ -62,7 +62,17 @@ export function UserDrawer({
   const [detail, setDetail] = useState<UserDetail | null>(null)
   const [saving, setSaving] = useState(false)
 
-  const [profile, setProfile] = useState({ display_name: '', given_name: '', surname: '', usage_location: '' })
+  const [profile, setProfile] = useState({
+    display_name: '',
+    given_name: '',
+    surname: '',
+    usage_location: '',
+    department: '',
+    job_title: '',
+    office_location: '',
+    mobile_phone: '',
+    password_never_expires: false,
+  })
   const [selectedSkuIds, setSelectedSkuIds] = useState<string[]>([])
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([])
   const [licSearch, setLicSearch] = useState('')
@@ -97,6 +107,11 @@ export function UserDrawer({
             given_name: seed.given_name || '',
             surname: seed.surname || '',
             usage_location: seed.usage_location || '',
+            department: seed.department || '',
+            job_title: seed.job_title || '',
+            office_location: '',
+            mobile_phone: '',
+            password_never_expires: Boolean(seed.password_never_expires),
           })
           setSelectedSkuIds(seed.licenses.map((l) => l.sku_id))
           setSelectedRoleIds(seed.roles.map((r) => r.id))
@@ -115,6 +130,11 @@ export function UserDrawer({
           given_name: d.given_name || '',
           surname: d.surname || '',
           usage_location: d.usage_location || '',
+          department: d.department || '',
+          job_title: d.job_title || '',
+          office_location: d.office_location || '',
+          mobile_phone: d.mobile_phone || '',
+          password_never_expires: Boolean(d.password_never_expires),
         })
         setSelectedSkuIds(d.licenses.map((l) => l.sku_id))
         setSelectedRoleIds(d.roles.map((r) => r.id))
@@ -149,7 +169,12 @@ export function UserDrawer({
       (profile.display_name !== (detail.display_name || '') ||
         profile.given_name !== (detail.given_name || '') ||
         profile.surname !== (detail.surname || '') ||
-        profile.usage_location !== (detail.usage_location || '')),
+        profile.usage_location !== (detail.usage_location || '') ||
+        profile.department !== (detail.department || '') ||
+        profile.job_title !== (detail.job_title || '') ||
+        profile.office_location !== (detail.office_location || '') ||
+        profile.mobile_phone !== (detail.mobile_phone || '') ||
+        profile.password_never_expires !== Boolean(detail.password_never_expires)),
   )
   const dirtyLicenses = Boolean(detail && !sameSet(selectedSkuIds, initialSkuIds))
   const dirtyRoles = Boolean(detail && !sameSet(selectedRoleIds, initialRoleIds))
@@ -180,6 +205,11 @@ export function UserDrawer({
         given_name: detail.given_name || '',
         surname: detail.surname || '',
         usage_location: detail.usage_location || '',
+        department: detail.department || '',
+        job_title: detail.job_title || '',
+        office_location: detail.office_location || '',
+        mobile_phone: detail.mobile_phone || '',
+        password_never_expires: Boolean(detail.password_never_expires),
       })
     } else if (tab === 'licenses') {
       setSelectedSkuIds(initialSkuIds)
@@ -196,10 +226,32 @@ export function UserDrawer({
       const latest = await api.getUserDetail(orgId, detail.id)
       const changes: string[] = []
       if (tab === 'overview') {
-        const names = { display_name: '显示名称', given_name: '名', surname: '姓', usage_location: '地区', account_enabled: '启用状态' }
+        const names = {
+          display_name: '显示名称',
+          given_name: '名',
+          surname: '姓',
+          usage_location: '地区',
+          department: '部门',
+          job_title: '职位',
+          office_location: '办公地点',
+          mobile_phone: '联系电话',
+          password_never_expires: '密码永不过期',
+          account_enabled: '启用状态',
+        }
         for (const key of Object.keys(names) as (keyof typeof names)[]) {
-          if (latest[key] !== detail[key]) {
-            const show = (v: string | boolean | null) => v == null ? '未核实' : typeof v === 'boolean' ? (v ? '启用' : '禁用') : v || '空'
+          if ((latest[key] ?? '') !== (detail[key] ?? '')) {
+            const show = (v: string | boolean | null | undefined) =>
+              v == null
+                ? '未核实'
+                : typeof v === 'boolean'
+                  ? key === 'password_never_expires'
+                    ? v
+                      ? '永不过期'
+                      : '默认过期'
+                    : v
+                      ? '启用'
+                      : '禁用'
+                  : v || '空'
             changes.push(names[key] + ' ' + show(detail[key]) + ' → ' + show(latest[key]))
           }
         }
@@ -217,16 +269,51 @@ export function UserDrawer({
     setSaving(true)
     try {
       if (tab === 'overview') {
-        const names = { display_name: 'displayName', given_name: 'givenName', surname: 'surname', usage_location: 'usageLocation' }
-        const patch: Record<string, string> = {}
-        const original: Record<string, string> = {}
-        for (const key of Object.keys(names) as (keyof typeof profile)[]) {
-          if (profile[key] === detail[key]) continue
+        const stringNames = {
+          display_name: 'displayName',
+          given_name: 'givenName',
+          surname: 'surname',
+          usage_location: 'usageLocation',
+          department: 'department',
+          job_title: 'jobTitle',
+          office_location: 'officeLocation',
+          mobile_phone: 'mobilePhone',
+        } as const
+        const patch: Record<string, string | boolean> = {}
+        const original: Record<string, string | boolean> = {}
+        for (const key of Object.keys(stringNames) as (keyof typeof stringNames)[]) {
+          const curVal = detail[key] || ''
+          if (profile[key] === curVal) continue
           patch[key] = profile[key].trim()
-          original[names[key]] = detail[key] || ''
+          original[stringNames[key]] = curVal
         }
-        await api.updateUser(orgId, detail.id, { ...patch, original })
-        markUsersPatched(orgId, [detail.id], patch)
+        const origPwNever = Boolean(detail.password_never_expires)
+        if (profile.password_never_expires !== origPwNever) {
+          patch.password_never_expires = profile.password_never_expires
+          original.passwordPolicies = detail.password_policies ?? (origPwNever ? 'DisablePasswordExpiration' : '')
+          original.passwordNeverExpires = origPwNever
+          original.password_never_expires = origPwNever
+        }
+        await api.updateUser(orgId, detail.id, { ...patch, target_upn: detail.user_principal_name, original })
+        const listPatch: {
+          display_name?: string
+          given_name?: string
+          surname?: string
+          usage_location?: string
+          department?: string
+          job_title?: string
+          password_never_expires?: boolean
+        } = {}
+        if (typeof patch.display_name === 'string') listPatch.display_name = patch.display_name
+        if (typeof patch.given_name === 'string') listPatch.given_name = patch.given_name
+        if (typeof patch.surname === 'string') listPatch.surname = patch.surname
+        if (typeof patch.usage_location === 'string') listPatch.usage_location = patch.usage_location
+        if (typeof patch.department === 'string') listPatch.department = patch.department
+        if (typeof patch.job_title === 'string') listPatch.job_title = patch.job_title
+        if (typeof patch.password_never_expires === 'boolean') listPatch.password_never_expires = patch.password_never_expires
+        if (Object.keys(listPatch).length > 0) {
+          markUsersPatched(orgId, [detail.id], listPatch)
+        }
         showToast('已保存资料', 'success')
       } else if (tab === 'licenses') {
         await api.updateUserLicenses(orgId, detail.id, selectedSkuIds, initialSkuIds)
@@ -363,12 +450,13 @@ export function UserDrawer({
         closeOnBackdrop={!isDirty}
         title={
           detail ? (
-            <span className="inline-flex items-center gap-2.5 min-w-0">
+            <span className="inline-flex items-center gap-2.5 min-w-0 flex-wrap">
               <UserAvatar name={detail.display_name} upn={detail.user_principal_name} size="md" />
               <span className="truncate">{detail.display_name}</span>
               <Badge tone={detail.account_enabled == null ? 'warning' : detail.account_enabled ? 'success' : 'danger'}>
                 {detail.account_enabled == null ? '状态未核实' : detail.account_enabled ? '启用' : '禁用'}
               </Badge>
+              {detail.on_premises_sync_enabled && <Badge tone="neutral">AD 同步</Badge>}
             </span>
           ) : (
             '用户详情'
@@ -536,6 +624,97 @@ export function UserDrawer({
                   </Field>
                 </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Field label="部门">
+                    <Input
+                      placeholder="例如：研发部 / IT"
+                      value={profile.department}
+                      onChange={(e) => setProfile({ ...profile, department: e.target.value })}
+                    />
+                  </Field>
+                  <Field label="职位">
+                    <Input
+                      placeholder="例如：系统架构师"
+                      value={profile.job_title}
+                      onChange={(e) => setProfile({ ...profile, job_title: e.target.value })}
+                    />
+                  </Field>
+                  <Field label="办公地点">
+                    <Input
+                      placeholder="例如：总部 A 座 8F"
+                      value={profile.office_location}
+                      onChange={(e) => setProfile({ ...profile, office_location: e.target.value })}
+                    />
+                  </Field>
+                  <Field label="联系电话">
+                    <Input
+                      placeholder="例如：+86 13800138000"
+                      value={profile.mobile_phone}
+                      onChange={(e) => setProfile({ ...profile, mobile_phone: e.target.value })}
+                    />
+                  </Field>
+                </div>
+
+                <label className="flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50/55 p-3.5 cursor-pointer hover:border-slate-300 transition-colors">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={profile.password_never_expires}
+                    onChange={(e) => setProfile({ ...profile, password_never_expires: e.target.checked })}
+                  />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-medium text-slate-900">
+                        密码永不过期 (DisablePasswordExpiration)
+                      </span>
+                      {profile.password_never_expires && <Badge tone="primary">永不过期</Badge>}
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      上次密码变更时间：
+                      <span className="tabular-nums text-slate-700">{formatDateTime(detail.last_password_change_at)}</span>
+                    </div>
+                    <div className="text-xs text-slate-500 leading-relaxed">
+                      开启后为该账号写入云端 <code className="font-mono">DisablePasswordExpiration</code> 策略，防止 90 天云端密码过期导致客户端或自动化登录被锁定。
+                    </div>
+                  </div>
+                </label>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-700">
+                      所属目录群组{detail.groups?.length ? ` (${detail.groups.length})` : ''}
+                    </span>
+                  </div>
+                  {detail.groups_unknown ? (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/60 px-3 py-2 text-xs text-amber-800">
+                      群组未核实
+                    </div>
+                  ) : detail.groups && detail.groups.length > 0 ? (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-2.5 flex flex-wrap gap-1.5">
+                      {detail.groups.map((g) => (
+                        <span
+                          key={g.id}
+                          title={[g.display_name, g.group_type_label, g.mail].filter(Boolean).join(' · ')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-surface text-xs text-slate-800 max-w-full"
+                        >
+                          <span className="font-medium truncate max-w-[210px]">{g.display_name}</span>
+                          {g.group_type_label && (
+                            <span className="text-[11px] text-slate-500 shrink-0">{g.group_type_label}</span>
+                          )}
+                          {g.is_dynamic && (
+                            <Badge tone="primary" className="px-1.5 py-0 text-[11px]">
+                              动态
+                            </Badge>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/35 px-3 py-2.5 text-xs text-slate-400">
+                      暂未加入任何目录群组
+                    </div>
+                  )}
+                </div>
+
                 <CollapsibleSection title="危险操作" tone="danger">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="text-slate-600">
@@ -605,8 +784,17 @@ export function UserDrawer({
                           <div className="min-w-0">
                             <div className="text-sm font-medium text-slate-800 truncate">
                               {s.product_name}
-                              {source?.inherited && <span className="text-xs text-slate-500 ml-1.5">· 组继承</span>}
+                              {source?.inherited && (
+                                <span className="text-xs text-slate-500 ml-1.5">
+                                  · {source.assigned_by_group_name ? `组继承 · ${source.assigned_by_group_name}` : '组继承'}
+                                </span>
+                              )}
                               {source?.source_unknown && <span className="text-xs text-slate-500 ml-1.5">· 来源未核实</span>}
+                              {Boolean(source?.disabled_plans_count) && (
+                                <span className="text-xs text-slate-400 ml-1.5">
+                                  (停用 {source?.disabled_plans_count} 项子服务)
+                                </span>
+                              )}
                             </div>
                             <div className="text-[12.5px] font-mono text-slate-400 truncate">{s.sku_part_number}</div>
                           </div>

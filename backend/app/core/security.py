@@ -6,7 +6,7 @@ import secrets
 import string
 import struct
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from typing import Any, Deque, Dict, Optional, Tuple
 from urllib.parse import quote
 
@@ -27,7 +27,7 @@ _PASSWORD_SYMBOLS = "!@#$%^&*()-_=+[]{}.,?"
 _FORMULA_PREFIX_CHARS = ("=", "+", "-", "@")
 _TENANT_OR_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_ODATA_ID_RE = re.compile(r"^[^\x00-\x1f\x7f/\\?#&]{1,256}$")
-_SPREADSHEET_DANGEROUS_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+_SPREADSHEET_DANGEROUS_PREFIXES = ("=", "+", "-", "@", "|", "\t", "\r", "\n")
 
 
 def _derive_scrypt(plain: str, salt: bytes, dklen: int = _SCRYPT_DKLEN) -> bytes:
@@ -196,21 +196,62 @@ def _compute_totp(secret: str, counter: int) -> str:
     return f"{code_int:06d}"
 
 
-def verify_totp_code(secret: str, code: Optional[str], window: int = 1, now_ts: Optional[int] = None) -> bool:
+def verify_totp_code_with_step(
+    secret: str,
+    code: Optional[str],
+    last_used_step: Optional[int] = None,
+    window: int = 1,
+    now_ts: Optional[int] = None,
+) -> Tuple[bool, Optional[int]]:
     if not secret or not code:
-        return False
+        return False, None
     clean_code = re.sub(r"\s+", "", str(code))
     if not re.fullmatch(r"\d{6}", clean_code):
-        return False
+        return False, None
     ts = int(time.time()) if now_ts is None else int(now_ts)
     step = ts // 30
     try:
         for delta in range(-window, window + 1):
-            if step + delta >= 0 and hmac.compare_digest(_compute_totp(secret, step + delta), clean_code):
-                return True
+            cand_step = step + delta
+            if cand_step >= 0 and hmac.compare_digest(_compute_totp(secret, cand_step), clean_code):
+                if last_used_step is not None and cand_step <= last_used_step:
+                    return False, None
+                return True, cand_step
     except Exception:
+        return False, None
+    return False, None
+
+
+def verify_totp_code(secret: str, code: Optional[str], window: int = 1, now_ts: Optional[int] = None) -> bool:
+    ok, _ = verify_totp_code_with_step(secret, code, last_used_step=None, window=window, now_ts=now_ts)
+    return ok
+
+
+def consume_admin_totp_step(
+    db: Any,
+    account: Any,
+    code: Optional[str],
+    *,
+    commit: bool = True,
+) -> bool:
+    """Atomically verify and consume a single-use RFC 6238 §5.2 TOTP step under SQLite's write lock."""
+    from app.db.database import begin_sqlite_tx
+
+    begin_sqlite_tx(db, immediate=True)
+    db.refresh(account)
+    if not account.totp_enabled or not account.totp_secret_enc:
         return False
-    return False
+    secret = cipher.decrypt(account.totp_secret_enc)
+    ok_totp, matched_step = verify_totp_code_with_step(
+        secret, code, last_used_step=account.totp_last_used_step
+    )
+    if not ok_totp:
+        return False
+    account.totp_last_used_step = matched_step
+    db.flush()
+    if commit:
+        db.commit()
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -396,10 +437,15 @@ class SecretCipher:
 
     def __init__(self, key: Optional[bytes] = None) -> None:
         self._key = key
+        self._cached_keys_tuple: Optional[Tuple[bytes, ...]] = None
+        self._cached_multi_fernet: Optional[MultiFernet] = None
 
     def _fernet(self) -> MultiFernet:
-        keys = [self._key] if self._key is not None else settings.get_encryption_keys()
-        return MultiFernet([Fernet(k) for k in keys])
+        keys = (self._key,) if self._key is not None else tuple(settings.get_encryption_keys())
+        if self._cached_multi_fernet is None or self._cached_keys_tuple != keys:
+            self._cached_multi_fernet = MultiFernet([Fernet(k) for k in keys])
+            self._cached_keys_tuple = keys
+        return self._cached_multi_fernet
 
     def encrypt(self, value: str) -> str:
         if value is None:
@@ -434,7 +480,7 @@ def request_token(request: Request) -> str:
 
 
 class LoginRateLimiter:
-    """Simple in-memory sliding-window rate limiter against brute-force logins."""
+    """Bounded LRU sliding-window rate limiter against brute-force logins and key-flood OOM."""
 
     def __init__(
         self,
@@ -447,7 +493,8 @@ class LoginRateLimiter:
         self.window_seconds = window_seconds
         self.max_keys = max_keys
         self.error_detail = error_detail
-        self._failures: Dict[str, Deque[float]] = defaultdict(deque)
+        self._failures: "OrderedDict[str, Deque[float]]" = OrderedDict()
+        self._last_cleanup: float = 0.0
 
     def _cleanup_stale(self, now: float) -> None:
         cutoff = now - self.window_seconds
@@ -456,9 +503,9 @@ class LoginRateLimiter:
             self._failures.pop(k, None)
 
     def _prune(self, key: str, now: float) -> Deque[float]:
-        if key not in self._failures:
+        q = self._failures.get(key)
+        if q is None:
             return deque()
-        q = self._failures[key]
         cutoff = now - self.window_seconds
         while q and q[0] < cutoff:
             q.popleft()
@@ -469,9 +516,12 @@ class LoginRateLimiter:
 
     def check(self, key: str) -> None:
         now = time.monotonic()
-        if len(self._failures) > self.max_keys:
+        if len(self._failures) >= self.max_keys and (now - self._last_cleanup) >= 5.0:
             self._cleanup_stale(now)
+            self._last_cleanup = now
         q = self._prune(key, now)
+        if q and key in self._failures:
+            self._failures.move_to_end(key)
         if len(q) >= self.max_attempts:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -480,11 +530,16 @@ class LoginRateLimiter:
 
     def record_failure(self, key: str) -> None:
         now = time.monotonic()
-        if len(self._failures) > self.max_keys:
+        if len(self._failures) >= self.max_keys and (now - self._last_cleanup) >= 5.0:
             self._cleanup_stale(now)
+            self._last_cleanup = now
         q = self._prune(key, now)
         q.append(now)
         self._failures[key] = q
+        self._failures.move_to_end(key)
+        max_cap = max(1, int(self.max_keys))
+        while len(self._failures) > max_cap:
+            self._failures.popitem(last=False)
 
     def reset(self, key: str) -> None:
         self._failures.pop(key, None)

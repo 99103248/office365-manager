@@ -21,19 +21,32 @@ def _derive_legacy_sha256_fernet_key(raw_bytes: bytes) -> bytes:
 
 
 def _normalize_fernet_keys(raw: str) -> List[bytes]:
-    """Return [primary_key, ...fallback_keys] from a Fernet base64 key or human passphrase.
+    """Return [primary_key, ...fallback_keys] from comma-separated Fernet keys or passphrases.
 
-    When a human passphrase is supplied via ENCRYPTION_KEY, primary encryption uses
-    Scrypt KDF while retaining legacy SHA-256 fallback decryption for seamless upgrades.
+    Supports seamless MultiFernet key rotation ("new_key,old_key") while retaining Scrypt and
+    legacy SHA-256 KDF fallbacks (plus unsplit fallback if an older passphrase contained a comma).
     """
-    candidate = raw.strip().encode("utf-8")
-    try:
-        Fernet(candidate)
-        return [candidate]
-    except Exception:
-        primary = _derive_scrypt_fernet_key(candidate)
-        legacy = _derive_legacy_sha256_fernet_key(candidate)
-        return [primary, legacy] if primary != legacy else [primary]
+    cleaned_raw = raw.strip()
+    segments = [p.strip() for p in cleaned_raw.split(",") if p.strip()] or [cleaned_raw]
+    keys: List[bytes] = []
+
+    def _add(k: bytes) -> None:
+        if k not in keys:
+            keys.append(k)
+
+    for seg in segments:
+        seg_bytes = seg.encode("utf-8")
+        try:
+            Fernet(seg_bytes)
+            _add(seg_bytes)
+        except Exception:
+            _add(_derive_scrypt_fernet_key(seg_bytes))
+            _add(_derive_legacy_sha256_fernet_key(seg_bytes))
+
+    if "," in cleaned_raw:
+        _add(_derive_scrypt_fernet_key(cleaned_raw.encode("utf-8")))
+
+    return keys
 
 
 def _normalize_fernet_key(raw: str) -> bytes:
@@ -60,7 +73,7 @@ class Settings:
 
     def __init__(self) -> None:
         self.app_name: str = "Office365 Manager"
-        self.app_version: str = "2.8.1"
+        self.app_version: str = "2.9.0"
 
         default_data_dir = "/data"
         self.data_dir: Path = Path(os.environ.get("DATA_DIR", default_data_dir))

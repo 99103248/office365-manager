@@ -1,17 +1,17 @@
 # Office365 Manager
 
-现代化的 Microsoft 365 / Office 365 多租户管理与批量运维平台（`v2.8.1`），基于 **FastAPI + React 18 + TypeScript + Tailwind CSS + SQLite** 构建，同时支持国际版与世纪互联，提供 Linux `amd64` 与 `arm64` 单容器多架构镜像。
+现代化的 Microsoft 365 / Office 365 多租户管理与批量运维平台（`v2.9.0`），基于 **FastAPI + React 18 + TypeScript + Tailwind CSS + SQLite** 构建，同时支持国际版与世纪互联，提供 Linux `amd64` 与 `arm64` 单容器多架构镜像。
 
-[版本变更与升级检查](docs/v2.8.0.md) · [GitHub 仓库](https://github.com/99103248/office365-manager)
+[版本变更与升级检查 (v2.9.0)](docs/v2.9.0.md) · [历史版本说明 (v2.8.0)](docs/v2.8.0.md) · [GitHub 仓库](https://github.com/99103248/office365-manager)
 
 ## 核心功能与日常操作
 
-- **双云多租户托管与 2099 长效凭证在线轮换**：同时支持 **国际版 (Global)** 与 **世纪互联 (21Vianet)**；支持 **X.509 证书 (`client_assertion`)** 与 **客户端密钥** 双认证，敏感密钥/私钥采用 MultiFernet 加密落盘，常规页面永不回显明文；内置 **「长效凭证与轮换」** 模块，突破 Entra 网页端 24 个月限制，通过 Graph API `POST /v1.0/applications/{objectId}/addPassword` 或 `keyCredentials` 一键在线签发至 `2099-12-31` / `2299-12-31`（遇租户 `appManagementPolicy` 策略限制自动降级至最长允许期限并零停机热切换）。
-- **持久化概况快照与共享请求预算**：默认每页 25 条，优先读取本地持久化概况快照（`OrganizationSnapshot`），按需补充可见组织；全进程共享 Graph 请求预算（`GraphGate`），支持可取消的后台巡检，保护开发版与教育版租户免受突发限流。
-- **精细化用户、直接许可校验与并发防冲突**：全局组织切换器（支持置顶与最近访问）、跨组织搜人（`⌘K` / `Ctrl+K`）、按角色/域名/启用状态筛选；编辑前后校验基准集合防并发覆盖冲突（HTTP 409），回收许可前自动区分直接分配与组继承许可；内置 **30 天回收站** 与管理员防误删保护。
-- **多入口自助注册与名额保留核实（`/self-register` & `/r/{slug}`）**：支持多公开入口、Turnstile 预检、通用口令与批量独立邀请码；当目录创建后许可结果待确认时，持久化保留名额（`RegistrationHold`）并后台轮询核实，绝不误退席位或误删账号。
-- **异步批量任务引擎（6 类）与待核实隔离**：支持规则创建、CSV 创建、批量删除、重置密码、分配/回收许可、批量启用/禁用；支持温和错峰间隔、暂停/继续/终止、服务重启断点恢复，并将结果未明项（`WriteUncertain`）独立隔离为「待核实」，防止盲目重放写入。
-- **敏感凭据保护与管理员 2FA**：常规组织清单导出不含密钥；导出含密钥/私钥的迁移备份或领取批量任务初始密码时，均需验证当前管理员密码及 **2FA TOTP 动态口令**（支持**阅后即焚**与定时自动擦除），审计日志全程脱敏留痕并支持流式完整导出校验。
+- **双云多租户托管与 2099 长效凭证在线轮换**：同时支持 **国际版 (Global)** 与 **世纪互联 (21Vianet)**；支持 **X.509 证书 (`client_assertion`)** 与 **客户端密钥** 双认证，敏感密钥/私钥采用 MultiFernet 加密落盘（支持逗号分隔多密钥零停机平滑轮换），常规页面永不回显明文；内置 **「长效凭证与轮换」** 模块，突破 Entra 网页端 24 个月限制，通过 Graph API `POST /v1.0/applications/{objectId}/addPassword` 或 `keyCredentials` 一键在线签发至 `2099-12-31` / `2299-12-31`（遇租户 `appManagementPolicy` 策略限制自动降级至最长允许期限并零停机热切换）。
+- **租户安全态势评分、目录配额、DNS 诊断与持久化快照**：默认每页 25 条，优先读取本地持久化概况快照（`OrganizationSnapshot`）并共享进程级 Graph 请求预算（`GraphGate`）；组织概况内置 **目录对象容量配额 (`directory_quota`)**、**5 项安全态势基线评分 (`security_posture`)**（含 `2–4` 名全局管理员基线与 `.onmicrosoft.com` 云原生应急管理员核验）、**SKU `service_plans` 子服务计划明细**，以及 **域名 DNS (`MX` / `SPF` / `Autodiscover`) DoH 在线实时比对诊断**（离线网络自动优雅降级）与 **目录群组浏览器**（区分 Microsoft 365 群组、安全组、动态规则及组绑定许可）。
+- **全链路「密码永不过期」、扩展档案、组继承溯源与并发防冲突**：全局组织切换器（支持置顶与最近访问）、跨组织搜人（`⌘K` / `Ctrl+K`），支持按角色、域名、启用状态及 **特定订阅 SKU / 未分配许可 (`unlicensed`)** 精准筛选；单用户与快捷批量均支持 **密码永不过期 (`DisablePasswordExpiration`)**（编辑时自动保留 `DisableStrongPassword` 等次级策略）及部门、职位、办公地、手机、AD 同步状态展示；用户详情穿透 `/memberOf` 溯源组继承许可证来源群组（遇 `403` 自动降级），编辑前后校验 `original` 基准防并发覆盖冲突（HTTP 409），导出全面防御 `=`, `+`, `-`, `@`, `|` 公式注入；内置 **30 天回收站** 与管理员防误删保护。
+- **多入口自助注册与名额保留核实（`/self-register` & `/r/{slug}`）**：支持多公开入口、Turnstile 预检、通用口令与批量独立邀请码，入口可配置默认开通「密码永不过期」账号；当目录创建后许可结果待确认时，持久化保留名额（`RegistrationHold`）并后台轮询核实，绝不误退席位或误删账号。
+- **异步批量任务引擎（6 类）与待核实隔离**：支持规则创建（支持统一启用密码永不过期）、CSV 创建（支持按行 `password_never_expires` 列）、批量删除、重置密码、分配/回收许可、批量启用/禁用；支持温和错峰间隔、暂停/继续/终止、服务重启断点恢复，并将结果未明项（`WriteUncertain`）独立隔离为「待核实」，防止盲目重放写入。
+- **纵深凭据防护、TOTP 防重放与有界限流**：常规组织清单导出不含密钥；导出含密钥/私钥的迁移备份、单次明文查看新签发密钥或领取批量任务初始密码时，均需验证当前管理员密码及 **2FA TOTP 动态口令**（严格执行 **RFC 6238 90 秒窗口防重放**，支持**阅后即焚**与定时自动擦除）；内置有界 LRU 防内存耗尽限流器与 `Cross-Origin-Opener-Policy: same-origin` 隔离头，审计日志全程脱敏留痕并记录所有 MFA 验证失败事件。
 
 ## 界面预览
 
@@ -52,7 +52,7 @@ unset ADMIN_PASSWORD
 ```
 
 默认镜像地址：
-- GHCR：`ghcr.io/99103248/office365-manager:latest`（同时提供 `:2.8.1`、`:2.8` 标签，支持通过 `O365_IMAGE` 固定版本或 `@sha256` 摘要）
+- GHCR：`ghcr.io/99103248/office365-manager:latest`（同时提供 `:2.9.0`、`:2.9` 标签，支持通过 `O365_IMAGE` 固定版本或 `@sha256` 摘要）
 
 默认仅绑定 `127.0.0.1:5000`。通过 HTTPS 反向代理对外服务时，在 Compose 的环境配置中启用 `COOKIE_SECURE=true`，并按实际代理地址设置 `FORWARDED_ALLOW_IPS`：
 
@@ -91,12 +91,12 @@ m365.example.com {
 
 | 权限名称 | 类型 | 用途说明 |
 | :--- | :--- | :--- |
-| `User.ReadWrite.All` | Application（必填） | 创建/编辑/删除普通用户、启用与禁用、撤销登录会话、分配与回收许可证 |
+| `User.ReadWrite.All` | Application（必填） | 创建/编辑/删除普通用户、扩展组织档案、密码永不过期 (`passwordPolicies`)、启用与禁用、撤销会话、按 SKU 筛选及许可证分配/回收 |
 | `User.DeleteRestore.All` | Application（必填） | 用户 30 天回收站恢复与永久清除（无需 `Directory.ReadWrite.All` 全目录写权） |
-| `Directory.Read.All` | Application（必填） | 目录与群组成员只读扫描、应用凭证到期只读盘点 |
-| `RoleManagement.Read.Directory` | Application（必填） | 目录角色只读核验（支撑删除前的管理员防误删保护，无需角色写权） |
-| `Organization.Read.All` | Application（必填） | 读取租户名称、国家/地区代码（自动填充 `usageLocation`）与订阅概况 |
-| `Domain.Read.All` | Application（必填） | 读取已验证域名与默认域名 |
+| `Directory.Read.All` | Application（必填） | 目录群组浏览器、用户所属群组 (`/memberOf`) 与组继承许可溯源、应用凭证到期只读盘点 |
+| `RoleManagement.Read.Directory` | Application（必填） | 目录角色只读核验（支撑删除前管理员防误删保护，以及全局管理员人数与 `.onmicrosoft.com` 应急账号安全态势巡检，无需角色写权） |
+| `Organization.Read.All` | Application（必填） | 读取租户名称、国家/地区代码（自动填充 `usageLocation`）、目录容量配额 (`directorySizeQuota`) 与订阅 SKU（含 `servicePlans` 子服务明细） |
+| `Domain.Read.All` | Application（必填） | 读取已验证域名、默认域名及 `serviceConfigurationRecords`（`MX` / `SPF` / `Autodiscover`）域名 DNS 在线诊断 |
 | `Application.ReadWrite.OwnedBy` | Application（可选自管） | 配合将服务主体设为应用自身 Owner，支持面板在线一键签发/轮换 2099 长效密钥与 X.509 证书（无法触碰租户内任何其他应用） |
 
 > **兼容全量管理模式**：若确实需要通过本面板直接任免管理员角色，可额外授予 `RoleManagement.ReadWrite.Directory`（及 `Directory.ReadWrite.All`）；未授予时面板会自动隐藏并锁定角色变更入口，权限检测将标记为 **「最小权限安全就绪」**。

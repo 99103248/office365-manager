@@ -197,6 +197,13 @@ def preview_create_csv(
         surname = norm.get("surname") or norm.get("last_name") or ""
         password = norm.get("password") or ""
         usage_location = (norm.get("usage_location") or "").upper()
+        pw_never_expires = str(norm.get("password_never_expires") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "y",
+            "是",
+        )
         sku_field = norm.get("sku_ids") or norm.get("licenses") or ""
         row_skus = (
             [s.strip() for s in re.split(r"[;|,]", sku_field) if s.strip()]
@@ -260,6 +267,7 @@ def preview_create_csv(
                 "upn": upn,
                 "password": password,
                 "auto_password": not bool(password),
+                "password_never_expires": pw_never_expires,
                 "sku_ids": row_skus,
                 "usage_location": usage_location,
                 "valid": is_valid,
@@ -276,7 +284,7 @@ def preview_create_csv(
 
 
 def csv_create_template() -> str:
-    return 'display_name,given_name,surname,username,domain,password,sku_ids,usage_location\n张三,三,张,zhang.san,example.com,,"",US\n'
+    return 'display_name,given_name,surname,username,domain,password,sku_ids,usage_location,password_never_expires\n张三,三,张,zhang.san,example.com,,"",US,false\n'
 
 
 def uncertain_item():
@@ -323,6 +331,7 @@ def serialize_task(task: BatchTask, pending_review=0) -> Dict[str, Any]:
     for key in (
         "password_rule",
         "force_change_password",
+        "password_never_expires",
         "burn_after_reading",
         "credentials_shredded_at",
         "request_interval_ms",
@@ -1394,6 +1403,8 @@ class TaskEngine:
                                     payload["givenName"] = given_name
                                 if surname:
                                     payload["surname"] = surname
+                                if bool(cfg.get("password_never_expires")) or bool(extra.get("password_never_expires")):
+                                    payload["passwordPolicies"] = "DisablePasswordExpiration"
                                 uid = extra.get("created_id")
                                 just_created = False
                                 if not uid:

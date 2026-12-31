@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useId, useState } from 'react'
 import { Copy, Eye, EyeOff, RefreshCw } from 'lucide-react'
 import { IconButton, Input } from '../ui'
 import { copyToClipboard, generateRandomPassword } from '../utils/format'
@@ -19,6 +19,7 @@ export function PasswordGeneratorInput({
   error?: string
   required?: boolean
 }) {
+  const inputId = useId()
   const [show, setShow] = useState(false)
   const { showToast } = useToast()
 
@@ -32,7 +33,7 @@ export function PasswordGeneratorInput({
   return (
     <div className="space-y-1.5">
       {label && (
-        <label className="block text-xs font-medium text-slate-700">
+        <label htmlFor={inputId} className="block text-xs font-medium text-slate-700">
           {label}
           {required && <span className="text-rose-500 ml-0.5">*</span>}
         </label>
@@ -40,6 +41,7 @@ export function PasswordGeneratorInput({
       <div className="flex items-center gap-1.5">
         <div className="relative min-w-0 flex-1">
           <Input
+            id={inputId}
             type={show ? 'text' : 'password'}
             value={value}
             invalid={Boolean(error)}

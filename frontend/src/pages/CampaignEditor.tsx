@@ -60,6 +60,7 @@ interface CampaignFormState {
   usage_location: string
   password_mode: RegistrationPasswordMode
   force_change_password: boolean
+  password_never_expires: boolean
   display_name_mode: RegistrationDisplayNameMode
   prefix_min_len: string
   prefix_max_len: string
@@ -86,6 +87,7 @@ function emptyCampaignForm(defaultOrgId: string): CampaignFormState {
     usage_location: '',
     password_mode: 'auto_generate',
     force_change_password: true,
+    password_never_expires: false,
     display_name_mode: 'optional',
     prefix_min_len: '3',
     prefix_max_len: '32',
@@ -113,6 +115,7 @@ function campaignToForm(c: RegistrationCampaign): CampaignFormState {
     usage_location: c.usage_location || '',
     password_mode: c.password_mode,
     force_change_password: c.force_change_password,
+    password_never_expires: Boolean(c.password_never_expires),
     display_name_mode: c.display_name_mode,
     prefix_min_len: String(c.prefix_min_len),
     prefix_max_len: String(c.prefix_max_len),
@@ -248,6 +251,7 @@ export function CampaignModal({
       usage_location: form.usage_location.trim().toUpperCase(),
       password_mode: form.password_mode,
       force_change_password: form.force_change_password,
+      password_never_expires: form.password_never_expires,
       display_name_mode: form.display_name_mode,
       prefix_min_len: minLen,
       prefix_max_len: maxLen,
@@ -289,7 +293,7 @@ export function CampaignModal({
       onClose={close}
       footer={
         <div className="grid gap-2 w-full">
-          {saveError && <p role="alert" className="text-sm text-red-700 break-words">{saveError}</p>}
+          {saveError && <p role="alert" className="text-sm text-rose-600 break-words">{saveError}</p>}
           <div className="flex flex-wrap items-center justify-end gap-2">
           {saveError && form.enabled && <Button variant="ghost" disabled={saving}
             onClick={() => { setForm({ ...form, enabled: false }); setDirty(true); setSaveError('') }}>改为停用</Button>}
@@ -481,13 +485,22 @@ export function CampaignModal({
               />
             </Field>
           </div>
-          <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
-            <Checkbox
-              checked={form.force_change_password}
-              onChange={(e) => setForm({ ...form, force_change_password: e.target.checked })}
-            />
-            首次登录须改密
-          </label>
+          <div className="flex flex-wrap gap-x-5 gap-y-2">
+            <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+              <Checkbox
+                checked={form.force_change_password}
+                onChange={(e) => setForm({ ...form, force_change_password: e.target.checked })}
+              />
+              首次登录须改密
+            </label>
+            <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+              <Checkbox
+                checked={form.password_never_expires}
+                onChange={(e) => setForm({ ...form, password_never_expires: e.target.checked })}
+              />
+              新注册账号设为密码永不过期 (DisablePasswordExpiration)
+            </label>
+          </div>
           <div className="flex flex-wrap gap-x-5 gap-y-2 pt-1">
             <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
               <Checkbox

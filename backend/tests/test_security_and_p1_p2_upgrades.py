@@ -105,7 +105,9 @@ def test_multifernet_legacy_sha256_upgrade_to_scrypt_and_master_key_permissions(
     assert Fernet(scrypt_key).decrypt(fresh_token.encode("utf-8")).decode("utf-8") == "upgraded-scrypt-secret"
 
 
-def test_totp_2fa_lifecycle_keep_session_rotation_and_revoke_other_sessions(temp_env):
+def test_totp_2fa_lifecycle_keep_session_rotation_and_revoke_other_sessions(temp_env, monkeypatch):
+    clock = {"now": (int(time.time()) // 30) * 30 + 5}
+    monkeypatch.setattr(time, "time", lambda: float(clock["now"]))
     hdrs = {"X-Requested-With": "XMLHttpRequest"}
     with TestClient(app, headers=hdrs) as c1, TestClient(app, headers=hdrs) as c2:
         assert c1.post("/api/auth/login", json={"username": "admin", "password": "admin"}).status_code == 200
@@ -147,7 +149,7 @@ def test_totp_2fa_lifecycle_keep_session_rotation_and_revoke_other_sessions(temp
             c1.post("/api/auth/totp/enable", json={"password": pw1, "secret": secret, "code": "000000"}).status_code
             == 400
         )
-        valid_code = _compute_totp(secret, int(time.time()) // 30)
+        valid_code = _compute_totp(secret, clock["now"] // 30)
         en = c1.post("/api/auth/totp/enable", json={"password": pw1, "secret": secret, "code": valid_code})
         assert en.status_code == 200
         assert c1.get("/api/auth/me").json()["totp_enabled"] is True
@@ -160,14 +162,15 @@ def test_totp_2fa_lifecycle_keep_session_rotation_and_revoke_other_sessions(temp
         bad_totp = c2.post("/api/auth/login", json={"username": "admin", "password": pw1, "totp_code": "000000"})
         assert bad_totp.status_code == 401
 
+        clock["now"] += 30
         ok_totp = c2.post(
             "/api/auth/login",
-            json={"username": "admin", "password": pw1, "totp_code": _compute_totp(secret, int(time.time()) // 30)},
+            json={"username": "admin", "password": pw1, "totp_code": _compute_totp(secret, clock["now"] // 30)},
         )
         assert ok_totp.status_code == 200
         assert ok_totp.json()["totp_enabled"] is True
 
-        # Exporting org secrets also enforces TOTP when enabled
+        # Exporting org secrets also enforces TOTP when enabled (each step is single-use per RFC 6238 §5.2)
         c1.post(
             "/api/orgs",
             json={
@@ -180,22 +183,24 @@ def test_totp_2fa_lifecycle_keep_session_rotation_and_revoke_other_sessions(temp
         )
         no_totp_exp = c1.post("/api/orgs/export", json={"fmt": "json", "include_secrets": True, "password": pw1})
         assert no_totp_exp.status_code == 400
+        clock["now"] += 30
         ok_totp_exp = c1.post(
             "/api/orgs/export",
             json={
                 "fmt": "json",
                 "include_secrets": True,
                 "password": pw1,
-                "totp_code": _compute_totp(secret, int(time.time()) // 30),
+                "totp_code": _compute_totp(secret, clock["now"] // 30),
             },
         )
         assert ok_totp_exp.status_code == 200
         assert ok_totp_exp.json()[0]["client_secret"] == "top-secret-2fa"
 
         # Disable TOTP
+        clock["now"] += 30
         dis = c1.post(
             "/api/auth/totp/disable",
-            json={"password": pw1, "code": _compute_totp(secret, int(time.time()) // 30)},
+            json={"password": pw1, "code": _compute_totp(secret, clock["now"] // 30)},
         )
         assert dis.status_code == 200
         assert c1.get("/api/auth/me").json()["totp_enabled"] is False

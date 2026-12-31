@@ -52,6 +52,9 @@ export function CreateUserModal({
     user_principal_name: string
     display_name: string
     usage_location?: string
+    password_never_expires?: boolean
+    department?: string
+    job_title?: string
     sku_ids: string[]
     licensePending: boolean
     rolePending: boolean
@@ -76,6 +79,9 @@ export function CreateUserModal({
     local_part: '',
     domain: defaultDomain,
     password: generateRandomPassword(14),
+    password_never_expires: false,
+    department: '',
+    job_title: '',
     usage_location: '',
     sku_ids: [] as string[],
     role_definition_ids: [] as string[],
@@ -110,7 +116,10 @@ export function CreateUserModal({
     setLocalTouched(false)
     setFormError('')
     const next = {
-      ...makeInitial(), domain: form.domain, usage_location: form.usage_location,
+      ...makeInitial(),
+      domain: form.domain,
+      usage_location: form.usage_location,
+      password_never_expires: form.password_never_expires,
       sku_ids: form.sku_ids.filter(id => skus.some(s => s.sku_id === id && s.available > 0)),
     }
     setForm(next)
@@ -126,6 +135,9 @@ export function CreateUserModal({
       user_principal_name: res.user_principal_name,
       display_name: form.display_name.trim(),
       usage_location: res.usage_location,
+      password_never_expires: form.password_never_expires,
+      department: form.department.trim() || undefined,
+      job_title: form.job_title.trim() || undefined,
       sku_ids: res.license_status === 'success' ? [...form.sku_ids] : [],
       licensePending: res.license_status === 'pending',
       rolePending: ['pending', 'failed'].includes(res.role_status),
@@ -472,12 +484,31 @@ export function CreateUserModal({
           </div>
 
           {policy.error && <Notice tone="warning">默认策略未读取，请核对下方选项。</Notice>}
-          <Checkbox checked={policy.required} onChange={e => policy.setChoice(e.target.checked)} label="首次登录须修改密码" />
+          <div className="space-y-2 rounded-xl border border-slate-200/80 bg-slate-50/50 px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+              <Checkbox
+                checked={policy.required}
+                onChange={(e) => policy.setChoice(e.target.checked)}
+                label="首次登录须修改密码"
+              />
+              <Checkbox
+                checked={form.password_never_expires}
+                onChange={(e) => setForm({ ...form, password_never_expires: e.target.checked })}
+                label="密码永不过期 (DisablePasswordExpiration)"
+              />
+            </div>
+            {form.password_never_expires && (
+              <p className="text-[11.5px] text-slate-500">
+                已启用云端 <code className="font-mono">DisablePasswordExpiration</code> 策略，防止 90 天密码过期锁死；上方仍可独立指定首次登录是否强制改密。
+              </p>
+            )}
+          </div>
           <CollapsibleSection
             title={canManageRoles ? '更多选项与角色' : '更多选项'}
             onExpand={canManageRoles ? ensureAllRoles : undefined}
             summary={[
               form.usage_location ? `地区 ${form.usage_location}` : '自动地区',
+              [form.department.trim(), form.job_title.trim()].filter(Boolean).join('/'),
               canManageRoles && form.role_definition_ids.length ? `${form.role_definition_ids.length} 个角色` : '',
             ]
               .filter(Boolean)
@@ -497,6 +528,22 @@ export function CreateUserModal({
                   className="uppercase font-mono"
                   value={form.usage_location}
                   onChange={(e) => setForm({ ...form, usage_location: e.target.value.toUpperCase() })}
+                />
+              </Field>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <Field label="部门（可选）">
+                <Input
+                  placeholder="例如：研发部 / IT"
+                  value={form.department}
+                  onChange={(e) => setForm({ ...form, department: e.target.value })}
+                />
+              </Field>
+              <Field label="职位（可选）">
+                <Input
+                  placeholder="例如：高级工程师"
+                  value={form.job_title}
+                  onChange={(e) => setForm({ ...form, job_title: e.target.value })}
                 />
               </Field>
             </div>

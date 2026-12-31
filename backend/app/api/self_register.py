@@ -46,6 +46,7 @@ class CampaignPayload(BaseModel):
     usage_location: Optional[str] = None
     password_mode: Optional[str] = None
     force_change_password: Optional[bool] = None
+    password_never_expires: Optional[bool] = None
     display_name_mode: Optional[str] = None
     prefix_min_len: Optional[int] = None
     prefix_max_len: Optional[int] = None

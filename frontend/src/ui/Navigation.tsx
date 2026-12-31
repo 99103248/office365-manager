@@ -90,7 +90,7 @@ export function Segmented<T extends string>({
   return (
     <div
       className={cn(
-        'inline-flex p-0.5 bg-slate-100 border border-slate-200/70 rounded-lg shrink-0',
+        'inline-flex p-0.5 bg-surface-2 border border-slate-200/70 rounded-lg shrink-0',
         className,
       )}
       role="group"
@@ -105,8 +105,10 @@ export function Segmented<T extends string>({
             onClick={() => onChange(opt.value)}
             className={cn(
               'font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer',
-              size === 'sm' ? 'px-3 py-1.5 text-xs' : 'px-3 py-1.5 text-xs',
-              active ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800',
+              size === 'sm' ? 'px-2.5 py-1 text-xs' : 'px-3.5 py-1.5 text-sm',
+              active
+                ? 'bg-surface text-slate-900 shadow-xs ring-1 ring-slate-200/80'
+                : 'text-slate-500 hover:text-slate-800',
             )}
           >
             {opt.label}

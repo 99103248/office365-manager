@@ -7,6 +7,10 @@ services:
     #   dockerfile: Dockerfile
     container_name: office365-manager
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       # 默认仅绑定本机回环地址，推荐配合 Caddy / Nginx HTTPS 反向代理对外访问
       - "${PORT_BIND:-127.0.0.1:5000}:5000"

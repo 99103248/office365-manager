@@ -20,7 +20,7 @@ export function findOrganizations(orgs: Organization[], query: string) {
 }
 
 export function OrgSwitcher() {
-  const { orgs, activeOrgId, activeOrg, setActiveOrgId, loading, pinned, shortcuts } = useOrg()
+  const { orgs, activeOrgId, activeOrg, setActiveOrgId, loading, pinned, togglePin, shortcuts } = useOrg()
   const navigate = useNavigate()
   const leave = useLeaveGuard()
   const [open, setOpen] = useState(false)
@@ -114,23 +114,53 @@ export function OrgSwitcher() {
               if (limit < filtered.length && t.scrollHeight - t.scrollTop - t.clientHeight < 60) setLimit(n => n + 40)
             }}>
             {!filtered.length && <div className="p-4 text-sm text-slate-500 text-center">未找到组织</div>}
-            {filtered.slice(0, limit).map((org, index) => (
-              <button key={org.id} id={`org-option-${index}`} data-focused={index === cursor} type="button"
-                role="option" tabIndex={-1} aria-selected={org.id === activeOrgId} onClick={() => choose(org)}
-                className={cn("w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-sm hover:bg-slate-100",
-                  index === cursor ? "bg-blue-50 text-blue-700" : "text-slate-700")}>
-                <StatusDot status={org.api_status} />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium">{org.name}</span>
-                  <span className="block truncate text-xs text-slate-500">
-                    {org.cloud_env_label}{org.default_domain && ' · ' + org.default_domain}
-                    {org.api_status === 'error' && ' · 连接异常'}
+            {filtered.slice(0, limit).map((org, index) => {
+              const isPinned = pinned.includes(org.id)
+              return (
+                <div
+                  key={org.id}
+                  id={`org-option-${index}`}
+                  data-focused={index === cursor}
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={org.id === activeOrgId}
+                  onClick={() => choose(org)}
+                  onMouseEnter={() => setCursor(index)}
+                  className={cn(
+                    'group w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-sm hover:bg-slate-100 cursor-pointer',
+                    index === cursor ? 'bg-blue-50 text-blue-700' : 'text-slate-700',
+                  )}
+                >
+                  <StatusDot status={org.api_status} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-medium">{org.name}</span>
+                    <span className="block truncate text-xs text-slate-500">
+                      {org.cloud_env_label}
+                      {org.default_domain && ' · ' + org.default_domain}
+                      {org.api_status === 'error' && ' · 连接异常'}
+                    </span>
                   </span>
-                </span>
-                {pinned.includes(org.id) && <Pin className="w-3.5 h-3.5 text-slate-500" />}
-                {org.id === activeOrgId && <Check className="w-4 h-4 text-blue-600" />}
-              </button>
-            ))}
+                  <button
+                    type="button"
+                    aria-label={isPinned ? `取消置顶 ${org.name}` : `置顶 ${org.name}`}
+                    title={isPinned ? '取消置顶' : '置顶组织'}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      togglePin(org.id)
+                    }}
+                    className={cn(
+                      'w-6 h-6 inline-flex items-center justify-center rounded-md transition-all cursor-pointer shrink-0',
+                      isPinned
+                        ? 'text-blue-600 hover:bg-blue-100/70'
+                        : 'text-slate-400 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-slate-700 hover:bg-slate-200/60',
+                    )}
+                  >
+                    <Pin className="w-3.5 h-3.5" />
+                  </button>
+                  {org.id === activeOrgId && <Check className="w-4 h-4 text-blue-600 shrink-0" />}
+                </div>
+              )
+            })}
           </div>
           <button type="button" onClick={() => { close(); navigate('/orgs') }}
             className="w-full border-t border-slate-100 mt-1 px-2.5 py-2 text-left text-sm text-blue-600 hover:bg-blue-50 rounded-lg">

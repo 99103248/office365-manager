@@ -302,6 +302,52 @@ async def _get_role_assignment_map(
     return await get_or_load_async(org_cache, cache_key, 300.0, _load, force_refresh=force_refresh)
 
 
+_GUID_SKU_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_SAFE_SKU_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def has_password_never_expires(raw: Optional[str]) -> bool:
+    return "disablepasswordexpiration" in {
+        p.strip().lower() for p in str(raw or "").split(",") if p.strip()
+    }
+
+
+def merge_password_policies(current_raw: Optional[str], never_expires: bool) -> str:
+    tokens: List[str] = []
+    seen_lower: Set[str] = set()
+    has_exp = False
+    for part in str(current_raw or "").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low == "none":
+            continue
+        if low == "disablepasswordexpiration":
+            if never_expires and not has_exp:
+                tokens.append("DisablePasswordExpiration")
+                has_exp = True
+            continue
+        if low not in seen_lower:
+            seen_lower.add(low)
+            tokens.append(tok)
+    if never_expires and not has_exp:
+        tokens.append("DisablePasswordExpiration")
+    return ", ".join(tokens) if tokens else "None"
+
+
+def _classify_directory_group(g: Dict[str, Any]) -> Tuple[str, str, bool]:
+    gtypes = {str(t) for t in (g.get("groupTypes") or [])}
+    is_dynamic = ("DynamicMembership" in gtypes) or bool(g.get("membershipRule"))
+    if "Unified" in gtypes:
+        return ("m365", "Microsoft 365 群组", is_dynamic)
+    if g.get("mailEnabled") and g.get("securityEnabled"):
+        return ("mail_security", "邮件安全组", is_dynamic)
+    if g.get("securityEnabled"):
+        return ("security", "安全组", is_dynamic)
+    return ("distribution", "通讯组", is_dynamic)
+
+
 def _account_state(user: Dict[str, Any]) -> Optional[bool]:
     enabled = user.get("accountEnabled")
     return enabled if type(enabled) is bool else None
@@ -342,6 +388,10 @@ def _format_user_row(
         "account_enabled": _account_state(u),
         "usage_location": u.get("usageLocation") or "",
         "created_at": u.get("createdDateTime"),
+        "password_never_expires": has_password_never_expires(u.get("passwordPolicies")),
+        "department": u.get("department") or "",
+        "job_title": u.get("jobTitle") or "",
+        "on_premises_sync_enabled": bool(u.get("onPremisesSyncEnabled")),
         "roles": [{"id": r["id"], "display_name": r["display_name"]} for r in roles],
         "licenses": license_labels,
     }
@@ -385,8 +435,10 @@ async def _get_sku_id_to_product_name(creds: GraphCredentials, force_refresh: bo
         return {}
 
 
-_USER_LIST_FIELDS = ("id,displayName,givenName,surname,userPrincipalName,mail,accountEnabled,"
-                     "usageLocation,createdDateTime,assignedLicenses")
+_USER_LIST_FIELDS = (
+    "id,displayName,givenName,surname,userPrincipalName,mail,accountEnabled,"
+    "usageLocation,createdDateTime,assignedLicenses,passwordPolicies,department,jobTitle,onPremisesSyncEnabled"
+)
 
 
 async def _read_by_id(creds: GraphCredentials, user_ids: List[str], fields: str) -> Dict[str, Any]:
@@ -425,6 +477,7 @@ async def list_users(
     search: str = "",
     role_id: str = "",
     domain: str = "",
+    sku_id: str = "",
     account_enabled: Optional[bool] = None,
     page: int = 1,
     page_size: int = 50,
@@ -440,11 +493,40 @@ async def list_users(
     if domain_clean and not re.fullmatch(r"[a-z0-9.-]+", domain_clean):
         domain_clean = ""
 
+    raw_sku = (sku_id or "").strip()
+    sku_odata_expr: Optional[str] = None
+    if not raw_sku:
+        sku_clean = ""
+    elif raw_sku.lower() == "unlicensed":
+        sku_clean = "unlicensed"
+        sku_odata_expr = "assignedLicenses/$count eq 0"
+    elif _GUID_SKU_RE.fullmatch(raw_sku):
+        sku_clean = raw_sku.lower()
+        sku_odata_expr = f"assignedLicenses/any(x:x/skuId eq {sku_clean})"
+    elif _SAFE_SKU_ID_RE.fullmatch(raw_sku):
+        sku_clean = raw_sku
+        sku_odata_expr = f"assignedLicenses/any(x:x/skuId eq {odata_quote(raw_sku, '许可证 SKU ID')})"
+    else:
+        raise ValueError("许可证 SKU ID 格式无效")
+
+    def _matches_sku(u_obj: Dict[str, Any]) -> bool:
+        if not sku_clean:
+            return True
+        lics = _read_licenses(u_obj)
+        if lics is None:
+            return False
+        if sku_clean == "unlicensed":
+            return len(lics) == 0
+        want = sku_clean.lower()
+        return any(str(lic.get("skuId") or "").lower() == want for lic in lics)
+
     pages = page_cache if page_cache is not None else user_cache
     page_cache_key = (
-        f"{org_id}:users_page:{expanded}:{search_clean.lower()}:{role_clean}:{domain_clean}:{account_enabled}:{page}:{page_size}"
+        f"{org_id}:users_page:{expanded}:{search_clean.lower()}:{role_clean}:{domain_clean}:{sku_clean.lower()}:{account_enabled}:{page}:{page_size}"
     )
-    cursor_key = f"{org_id}:users_cursor:{expanded}:{search_clean.lower()}:{domain_clean}:{account_enabled}:{page_size}"
+    cursor_key = (
+        f"{org_id}:users_cursor:{expanded}:{search_clean.lower()}:{domain_clean}:{sku_clean.lower()}:{account_enabled}:{page_size}"
+    )
     updated_cursor: Dict[str, Any] = {}
 
     def store_cursor() -> None:
@@ -551,6 +633,8 @@ async def list_users(
                     continue
                 if domain_clean and not (u.get("userPrincipalName") or "").lower().endswith(f"@{domain_clean}"):
                     continue
+                if not _matches_sku(u):
+                    continue
                 if q:
                     hay = " ".join([
                         u.get("displayName") or "",
@@ -576,23 +660,32 @@ async def list_users(
                 "total_pages": total_pages,
             }
 
-        # Mode 2: Standard listing with optional search, domain, and status filter
+        # Mode 2: Standard listing with optional search, domain, sku, and status filter
         filters: List[str] = []
+        base_filters_no_sku: List[str] = []
         headers: Dict[str, str] = {"ConsistencyLevel": "eventual"}
         if domain_clean:
             safe_dom = domain_clean.replace("'", "''")
-            filters.append(f"endswith(userPrincipalName,'@{safe_dom}')")
+            dom_flt = f"endswith(userPrincipalName,'@{safe_dom}')"
+            filters.append(dom_flt)
+            base_filters_no_sku.append(dom_flt)
         if search_clean:
             safe_q = search_clean.replace("'", "''")
             if search_clean.startswith("@") and len(search_clean) > 1:
-                filters.append(f"endswith(userPrincipalName,'{safe_q}')")
+                s_flt = f"endswith(userPrincipalName,'{safe_q}')"
             else:
-                filters.append(
+                s_flt = (
                     f"(startswith(displayName,'{safe_q}') or startswith(userPrincipalName,'{safe_q}') "
                     f"or startswith(givenName,'{safe_q}') or startswith(surname,'{safe_q}') or startswith(mail,'{safe_q}'))"
                 )
+            filters.append(s_flt)
+            base_filters_no_sku.append(s_flt)
         if account_enabled is not None:
-            filters.append(f"accountEnabled eq {'true' if account_enabled else 'false'}")
+            ae_flt = f"accountEnabled eq {'true' if account_enabled else 'false'}"
+            filters.append(ae_flt)
+            base_filters_no_sku.append(ae_flt)
+        if sku_odata_expr:
+            filters.append(sku_odata_expr)
 
         params: Dict[str, Any] = {"$select": select_fields, "$top": str(page_size), "$count": "true"}
         if filters:
@@ -630,8 +723,27 @@ async def list_users(
                 current_params = None
 
         current_data: Dict[str, Any] = {}
+        unlicensed_client_fallback_used = False
         for p_idx in range(start_page, page + 1):
-            resp = await graph_client.request(creds, "GET", next_url, params=current_params, extra_headers=headers)
+            try:
+                resp = await graph_client.request(creds, "GET", next_url, params=current_params, extra_headers=headers)
+            except GraphAPIError as exc:
+                if sku_clean == "unlicensed" and exc.status_code == 400 and p_idx == 1:
+                    fb_params: Dict[str, Any] = {"$select": select_fields, "$top": "200", "$count": "true"}
+                    if base_filters_no_sku:
+                        fb_params["$filter"] = " and ".join(base_filters_no_sku)
+                    scanned = await graph_client.get_all_pages(
+                        creds, "/users", params=fb_params, extra_headers=headers, max_pages=25
+                    )
+                    matched_unlicensed = [u for u in scanned if _matches_sku(u)]
+                    links.clear()
+                    cursor_state["matches"] = matched_unlicensed
+                    offset = (page - 1) * page_size
+                    current_data = {"value": matched_unlicensed[offset : offset + page_size]}
+                    total_count = len(matched_unlicensed)
+                    unlicensed_client_fallback_used = True
+                    break
+                raise
             current_params = None
             if not isinstance(resp, dict) or not isinstance(resp.get("value"), list):
                 raise GraphAPIError("用户列表响应不完整，请重试")
@@ -659,7 +771,8 @@ async def list_users(
         raw_items = current_data.get("value", []) if isinstance(current_data, dict) else []
 
         if (
-            expanded
+            not unlicensed_client_fallback_used
+            and expanded
             and start_page == 1
             and not links
             and not raw_items
@@ -675,6 +788,8 @@ async def list_users(
                     fallback_filters.append(f"endswith(userPrincipalName,'@{safe_dom}')")
                 if account_enabled is not None:
                     fallback_filters.append(f"accountEnabled eq {'true' if account_enabled else 'false'}")
+                if sku_odata_expr:
+                    fallback_filters.append(sku_odata_expr)
                 search_params: Dict[str, Any] = {
                     "$select": select_fields,
                     "$top": str(page_size),
@@ -738,6 +853,7 @@ async def list_users(
                                 u
                                 for u in all_users
                                 if (account_enabled is None or _account_state(u) == account_enabled)
+                                and _matches_sku(u)
                                 and (
                                     not domain_clean
                                     or (u.get("userPrincipalName") or "").lower().endswith(f"@{domain_clean}")
@@ -829,7 +945,9 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
     safe_uid = encode_graph_ref(user_id, "用户 ID")
     select_fields = (
         "id,displayName,givenName,surname,userPrincipalName,mail,"
-        "accountEnabled,usageLocation,createdDateTime,lastPasswordChangeDateTime,userType,assignedLicenses,licenseAssignmentStates"
+        "accountEnabled,usageLocation,createdDateTime,lastPasswordChangeDateTime,userType,"
+        "assignedLicenses,licenseAssignmentStates,"
+        "passwordPolicies,department,jobTitle,officeLocation,mobilePhone,onPremisesSyncEnabled"
     )
     user_task = graph_client.request(creds, "GET", f"/users/{safe_uid}", params={"$select": select_fields})
     names_task = asyncio.create_task(_get_sku_id_to_product_name(creds))
@@ -846,8 +964,13 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
         "/roleManagement/directory/roleAssignments",
         params={"$filter": f"principalId eq {safe_principal_lit}", "$expand": "roleDefinition($select=id,displayName)"},
     )
-    roles_raw, names = await asyncio.gather(
-        roles_task, names_task, return_exceptions=True
+    member_of_task = graph_client.get_all_pages(
+        creds,
+        f"/users/{safe_uid}/memberOf",
+        params={"$select": "id,displayName,mail,groupTypes,mailEnabled,securityEnabled,membershipRule"},
+    )
+    roles_raw, names, member_of_raw = await asyncio.gather(
+        roles_task, names_task, member_of_task, return_exceptions=True
     )
     roles_unknown = isinstance(roles_raw, BaseException)
     if roles_unknown:
@@ -857,6 +980,33 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
     parts_map = org_cache.get(f"{creds.org_id}:sku_parts")
     if not isinstance(parts_map, dict):
         parts_map = {}
+
+    groups_unknown = isinstance(member_of_raw, BaseException) or not isinstance(member_of_raw, list)
+    groups: List[Dict[str, Any]] = []
+    group_name_by_id: Dict[str, str] = {}
+    group_name_by_id_lower: Dict[str, str] = {}
+    if not groups_unknown:
+        for item in member_of_raw:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            odata_type = str(item.get("@odata.type") or "#microsoft.graph.group").lower()
+            if not odata_type.endswith("group"):
+                continue
+            gid = str(item["id"])
+            gname = item.get("displayName") or gid
+            gtype, glabel, is_dyn = _classify_directory_group(item)
+            groups.append(
+                {
+                    "id": gid,
+                    "display_name": gname,
+                    "mail": item.get("mail") or "",
+                    "group_type": gtype,
+                    "group_type_label": glabel,
+                    "is_dynamic": is_dyn,
+                }
+            )
+            group_name_by_id[gid] = gname
+            group_name_by_id_lower[gid.lower()] = gname
 
     roles = []
     for a in roles_raw:
@@ -873,11 +1023,24 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
 
     licenses = []
     assigned = _read_licenses(user)
+    raw_states = user.get("licenseAssignmentStates")
     for lic in assigned or []:
         sid = lic.get("skuId")
         if not sid:
             continue
         source = _license_source(user, sid)
+        assigned_by_group_id: Optional[str] = None
+        if isinstance(raw_states, list):
+            for st in raw_states:
+                if isinstance(st, dict) and st.get("skuId") == sid and st.get("assignedByGroup"):
+                    assigned_by_group_id = str(st["assignedByGroup"])
+                    break
+        assigned_by_group_name: Optional[str] = None
+        if assigned_by_group_id:
+            assigned_by_group_name = (
+                group_name_by_id.get(assigned_by_group_id)
+                or group_name_by_id_lower.get(assigned_by_group_id.lower())
+            )
         licenses.append(
             {
                 "sku_id": sid,
@@ -885,12 +1048,16 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
                 "product_name": names.get(sid, sid),
                 "inherited": source == "group",
                 "source_unknown": source == "unknown",
+                "assigned_by_group_id": assigned_by_group_id,
+                "assigned_by_group_name": assigned_by_group_name,
+                "disabled_plans_count": len(lic.get("disabledPlans") or []),
             }
         )
 
     return {
         "roles_unknown": roles_unknown,
         "licenses_unknown": assigned is None,
+        "groups_unknown": groups_unknown,
         "id": user.get("id"),
         "display_name": user.get("displayName") or "",
         "given_name": user.get("givenName") or "",
@@ -902,8 +1069,16 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
         "user_type": user.get("userType") or "Member",
         "created_at": user.get("createdDateTime"),
         "last_password_change_at": user.get("lastPasswordChangeDateTime"),
+        "password_never_expires": has_password_never_expires(user.get("passwordPolicies")),
+        "password_policies": user.get("passwordPolicies") or "",
+        "department": user.get("department") or "",
+        "job_title": user.get("jobTitle") or "",
+        "office_location": user.get("officeLocation") or "",
+        "mobile_phone": user.get("mobilePhone") or "",
+        "on_premises_sync_enabled": bool(user.get("onPremisesSyncEnabled")),
         "roles": roles,
         "licenses": licenses,
+        "groups": groups,
     }
 
 
@@ -954,6 +1129,11 @@ async def create_user(
     account_enabled: bool = True,
     sku_ids: Optional[List[str]] = None,
     role_definition_ids: Optional[List[str]] = None,
+    password_never_expires: bool = False,
+    department: Optional[str] = None,
+    job_title: Optional[str] = None,
+    office_location: Optional[str] = None,
+    mobile_phone: Optional[str] = None,
 ) -> Dict[str, Any]:
     creds, _ = get_org_credentials(org_id)
     local_part = local_part.strip()
@@ -990,10 +1170,20 @@ async def create_user(
             "password": initial_password,
         },
     }
+    if password_never_expires:
+        payload["passwordPolicies"] = "DisablePasswordExpiration"
     if given_name and given_name.strip():
         payload["givenName"] = given_name.strip()
     if surname and surname.strip():
         payload["surname"] = surname.strip()
+    if department and department.strip():
+        payload["department"] = department.strip()
+    if job_title and job_title.strip():
+        payload["jobTitle"] = job_title.strip()
+    if office_location and office_location.strip():
+        payload["officeLocation"] = office_location.strip()
+    if mobile_phone and mobile_phone.strip():
+        payload["mobilePhone"] = mobile_phone.strip()
 
     created = await graph_client.request(creds, "POST", "/users", json_body=payload)
     new_user_id = created.get("id") if isinstance(created, dict) else None
@@ -1038,6 +1228,7 @@ async def create_user(
         "user_principal_name": upn,
         "display_name": display_name,
         "password": initial_password,
+        "password_never_expires": bool(password_never_expires),
         "usage_location": loc,
         "warnings": warnings,
         "license_status": license_status,
@@ -1072,6 +1263,11 @@ async def update_user(
     revoke_sessions: bool = False,
     allow_privileged: bool = False,
     original: Optional[Dict[str, Any]] = None,
+    password_never_expires: Optional[bool] = None,
+    department: Optional[str] = None,
+    job_title: Optional[str] = None,
+    office_location: Optional[str] = None,
+    mobile_phone: Optional[str] = None,
 ) -> Dict[str, Any]:
     creds, _ = get_org_credentials(org_id)
     clean_uid = validate_graph_ref(user_id, "用户 ID")
@@ -1087,10 +1283,20 @@ async def update_user(
         patch["givenName"] = given_name.strip() or None
     if surname is not None:
         patch["surname"] = surname.strip() or None
+    if department is not None:
+        patch["department"] = department.strip() or None
+    if job_title is not None:
+        patch["jobTitle"] = job_title.strip() or None
+    if office_location is not None:
+        patch["officeLocation"] = office_location.strip() or None
+    if mobile_phone is not None:
+        patch["mobilePhone"] = mobile_phone.strip() or None
     if usage_location is not None and usage_location.strip():
         patch["usageLocation"] = usage_location.strip().upper()
     if account_enabled is not None:
         patch["accountEnabled"] = bool(account_enabled)
+    if password_never_expires is not None:
+        patch["passwordPolicies"] = "DisablePasswordExpiration" if password_never_expires else "None"
     if new_password and new_password.strip():
         patch["passwordProfile"] = {
             "forceChangePasswordNextSignIn": bool(force_change_password),
@@ -1110,8 +1316,35 @@ async def update_user(
                 if key == "accountEnabled":
                     if _account_state(current) is None or _account_state(current) is not _account_state(original):
                         raise DirectoryConflict("账号状态已变化或未核实，请刷新后核对。")
+                elif key == "passwordPolicies":
+                    if "passwordPolicies" in original:
+                        if has_password_never_expires(current.get("passwordPolicies")) != has_password_never_expires(
+                            original.get("passwordPolicies")
+                        ):
+                            raise DirectoryConflict("密码过期策略已变化，请刷新后核对。")
+                    elif "password_never_expires" in original:
+                        if has_password_never_expires(current.get("passwordPolicies")) != bool(
+                            original.get("password_never_expires")
+                        ):
+                            raise DirectoryConflict("密码过期策略已变化，请刷新后核对。")
+                    else:
+                        raise DirectoryConflict("密码过期策略已变化，请刷新后核对。")
+                    patch["passwordPolicies"] = merge_password_policies(
+                        current.get("passwordPolicies"), bool(password_never_expires)
+                    )
                 elif key not in original or key not in current or (current[key] or "") != (original[key] or ""):
                     raise DirectoryConflict("用户信息已变化，请刷新后核对。已保留其他管理员的更改。")
+    elif password_never_expires is not None:
+        try:
+            cur_pol_resp = await graph_client.request(
+                creds, "GET", f"/users/{safe_uid}", params={"$select": "passwordPolicies"}
+            )
+        except Exception:
+            cur_pol_resp = {}
+        patch["passwordPolicies"] = merge_password_policies(
+            (cur_pol_resp or {}).get("passwordPolicies") if isinstance(cur_pol_resp, dict) else None,
+            bool(password_never_expires),
+        )
 
     if patch:
         await graph_client.request(creds, "PATCH", f"/users/{safe_uid}", json_body=patch)

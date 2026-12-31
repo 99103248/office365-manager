@@ -500,7 +500,7 @@ export function SettingsPage() {
 
   return (
     <div className="space-y-3.5 animate-fade-in">
-      <PageHeader title="系统设置" meta={`已托管 ${orgs.length} 个租户 · v${user?.version || '2.8.1'}`} />
+      <PageHeader title="系统设置" meta={`已托管 ${orgs.length} 个租户 · v${user?.version || '2.9.0'}`} />
       <div className="border-b border-slate-200">
         <Tabs
           value={tab}
@@ -820,7 +820,7 @@ export function SettingsPage() {
               </form>
             ) : (
               <form onSubmit={handleTotpEnable} className="space-y-4 pt-1">
-                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2.5 text-xs">
+                <div className="bg-surface-2/55 border border-slate-200 rounded-xl p-3.5 space-y-2.5 text-xs">
                   <div className="text-slate-600">
                     请在身份验证器中选择「手动输入设置密钥」（基于时间 TOTP，6 位，30 秒）：
                   </div>
@@ -1112,7 +1112,7 @@ export function SettingsPage() {
                     key={l.id}
                     type="button"
                     onClick={() => setSelectedAudit(l)}
-                    className="w-full px-3 py-2 text-left active:bg-slate-50 space-y-0.5 cursor-pointer"
+                    className="w-full px-3 py-2 text-left active:bg-surface-2/55 space-y-0.5 cursor-pointer"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-medium text-slate-900 truncate">{l.action}</span>
@@ -1486,7 +1486,7 @@ export function SettingsPage() {
         }
       >
         {selectedAudit && (
-          <div className="bg-slate-50 border border-slate-200 rounded-xl divide-y divide-slate-200 text-sm">
+          <div className="bg-surface-2/55 border border-slate-200 rounded-xl divide-y divide-slate-200 text-sm">
             {[
               { k: '时间', v: formatDateTime(selectedAudit.timestamp) },
               { k: '操作', v: selectedAudit.action },
@@ -1563,7 +1563,7 @@ export function SettingsPage() {
             }}
             onClick={() => skuFileRef.current?.click()}
             className={`w-full border-2 border-dashed rounded-xl p-8 text-center transition-colors cursor-pointer ${
-              skuDragging ? 'border-blue-500 bg-blue-50' : 'border-slate-200 hover:border-slate-300 bg-slate-50/50'
+              skuDragging ? 'border-blue-500 bg-blue-50' : 'border-slate-200 hover:border-slate-300 bg-surface-2/55'
             }`}
           >
             <Upload className="w-6 h-6 text-slate-400 mx-auto mb-2" />

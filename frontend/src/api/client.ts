@@ -15,6 +15,8 @@ import type {
   IssuedAppCredentialResult,
   OrgAppCredentialsInventory,
   OrgAuthType,
+  OrgDomainsDiagnosticsResult,
+  OrgGroupsResult,
   OrgImpact,
   Organization,
   OrgMeta,
@@ -441,6 +443,29 @@ export const api = {
     request<{ domains: DomainInfo[]; default_domain: string | null }>(
       `/api/orgs/${enc(orgId)}/domains${refresh ? '?refresh=true' : ''}`,
     ),
+  getOrgDomainsDiagnostics: (
+    orgId: string,
+    opts?: { domain?: string; live_dns?: boolean; refresh?: boolean },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams()
+    if (opts?.domain) qs.set('domain', opts.domain)
+    if (opts?.live_dns !== undefined) qs.set('live_dns', String(opts.live_dns))
+    if (opts?.refresh) qs.set('refresh', 'true')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<OrgDomainsDiagnosticsResult>(`/api/orgs/${enc(orgId)}/domains/diagnostics${suffix}`, { signal })
+  },
+  listOrgGroups: (
+    orgId: string,
+    opts?: { search?: string; refresh?: boolean },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams()
+    if (opts?.search) qs.set('search', opts.search)
+    if (opts?.refresh) qs.set('refresh', 'true')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<OrgGroupsResult>(`/api/orgs/${enc(orgId)}/groups${suffix}`, { signal })
+  },
   getOrgSkus: (orgId: string, refresh = false) =>
     request<SkuInfo[]>(`/api/orgs/${enc(orgId)}/skus${refresh ? '?refresh=true' : ''}`),
   getOrgRoles: (orgId: string, activatedOnly = false, refresh = false) => {
@@ -472,6 +497,7 @@ export const api = {
       search?: string
       role_id?: string
       domain?: string
+      sku_id?: string
       account_enabled?: string
       page?: number
       page_size?: number
@@ -485,6 +511,7 @@ export const api = {
     if (params.search) qs.set('search', params.search)
     if (params.role_id) qs.set('role_id', params.role_id)
     if (params.domain) qs.set('domain', params.domain)
+    if (params.sku_id) qs.set('sku_id', params.sku_id)
     if (params.account_enabled === 'true' || params.account_enabled === 'false') {
       qs.set('account_enabled', params.account_enabled)
     }
@@ -495,7 +522,16 @@ export const api = {
   },
   verifyUsers: (orgId: string, ids: string[], signal?: AbortSignal) =>
     request<UserRow[]>(`/api/orgs/${enc(orgId)}/users/verify?ids=${encodeURIComponent(ids.join(','))}`, { signal }),
-  createUser: (orgId: string, body: Record<string, any>) =>
+  createUser: (
+    orgId: string,
+    body: Record<string, any> & {
+      password_never_expires?: boolean
+      department?: string
+      job_title?: string
+      office_location?: string
+      mobile_phone?: string
+    },
+  ) =>
     request<{
       id: string
       user_principal_name: string
@@ -516,6 +552,11 @@ export const api = {
       given_name?: string
       surname?: string
       usage_location?: string
+      department?: string
+      job_title?: string
+      office_location?: string
+      mobile_phone?: string
+      password_never_expires?: boolean
       account_enabled?: boolean
       new_password?: string
       force_change_password?: boolean

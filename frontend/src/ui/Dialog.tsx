@@ -102,7 +102,7 @@ export function Modal({
       </div>
       <div className="px-4 sm:px-6 py-5 overflow-y-auto overscroll-contain scrollbar-thin min-h-0 flex-1">{children}</div>
       {footer && (
-        <div className="px-4 sm:px-6 py-4 border-t border-slate-200 bg-slate-50/70 rounded-b-2xl flex flex-wrap items-center justify-end gap-2 shrink-0">
+        <div className="px-4 sm:px-6 py-4 border-t border-slate-200 bg-surface-2/55 rounded-b-2xl flex flex-wrap items-center justify-end gap-2 shrink-0">
           {footer}
         </div>
       )}
@@ -198,7 +198,7 @@ export function Drawer({
       </div>
       <div className="px-4 sm:px-6 py-5 overflow-y-auto overscroll-contain scrollbar-thin min-h-0 flex-1">{children}</div>
       {footer && (
-        <div className="px-4 sm:px-6 py-4 border-t border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="px-4 sm:px-6 py-4 border-t border-slate-200 bg-surface-2/55 flex flex-wrap items-center justify-between gap-2 shrink-0">
           {footer}
         </div>
       )}

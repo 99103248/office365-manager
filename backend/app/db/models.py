@@ -37,6 +37,7 @@ class AdminUser(Base):
     is_default_password: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     totp_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    totp_last_used_step: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
@@ -192,6 +193,7 @@ class RegistrationCampaign(Base):
 
     password_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="auto_generate")
     force_change_password: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    password_never_expires: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     display_name_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="optional")
 
     prefix_min_len: Mapped[int] = mapped_column(Integer, default=3, nullable=False)

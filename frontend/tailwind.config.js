@@ -8,7 +8,7 @@ const palette = {
   ],
   blue: [
     'eff6ff dbeafe bfdbfe 93c5fd 60a5fa 3b82f6 315de6 244ac6 1e40af 1e3a8a 172554',
-    '131e36 1a2a4a 243b67 2f5494 4b7ce0 3b82f6 3b82f6 60a5fa 93c5fd bfdbfe e6f0ff',
+    '131e36 1a2a4a 243b67 2f5494 3b6fd4 3b82f6 5294ff 6ca8ff 93c5fd bfdbfe e6f0ff',
   ],
   emerald: [
     'ecfdf5 d1fae5 a7f3d0 6ee7b7 34d399 10b981 057953 046549 065f46 064e3b 022c22',
@@ -34,6 +34,16 @@ const tokens = (mode) => {
     '--surface-rgb': mode ? '19 24 36' : '255 255 255',
     '--canvas-rgb': mode ? '11 15 23' : '245 247 252',
     '--surface-2-rgb': mode ? '28 35 51' : '241 245 249',
+    '--shadow-xs': mode ? '0 2px 6px rgba(0, 0, 0, 0.38)' : '0 1px 2px rgba(15, 23, 42, 0.04)',
+    '--shadow-sm': mode
+      ? '0 4px 10px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.03)'
+      : '0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.03)',
+    '--shadow-md': mode
+      ? '0 8px 22px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.04)'
+      : '0 4px 12px rgba(15, 23, 42, 0.08), 0 2px 4px rgba(15, 23, 42, 0.04)',
+    '--shadow-lg': mode
+      ? '0 14px 36px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.04)'
+      : '0 12px 32px rgba(15, 23, 42, 0.14), 0 4px 8px rgba(15, 23, 42, 0.06)',
   }
   for (const [color, variants] of Object.entries(palette)) {
     variants[mode].split(' ').forEach((hex, i) => {
@@ -75,10 +85,10 @@ export default {
         canvas: 'rgb(var(--canvas-rgb) / <alpha-value>)',
       },
       boxShadow: {
-        xs: '0 1px 2px rgba(15, 23, 42, 0.04)',
-        sm: '0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.03)',
-        md: '0 4px 12px rgba(15, 23, 42, 0.08), 0 2px 4px rgba(15, 23, 42, 0.04)',
-        lg: '0 12px 32px rgba(15, 23, 42, 0.14), 0 4px 8px rgba(15, 23, 42, 0.06)',
+        xs: 'var(--shadow-xs)',
+        sm: 'var(--shadow-sm)',
+        md: 'var(--shadow-md)',
+        lg: 'var(--shadow-lg)',
       },
     },
   },

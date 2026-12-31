@@ -39,7 +39,7 @@ export function Appearance() {
   }, [])
   return (
     <div
-      className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-lg"
+      className="inline-flex items-center p-0.5 bg-surface-2 border border-slate-200 rounded-lg"
       role="group"
       aria-label="外观"
     >
@@ -62,7 +62,9 @@ export function Appearance() {
             }}
             className={cn(
               'w-8 h-8 inline-flex items-center justify-center rounded-md transition-colors cursor-pointer',
-              active ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-500 hover:text-slate-800',
+              active
+                ? 'bg-surface text-blue-600 shadow-xs ring-1 ring-slate-200/80'
+                : 'text-slate-500 hover:text-slate-800',
             )}
           >
             <Icon className="w-4 h-4" />
