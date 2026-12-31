@@ -44,7 +44,8 @@ def _mock_graph_env(
     fail_assign_msg="License assignment failed",
     deleted_filter_400=False,
 ):
-    monkeypatch.setattr(self_register_service, "_PURGE_RETRY_DELAYS", (0.0,))
+    from app.services.cache import org_cache
+    org_cache.clear()  # A new simulated directory replaces any earlier preflight response.
     active_set = {u.lower() for u in (active_upns or [])}
     nick_set = {n.lower() for n in (active_nicks or [])}
     group_nick_set = {n.lower() for n in (group_nicks or [])}
@@ -117,6 +118,12 @@ def _mock_graph_env(
     monkeypatch.setattr(graph_client, "request", fake_request)
     monkeypatch.setattr(graph_client, "get_all_pages", fake_get_all_pages)
     return state
+
+
+@pytest.fixture(autouse=True)
+def default_publishing_directory(monkeypatch):
+    # Campaign publication now checks verified domains and available subscriptions.
+    _mock_graph_env(monkeypatch)
 
 
 def test_campaign_crud_clone_and_codes(auth_client, create_sample_org):
@@ -372,7 +379,7 @@ def test_license_quota_precheck_blocks_without_consuming_code(auth_client, creat
     assert codes[0]["used_count"] == 0
 
 
-def test_license_failure_deletes_user_rolls_back_code_and_allows_retry(auth_client, create_sample_org, monkeypatch):
+def test_license_failure_retains_account_and_allows_only_explicit_repair(auth_client, create_sample_org, monkeypatch):
     org = create_sample_org()
     camp = _make_campaign(auth_client, org["id"], slug="rollback-test")
     auth_client.post(
@@ -386,34 +393,34 @@ def test_license_failure_deletes_user_rolls_back_code_and_allows_retry(auth_clie
         "/api/public/register/rollback-test/submit",
         json={"code": "ONECODE", "prefix": "retryme", "domain": "demo.example.com"},
     )
-    assert fail_resp.status_code == 503
-    assert "已自动撤销" in fail_resp.json()["detail"]
-    assert "重新尝试" in fail_resp.json()["detail"]
-
-    # Must have called soft DELETE and permanent DELETE on recycle bin
-    assert ("DELETE", "/users/new-uid-123", None, None) in state["calls"]
-    assert ("DELETE", "/directory/deletedItems/new-uid-123", None, None) in state["calls"]
-
-    # Both code and campaign used_count must be rolled back to 0
+    assert fail_resp.status_code == 409
+    assert "已保留注册码" in fail_resp.json()["detail"]
+    assert not any(item[0] == "DELETE" for item in state["calls"])
     codes = auth_client.get(f"/api/self-register/campaigns/{camp['id']}/codes").json()["items"]
-    assert codes[0]["used_count"] == 0
-    c_detail = auth_client.get(f"/api/self-register/campaigns/{camp['id']}").json()
-    assert c_detail["used_count"] == 0
+    assert codes[0]["used_count"] == 1
+    rec = auth_client.get("/api/self-register/records?status=review").json()["items"][0]
+    assert rec["status"] == "partial"
+    assert rec["object_id"] == "new-uid-123"
+    path = f"/api/self-register/records/{rec['id']}/review"
+    body = {"action": "repair", "confirmation": rec["user_principal_name"]}
+    assert auth_client.post(path, json={"action": "repair"}).status_code == 400
+    assert auth_client.delete(f"/api/self-register/campaigns/{camp['id']}").status_code == 409
+    assert auth_client.post(f"/api/self-register/campaigns/{camp['id']}/codes/delete",
+                            json={"code_ids": [codes[0]["id"]]}).status_code == 409
+    old = graph_client.request
 
-    # Retrying with the exact same code must now succeed
-    ok_resp = auth_client.post(
-        "/api/public/register/rollback-test/submit",
-        json={"code": "ONECODE", "prefix": "retryme2", "domain": "demo.example.com"},
-    )
-    assert ok_resp.status_code == 200, ok_resp.text
-    codes_after = auth_client.get(f"/api/self-register/campaigns/{camp['id']}/codes").json()["items"]
-    assert codes_after[0]["used_count"] == 1
+    async def directory(creds, method, url, **kwargs):
+        if url == "/users/new-uid-123" and method == "GET":
+            return {"id": "new-uid-123", "userPrincipalName": body["confirmation"], "assignedLicenses": []}
+        return await old(creds, method, url, **kwargs)
 
-    # Verify audit logs recorded both failure and success
-    audit = auth_client.get("/api/audit-logs?category=self_register").json()
-    actions = [item["action"] for item in audit["items"]]
-    assert "用户自助注册失败" in actions
-    assert "用户自助注册成功" in actions
+    monkeypatch.setattr(graph_client, "request", directory)
+    assert auth_client.post(path, json=body).json()["status"] == "success"
+    assert auth_client.post(path, json=body).status_code == 409
+    assert state["assign_attempts"] == 2
+    assert sum(x[:2] == ("POST", "/users") for x in state["calls"]) == 1
+    assert auth_client.get("/api/self-register/records?status=review").json()["total"] == 0
+    assert "ONECODE" not in auth_client.get("/api/audit-logs").text
 
 
 def test_turnstile_settings_and_verification(auth_client, create_sample_org, monkeypatch):
@@ -574,15 +581,15 @@ def test_proxy_address_group_and_assign_conflict_handling(auth_client, create_sa
     assert r_grp.json()["available"] is False
     assert "邮件组" in r_grp.json()["reason"]
 
-    # If assignLicense still hits proxyAddresses conflict, return 409 & roll back quota
+    # A conflicting proxy address cannot justify destroying an existing account.
     r_sub = auth_client.post(
         "/api/public/register/proxy-test/submit",
         json={"code": "PROXYCODE", "prefix": "edgecase", "domain": "demo.example.com"},
     )
     assert r_sub.status_code == 409
-    assert "更换其他邮箱前缀" in r_sub.json()["detail"]
+    assert "已保留注册码" in r_sub.json()["detail"]
     codes = auth_client.get(f"/api/self-register/campaigns/{camp['id']}/codes").json()["items"]
-    assert codes[0]["used_count"] == 0
+    assert codes[0]["used_count"] == 1
 
 
 def test_partial_time_update_warning_sku_deleted_hex_and_csv_sanitize(auth_client, create_sample_org, monkeypatch):
@@ -671,4 +678,116 @@ def test_partial_time_update_warning_sku_deleted_hex_and_csv_sanitize(auth_clien
     csv_exp = auth_client.get("/api/self-register/records/export")
     assert csv_exp.status_code == 200
     assert "'=HYPERLINK" in csv_exp.text
+
+def test_interrupted_license_is_held_across_restart_and_reconciled_without_post(
+    auth_client, create_sample_org, monkeypatch
+):
+    import asyncio
+    from app.db.models import RegistrationHold, utcnow
+    from app.services.registration_review import check_due, recover_holds
+
+    org = create_sample_org()
+    camp = _make_campaign(auth_client, org["id"], slug="uncertain")
+    entry = f"/api/self-register/campaigns/{camp['id']}"
+    auth_client.post(entry + "/codes/shared", json={"code": "RESERVE", "max_uses": 1})
+    state = _mock_graph_env(monkeypatch)
+    old = graph_client.request
+    calls = []
+
+    async def fault(creds, method, url, **kwargs):
+        if url.endswith("assignLicense"):
+            calls.append(url)
+            raise GraphAPIError("unknown", error_code="WriteUncertain")
+        if method == "GET" and url == "/users/new-uid-123":
+            return {"id": "new-uid-123", "userPrincipalName": "member@demo.example.com",
+                    "assignedLicenses": [{"skuId": "sku-e3"}]}
+        return await old(creds, method, url, **kwargs)
+
+    monkeypatch.setattr(graph_client, "request", fault)
+    result = auth_client.post("/api/public/register/uncertain/submit",
+                              json={"prefix": "member", "code": "RESERVE"})
+    assert result.status_code == 409 and "已保留" in result.text
+    assert not any(x[0] == "DELETE" for x in state["calls"])
+    assert auth_client.get(entry).json()["used_count"] == 1
+    assert auth_client.get(entry).json()["pending_count"] == 1
+    rec = auth_client.get("/api/self-register/records?status=pending").json()["items"][0]
+    path = f"/api/self-register/records/{rec['id']}/review"
+    assert auth_client.post(path, json={"action": "repair", "confirmation": rec["user_principal_name"]}).status_code == 409
+    with db_session() as db:
+        hold = db.get(RegistrationHold, rec["id"])
+        assert hold.object_id == "new-uid-123"
+        hold.step = "licensing"
+        hold.check_after = None
+    recover_holds()
+    with db_session() as db:
+        hold = db.get(RegistrationHold, rec["id"])
+        assert hold.step == "unknown" and hold.check_after is not None
+        hold.check_after = utcnow()
+    asyncio.run(check_due())
+    assert len(calls) == 1
+    assert auth_client.get(entry).json()["success_count"] == 1
+    assert auth_client.get(entry).json()["used_count"] == 1
+    assert auth_client.get("/api/self-register/records?status=review").json()["total"] == 0
+
+
+def test_missing_user_does_not_mean_refund(auth_client, create_sample_org, monkeypatch):
+    org = create_sample_org()
+    camp = _make_campaign(auth_client, org["id"], slug="release")
+    entry = f"/api/self-register/campaigns/{camp['id']}"
+    auth_client.post(entry + "/codes/shared", json={"code": "REFUND", "max_uses": 2})
+    _mock_graph_env(monkeypatch, fail_assign_times=1)
+    assert auth_client.post("/api/public/register/release/submit",
+                            json={"prefix": "member", "code": "REFUND"}).status_code == 409
+    rec = auth_client.get("/api/self-register/records?status=partial").json()["items"][0]
+    path = f"/api/self-register/records/{rec['id']}/review"
+    body = {"action": "release", "confirmation": rec["user_principal_name"]}
+    tombstone = {}
+
+    async def directory(creds, method, url, **kwargs):
+        assert method == "GET"
+        return tombstone or None if "/deletedItems/" in url else None
+
+    monkeypatch.setattr(graph_client, "request", directory)
+    assert auth_client.post(path, json=body).status_code == 409
+    assert auth_client.get(entry).json()["used_count"] == 1
+    tombstone["id"] = "new-uid-123"
+    assert auth_client.post(path, json=body).status_code == 200
+    assert auth_client.post(path, json=body).status_code == 409
+    assert auth_client.get(entry).json()["used_count"] == 0
+    assert auth_client.get(entry + "/codes").json()["items"][0]["used_count"] == 0
+
+
+def test_publication_checks_current_configuration(auth_client, create_sample_org, monkeypatch):
+    org_id = create_sample_org()["id"]
+    camp = _make_campaign(auth_client, org_id, enabled=False)
+    endpoint = f"/api/self-register/campaigns/{camp['id']}"
+    for change, reason in [
+        ({"allowed_domains": ["fake.example.com"], "default_domain": "fake.example.com"}, "验证"),
+        ({"sku_ids": ["sku-removed"]}, "许可"),
+        ({"turnstile_enabled": True}, "Turnstile"),
+    ]:
+        response = auth_client.put(endpoint, json={**change, "enabled": True})
+        assert response.status_code == 400 and reason in response.text
+        assert not auth_client.get(endpoint).json()["enabled"]
+    _mock_graph_env(monkeypatch, sku_available=0)
+    response = auth_client.put(endpoint, json={"enabled": True})
+    assert response.status_code == 400 and "余量不足" in response.text
+    _mock_graph_env(monkeypatch, sku_available=1)
+    assert auth_client.put(endpoint, json={"enabled": True}).json()["enabled"]
+
+
+def test_code_confirmations_reject_stale_lists(auth_client, create_sample_org):
+    camp = _make_campaign(auth_client, create_sample_org()["id"])
+    root = f"/api/self-register/campaigns/{camp['id']}/codes"
+    code = auth_client.post(root + "/shared", json={"code": "test-2356"}).json()
+    body = {"code_ids": [code["id"]], "versions": {code["id"]: code["version"]}}
+    assert auth_client.post(root + "/revoke", json=body).json()["updated"] == 1
+    assert auth_client.post(root + "/delete", json=body).status_code == 409
+    row = auth_client.get(root).json()["items"][0]
+    assert row["is_revoked"] and row["version"] != code["version"]
+    body["versions"][row["id"]] = row["version"]
+    assert auth_client.post(root + "/delete", json=body).json()["deleted"] == 1
+    auth_client.post(root + "/shared", json={"code": "test-2357"})
+    assert auth_client.post(root + "/delete", json=body).status_code == 409
+    assert auth_client.get(root).json()["total"] == 1
 

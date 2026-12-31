@@ -19,8 +19,9 @@ from app.core.security import (
 )
 from app.db.init_db import init_db
 from app.main import app
-from app.services.cache import org_cache
+from app.services.cache import org_cache, user_cache
 from app.services.graph_client import GraphAPIError, GraphCredentials, graph_client
+from app.services.graph_gate import GraphGate
 
 
 @pytest.fixture()
@@ -42,8 +43,9 @@ def temp_env(tmp_path: Path, monkeypatch):
     graph_client._token_cache.clear()
     graph_client._token_locks.clear()
     graph_client._tenant_cooldown_until.clear()
-    graph_client._tenant_semaphores.clear()
+    graph_client.gate = GraphGate()
     org_cache.clear()
+    user_cache.clear()
 
     init_db()
     yield data_dir

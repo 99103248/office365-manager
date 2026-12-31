@@ -17,6 +17,7 @@ DEFAULT_SETTINGS: Dict[str, str] = {
     "credential_retention_hours": "72",
     "default_concurrency": "2",
     "default_task_delay_ms": "600",
+    "password_change_policy": "preserve",
     "timezone": settings.timezone,
 }
 
@@ -34,6 +35,8 @@ _SCHEMA_MIGRATIONS: Dict[str, List[Tuple[str, str]]] = {
         ("privilege_mode", "VARCHAR(24)"),
         ("perm_missing_json", "TEXT"),
         ("perm_checked_at", "DATETIME"),
+        ("permission_status", "VARCHAR(16)"),
+        ("permission_checked_at", "DATETIME"),
         ("secret_expires_at", "DATETIME"),
         ("cached_total_users", "INTEGER"),
         ("cached_alerts_count", "INTEGER"),
@@ -77,6 +80,10 @@ def init_db() -> None:
 
     # Ensure composite indexes and backward-compatible schema columns exist on pre-existing databases
     with database.engine.begin() as conn:
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_codes_campaign_created "
+                          "ON registration_codes (campaign_id, created_at DESC, id DESC)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_campaign_status "
+                          "ON registration_records (campaign_id, status)"))
         conn.execute(
             text(
                 "CREATE INDEX IF NOT EXISTS ix_task_items_task_status_seq "
@@ -102,6 +109,20 @@ def init_db() -> None:
             for col_name, col_def in columns:
                 if col_name not in existing_cols:
                     conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
+
+        # Idempotent backfill between fork perm_status/perm_checked_at and upstream permission_status/permission_checked_at
+        conn.execute(
+            text(
+                "UPDATE organizations SET permission_status = perm_status "
+                "WHERE permission_status IS NULL AND perm_status IS NOT NULL"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE organizations SET permission_checked_at = perm_checked_at "
+                "WHERE permission_checked_at IS NULL AND perm_checked_at IS NOT NULL"
+            )
+        )
 
     with database.db_session() as db:
         # Ensure master key is initialized

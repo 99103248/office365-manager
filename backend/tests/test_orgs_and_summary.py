@@ -31,8 +31,12 @@ def test_org_crud_no_secret_leak(auth_client, create_sample_org):
     assert tpl.status_code == 200
     assert "cloud_env" in tpl.text
 
-    # Unauthenticated/unverified GET export is blocked; default POST export masks client_secret
-    assert auth_client.get("/api/orgs/export?fmt=csv").status_code in (404, 405)
+    # Sanitized GET & POST export never expose plaintext secrets
+    for fmt in ("csv", "json"):
+        inventory = auth_client.get(f"/api/orgs/export?fmt={fmt}")
+        assert inventory.status_code == 200
+        assert "super-secret-value-xyz" not in inventory.text
+        assert "********" in inventory.text
 
     exp_masked = auth_client.post("/api/orgs/export", json={"fmt": "csv", "include_secrets": False})
     assert exp_masked.status_code == 200
@@ -48,21 +52,24 @@ def test_org_crud_no_secret_leak(auth_client, create_sample_org):
         ).status_code
         == 400
     )
-
-    # Full migration backup export (CSV & JSON) with verified admin password includes client_secret and re-imports cleanly
-    exp = auth_client.post(
+    exp_post = auth_client.post(
         "/api/orgs/export",
         json={"fmt": "csv", "include_secrets": True, "password": "Test-Workspace#18"},
     )
+    assert exp_post.status_code == 200
+    assert "super-secret-value-xyz" in exp_post.text
+
+    # Full migration backup export (CSV & JSON) checks password + count snapshot and re-imports cleanly
+    backup = {"count": 1, "password": "Test-Workspace#18", "fmt": "csv"}
+    assert auth_client.post("/api/orgs/backup", json=dict(backup, password="wrong")).status_code == 400
+    assert auth_client.post("/api/orgs/backup", json=dict(backup, count=3)).status_code == 409
+    exp = auth_client.post("/api/orgs/backup", json=backup)
     assert exp.status_code == 200
     assert "organizations_backup.csv" in exp.headers.get("content-disposition", "")
     assert "super-secret-value-xyz" in exp.text
     assert "Contoso China" in exp.text
 
-    exp_json = auth_client.post(
-        "/api/orgs/export",
-        json={"fmt": "json", "include_secrets": True, "password": "Test-Workspace#18"},
-    )
+    exp_json = auth_client.post("/api/orgs/backup", json=dict(backup, fmt="json"))
     assert exp_json.status_code == 200
     assert "organizations_backup.json" in exp_json.headers.get("content-disposition", "")
     exported_items = exp_json.json()
@@ -77,6 +84,10 @@ def test_org_crud_no_secret_leak(auth_client, create_sample_org):
     del_resp = auth_client.delete(f"/api/orgs/{org['id']}")
     assert del_resp.status_code == 200
 
+    preview = auth_client.post("/api/orgs/import?preview=true",
+                               files={"file": ("backup.csv", io.BytesIO(exp.content), "text/csv")})
+    assert preview.json()["names"] == ["Contoso China"]
+    assert auth_client.get("/api/orgs").json() == []
     restored = auth_client.post(
         "/api/orgs/import",
         files={"file": ("organizations_backup.csv", io.BytesIO(exp.content), "text/csv")},
@@ -327,6 +338,10 @@ def test_org_check_permissions_full_and_partial(auth_client, create_sample_org, 
     assert "Organization.Read.All" in r_part.json()["missing_required"]
     assert r_part.json()["has_active_core_licenses"] is False
     assert r_part.json()["active_core_licenses"] == []
+    stored = {o["id"]: o for o in auth_client.get("/api/orgs").json()}
+    assert stored[org_partial["id"]]["permission_status"] == "partial"
+    assert stored[org_partial["id"]]["permission_checked_at"]
+    assert stored[org_full["id"]]["permission_status"] == "full"
 
     r_all = auth_client.post("/api/orgs/check-permissions-all")
     assert r_all.status_code == 200
@@ -432,3 +447,162 @@ def test_duplicate_api_and_tenant_checks(auth_client, create_sample_org):
     assert any("相同租户" in e for e in body["errors"])
 
 
+def test_developerpack_classified_as_core_subscription(auth_client, create_sample_org, monkeypatch):
+    import base64
+    from app.services.org_service import is_free_or_viral_sku
+
+    assert is_free_or_viral_sku("DEVELOPERPACK", "Office 365 E3 开发人员版") is False
+    assert is_free_or_viral_sku("DEVELOPERPACK_E5", "Microsoft 365 E5 开发人员版（不带 Windows 和音频会议）") is False
+    assert is_free_or_viral_sku("POWERAPPS_DEV", "Microsoft PowerApps 开发人员版") is True
+
+    org = create_sample_org(name="Dev E3 Org")
+    hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+    pay = base64.urlsafe_b64encode(json.dumps({"roles": ["User.ReadWrite.All"], "oid": "sp-dev"}).encode()).decode().rstrip("=")
+
+    async def fake_token(creds, force_refresh=False):
+        return f"{hdr}.{pay}.sig"
+
+    async def fake_req(creds, method, endpoint, **kwargs):
+        if endpoint == "/subscribedSkus":
+            return {
+                "value": [
+                    {
+                        "skuId": "sku-dev-e3",
+                        "skuPartNumber": "DEVELOPERPACK",
+                        "capabilityStatus": "Enabled",
+                        "consumedUnits": 0,
+                        "prepaidUnits": {"enabled": 25, "warning": 0, "suspended": 0},
+                    }
+                ]
+            }
+        return {"value": []}
+
+    async def fake_pages(creds, endpoint, params=None, **kwargs):
+        return []
+
+    monkeypatch.setattr(graph_client, "get_access_token", fake_token)
+    monkeypatch.setattr(graph_client, "request", fake_req)
+    monkeypatch.setattr(graph_client, "get_all_pages", fake_pages)
+
+    res = auth_client.post(f"/api/orgs/{org['id']}/check-permissions")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["has_active_core_licenses"] is True
+    assert len(data["active_core_licenses"]) == 1
+    assert data["active_core_licenses"][0]["sku_part_number"] == "DEVELOPERPACK"
+    assert data["active_core_licenses"][0]["available"] == 25
+
+
+def test_v281_merge_audit_fixes_totp_backup_and_token_gate(auth_client, create_sample_org, monkeypatch):
+    import asyncio
+    import time
+    from sqlalchemy import select
+    from app.core.security import _compute_totp, generate_totp_secret
+    from app.db.models import AdminUser, OrganizationSnapshot
+    from app.services.graph_gate import GraphGate, background_reads
+
+    # CONC-01: OAuth token fetches must never stall behind an exhausted background read budget
+    async def _check_token_gate():
+        gate = GraphGate()
+        with background_reads():
+            async with gate.slot("tenant-a", "read"), gate.slot("tenant-a", "read"):
+                # Per-tenant background read budget (2) is now saturated; token fetch on tenant-a must still enter immediately
+                await asyncio.wait_for(_enter_token_slot(gate), timeout=0.5)
+
+    async def _enter_token_slot(gate: GraphGate):
+        async with gate.slot("tenant-a", "token") as ok:
+            assert ok is True
+            return True
+
+    asyncio.run(_check_token_gate())
+
+    # SEC-01: Enable TOTP on admin user and verify both /api/orgs/backup and /api/orgs/export enforce 2FA
+    org = create_sample_org(name="Audit SEC-01 Org")
+    totp_secret = generate_totp_secret()
+    with db_session() as db:
+        adm = db.scalar(select(AdminUser).where(AdminUser.username == "admin"))
+        adm.totp_secret_enc = cipher.encrypt(totp_secret)
+        adm.totp_enabled = True
+
+    # Sanitized GET export works without password/TOTP and never leaks plaintext secret
+    san = auth_client.get("/api/orgs/export?fmt=json")
+    assert san.status_code == 200
+    assert "super-secret-value-xyz" not in san.text
+    assert san.json()[0]["client_secret"] == "********"
+
+    # Missing or invalid TOTP code is rejected with HTTP 400 on both /backup and /export(include_secrets=True)
+    assert (
+        auth_client.post(
+            "/api/orgs/backup",
+            json={"password": "Test-Workspace#18", "fmt": "json", "count": 1},
+        ).status_code
+        == 400
+    )
+    assert (
+        auth_client.post(
+            "/api/orgs/export",
+            json={"password": "Test-Workspace#18", "fmt": "json", "include_secrets": True, "totp_code": "000000"},
+        ).status_code
+        == 400
+    )
+
+    valid_code = _compute_totp(totp_secret, int(time.time()) // 30)
+    ok_bak = auth_client.post(
+        "/api/orgs/backup",
+        json={"password": "Test-Workspace#18", "fmt": "json", "count": 1, "totp_code": valid_code},
+    )
+    assert ok_bak.status_code == 200
+    assert ok_bak.json()[0]["client_secret"] == "super-secret-value-xyz"
+
+    # Snapshot config_version sync when issue_org_app_credential(..., auto_apply=True) rotates credentials
+    import base64
+    hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+    pay = (
+        base64.urlsafe_b64encode(
+            json.dumps({"roles": ["User.ReadWrite.All", "Application.ReadWrite.OwnedBy"], "oid": "sp-1"}).encode()
+        )
+        .decode()
+        .rstrip("=")
+    )
+
+    async def fake_tok(creds, force_refresh=False):
+        return f"{hdr}.{pay}.sig"
+
+    async def fake_req(creds, method, endpoint, **kwargs):
+        if endpoint == "/users/$count":
+            return "7"
+        if endpoint == "/applications" and method == "GET":
+            return {"value": [{"id": "app-obj-1", "passwordCredentials": [], "keyCredentials": []}]}
+        if endpoint == "/applications/app-obj-1/addPassword" and method == "POST":
+            return {
+                "keyId": "kid-rotated",
+                "secretText": "rotated-2099-secret-xyz",
+                "endDateTime": "2099-12-31T23:59:59Z",
+            }
+        return {"value": [{"countryLetterCode": "US"}]}
+
+    async def fake_pages(creds, endpoint, **kwargs):
+        if endpoint == "/domains":
+            return [{"id": "sec01.example", "isVerified": True, "isDefault": True}]
+        if endpoint == "/subscribedSkus":
+            return []
+        return []
+
+    monkeypatch.setattr(graph_client, "get_access_token", fake_tok)
+    monkeypatch.setattr(graph_client, "request", fake_req)
+    monkeypatch.setattr(graph_client, "get_all_pages", fake_pages)
+
+    assert auth_client.get(f"/api/orgs/{org['id']}/summary").status_code == 200
+    assert auth_client.get(f"/api/orgs/overview?ids={org['id']}").json()["items"][0]["total_users"] == 7
+
+    rot = auth_client.post(
+        f"/api/orgs/{org['id']}/app-credentials/issue",
+        json={"credential_type": "secret", "lifetime_preset": "2099", "auto_apply": True},
+    )
+    assert rot.status_code == 200, rot.text
+    ov_after = auth_client.get(f"/api/orgs/overview?ids={org['id']}").json()["items"][0]
+    assert ov_after["checked_at"] is not None
+    assert ov_after["total_users"] == 7
+    with db_session() as db:
+        snap = db.get(OrganizationSnapshot, org["id"])
+        assert snap is not None and snap.config_version

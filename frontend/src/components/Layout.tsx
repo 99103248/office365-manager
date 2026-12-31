@@ -1,9 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   Building2,
-  Check,
-  ChevronDown,
   KeyRound,
   LayoutGrid,
   ListChecks,
@@ -20,13 +18,13 @@ import {
 import { api } from '../api/client'
 import type { GlobalUserSearchHit } from '../api/types'
 import { useAuth } from '../context/AuthContext'
+import { useLeaveGuard } from '../context/LeaveGuard'
 import { useOrg } from '../context/OrgContext'
 import { useDebouncedValue } from '../lib/hooks'
-import { prefetchQuery } from '../lib/query'
-import { prefetchAllRoutes, prefetchRoute } from '../lib/routes'
-import { Badge, Button, cn, IconButton, Input, Menu, Modal, Notice, StatusDot, TopProgress } from '../ui'
-import { OrgMark } from './OrgMark'
+import { prefetchRoute } from '../lib/routes'
+import { Badge, Button, cn, IconButton, Input, Menu, Modal, Notice, TopProgress } from '../ui'
 import { Appearance, Brand } from './Appearance'
+import { OrgSwitcher } from './OrgSwitcher'
 
 const MAIN_NAV = [
   { to: '/dashboard', name: '工作台', icon: LayoutGrid },
@@ -44,6 +42,7 @@ function GlobalUserSearchModal({
   onClose: () => void
 }) {
   const { setActiveOrgId } = useOrg()
+  const leave = useLeaveGuard()
   const navigate = useNavigate()
   const [query, setQuery] = useState('')
   const debounced = useDebouncedValue(query.trim(), 280)
@@ -88,9 +87,11 @@ function GlobalUserSearchModal({
   }, [open, debounced])
 
   const handlePick = (hit: GlobalUserSearchHit) => {
-    setActiveOrgId(hit.org_id)
     onClose()
-    navigate(`/users?org=${encodeURIComponent(hit.org_id)}&user=${encodeURIComponent(hit.id)}`)
+    leave(() => {
+      setActiveOrgId(hit.org_id)
+      navigate(`/users?org=${encodeURIComponent(hit.org_id)}&user=${encodeURIComponent(hit.id)}`)
+    })
   }
 
   return (
@@ -143,7 +144,7 @@ function GlobalUserSearchModal({
                     <span className="text-sm font-medium text-slate-900 truncate">
                       {hit.display_name || hit.user_principal_name}
                     </span>
-                    {!hit.account_enabled && <Badge tone="neutral">已禁用</Badge>}
+                    {hit.account_enabled === false && <Badge tone="neutral">已禁用</Badge>}
                   </div>
                   <div className="text-xs font-mono text-slate-500 truncate">{hit.user_principal_name}</div>
                 </div>
@@ -159,172 +160,15 @@ function GlobalUserSearchModal({
   )
 }
 
-function OrgSwitcher() {
-  const { orgs, activeOrgId, activeOrg, setActiveOrgId, loading } = useOrg()
-  const navigate = useNavigate()
-  const [open, setOpen] = useState(false)
-  const [q, setQ] = useState('')
-  const wrapRef = useRef<HTMLDivElement>(null)
-  const hoverTimerRef = useRef<number | null>(null)
-  const clearHover = () => {
-    if (hoverTimerRef.current !== null) {
-      window.clearTimeout(hoverTimerRef.current)
-      hoverTimerRef.current = null
-    }
-  }
-  const scheduleMetaPrefetch = (orgId: string) => {
-    clearHover()
-    hoverTimerRef.current = window.setTimeout(() => {
-      hoverTimerRef.current = null
-      prefetchQuery(`meta:${orgId}`, () => api.getOrgMeta(orgId, false), 300_000)
-    }, 280)
-  }
-  useEffect(() => clearHover, [])
-
-  useEffect(() => {
-    if (!open) return
-    const onDown = (e: MouseEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false)
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
-    window.addEventListener('mousedown', onDown)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('mousedown', onDown)
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [open])
-
-  const filtered = useMemo(() => {
-    const term = q.trim().toLowerCase()
-    if (!term) return orgs
-    return orgs.filter((o) => o.name.toLowerCase().includes(term) || o.cloud_env_label.includes(term))
-  }, [orgs, q])
-
-  if (loading && !orgs.length) return <div className="h-9 w-36 rounded-lg bg-slate-100 animate-pulse" />
-  if (orgs.length === 0) {
-    return (
-      <Link
-        to="/orgs?add=1"
-        className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap"
-      >
-        + 新增组织
-      </Link>
-    )
-  }
-
-  return (
-    <div ref={wrapRef} className="relative min-w-0 flex">
-      <button
-        type="button"
-        onClick={() => {
-          setOpen((v) => !v)
-          setQ('')
-        }}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        className="inline-flex items-center gap-2 h-9 px-2.5 bg-white border border-slate-200 hover:border-slate-300 rounded-lg text-sm transition-colors w-full sm:w-auto max-w-full sm:max-w-[300px] cursor-pointer shadow-xs"
-      >
-        <StatusDot status={activeOrg?.api_status} />
-        <span className="font-medium text-slate-900 truncate">{activeOrg?.name || '选择组织'}</span>
-        <span className="text-[12.5px] text-slate-400 shrink-0 hidden sm:inline">
-          {activeOrg?.cloud_env === 'china' ? '世纪互联' : '国际版'}
-        </span>
-        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-      </button>
-
-      {open && (
-        <div
-          role="listbox"
-          className="absolute left-0 top-[calc(100%+6px)] z-50 w-[min(340px,calc(100vw-4.5rem))] bg-white border border-slate-200 rounded-2xl shadow-lg p-1.5"
-        >
-          {orgs.length > 5 && (
-            <div className="relative mb-1.5 px-1 pt-0.5">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <Input
-                autoFocus
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-                placeholder="搜索组织…"
-                className="h-8 pl-8 text-xs"
-              />
-            </div>
-          )}
-          <div className="max-h-64 overflow-y-auto scrollbar-thin space-y-1">
-            {filtered.length === 0 ? (
-              <div className="px-3 py-4 text-xs text-slate-400 text-center">无匹配组织</div>
-            ) : (
-              filtered.map((o) => {
-                const selected = o.id === activeOrgId
-                return (
-                  <button
-                    key={o.id}
-                    type="button"
-                    role="option"
-                    aria-selected={selected}
-                    onMouseEnter={() => scheduleMetaPrefetch(o.id)}
-                    onMouseLeave={clearHover}
-                    onClick={() => {
-                      clearHover()
-                      setActiveOrgId(o.id)
-                      setOpen(false)
-                    }}
-                    className={cn(
-                      'w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-sm transition-colors cursor-pointer',
-                      selected ? 'bg-blue-50 text-blue-700' : 'text-slate-700 hover:bg-slate-100',
-                    )}
-                  >
-                    <StatusDot status={o.api_status} />
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium">{o.name}</div>
-                      <div className="text-[12.5px] text-slate-400">
-                        {o.cloud_env === 'china' ? '世纪互联' : '国际版'}
-                        {o.api_status === 'ok' && o.api_latency_ms ? ` · ${o.api_latency_ms}ms` : ''}
-                        {o.api_status === 'error' ? ' · 连接异常' : ''}
-                      </div>
-                    </div>
-                    {selected && <Check className="w-4 h-4 shrink-0 text-blue-600" />}
-                  </button>
-                )
-              })
-            )}
-          </div>
-          <div className="mt-1 pt-1 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false)
-                navigate('/orgs')
-              }}
-              className="w-full px-2.5 py-1.5 text-left text-xs font-medium text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
-            >
-              管理组织 →
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  )
-}
-
 export function Layout() {
   const { user, logout } = useAuth()
-  const { orgs, activeOrgId, activeOrg, setActiveOrgId, error, refreshOrgs } = useOrg()
+  const leave = useLeaveGuard()
+  const { orgs, error, refreshOrgs } = useOrg()
   const navigate = useNavigate()
   const { pathname, search } = useLocation()
   useEffect(() => { window.scrollTo(0, 0) }, [pathname])
   const drawerRef = useRef<HTMLDialogElement>(null)
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false)
-  const hoverTimerRef = useRef<number | null>(null)
-  const clearHover = () => {
-    if (hoverTimerRef.current !== null) {
-      window.clearTimeout(hoverTimerRef.current)
-      hoverTimerRef.current = null
-    }
-  }
-  useEffect(() => clearHover, [])
 
   const [folded, setFolded] = useState(() => {
     try {
@@ -333,46 +177,6 @@ export function Layout() {
       return false
     }
   })
-
-  const quickOrgs = useMemo(() => {
-    const top = orgs.slice(0, 6)
-    if (!activeOrg || top.some((o) => o.id === activeOrg.id)) return top
-    return [activeOrg, ...orgs.filter((o) => o.id !== activeOrg.id).slice(0, 5)]
-  }, [orgs, activeOrg])
-
-  const prefetchNavData = (to: string) => {
-    prefetchRoute(to)
-    clearHover()
-    hoverTimerRef.current = window.setTimeout(() => {
-      hoverTimerRef.current = null
-      if (to === '/users' && activeOrgId) {
-        prefetchQuery(`meta:${activeOrgId}`, () => api.getOrgMeta(activeOrgId, false), 300_000)
-        prefetchQuery(
-          `users:${activeOrgId}:::::1:50`,
-          (sig) => api.listUsers(activeOrgId, { page: 1, page_size: 50 }, sig),
-          60_000,
-        )
-      } else if (to === '/tasks') {
-        prefetchQuery('tasks:1::::', (sig) => api.listTasks({ page: 1 }, sig), 30_000)
-      } else if (to === '/self-register') {
-        prefetchQuery('sr:campaigns', (sig) => api.selfRegister.listCampaigns(sig), 30_000)
-      } else if (to === '/settings') {
-        prefetchQuery('settings', () => api.getSettings(), 300_000)
-      }
-    }, 280)
-  }
-
-  const scheduleOrgMetaPrefetch = (orgId: string) => {
-    clearHover()
-    hoverTimerRef.current = window.setTimeout(() => {
-      hoverTimerRef.current = null
-      prefetchQuery(`meta:${orgId}`, () => api.getOrgMeta(orgId, false), 300_000)
-    }, 280)
-  }
-
-  useEffect(() => {
-    prefetchAllRoutes()
-  }, [])
 
   // Global "/" shortcut to focus the page's visible search input, and Cmd/Ctrl+K for cross-tenant search
   useEffect(() => {
@@ -461,8 +265,7 @@ export function Layout() {
               aria-label={name}
               title={compact ? name : undefined}
               onClick={closeMobile}
-              onMouseEnter={() => prefetchNavData(to)}
-              onMouseLeave={clearHover}
+              onMouseEnter={() => prefetchRoute(to)}
               className={({ isActive }) =>
                 cn(
                   'flex items-center nav-link gap-3 h-10 rounded-lg text-sm font-medium transition-colors',
@@ -477,39 +280,6 @@ export function Layout() {
               {!compact && <span className="truncate">{name}</span>}
             </NavLink>
           ))}
-          {!compact && quickOrgs.length > 0 && (
-            <section className="pt-3.5">
-              <div className="mx-2 border-t border-slate-100 pt-3.5 pb-2 px-1 flex items-center justify-between text-xs font-medium text-slate-500">
-                <span>组织快捷入口</span>
-                {orgs.length > 6 && (
-                  <Link
-                    to="/orgs"
-                    onClick={closeMobile}
-                    className="text-[11.5px] text-blue-600 hover:underline font-normal"
-                  >
-                    全部 ({orgs.length})
-                  </Link>
-                )}
-              </div>
-              <div className="space-y-0.5">
-                {quickOrgs.map(org => (
-                  <button type="button" key={org.id} title={org.name} onClick={() => {
-                    clearHover()
-                    setActiveOrgId(org.id)
-                    closeMobile()
-                    navigate('/users')
-                  }} onMouseEnter={() => scheduleOrgMetaPrefetch(org.id)} onMouseLeave={clearHover} className={cn(
-                    'flex items-center gap-2 w-full text-left rounded-lg px-2 py-1.5 text-xs hover:bg-slate-100/80 transition-colors cursor-pointer',
-                    activeOrgId === org.id ? 'bg-slate-100/80 text-slate-900 font-semibold' : 'text-slate-600',
-                  )}>
-                    <OrgMark org={org} small />
-                    <span className="truncate flex-1">{org.name}</span>
-                    <StatusDot status={org.api_status} />
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
         </nav>
 
         <div className="shrink-0 border-t border-slate-100 px-3 py-3 space-y-1.5">
@@ -519,8 +289,7 @@ export function Layout() {
             aria-label="设置"
             title={compact ? '设置' : undefined}
             onClick={closeMobile}
-            onMouseEnter={() => prefetchNavData('/settings')}
-            onMouseLeave={clearHover}
+            onMouseEnter={() => prefetchRoute('/settings')}
             className={({ isActive }) =>
               cn(
                 'flex items-center nav-link gap-3 h-10 rounded-lg text-sm font-medium transition-colors',
@@ -536,6 +305,7 @@ export function Layout() {
           </NavLink>
 
           <Menu
+            ariaLabel="管理员菜单"
             align="left"
             className={cn(
               'w-full flex items-center gap-2.5 p-1.5 rounded-lg hover:bg-slate-100 transition-colors',
@@ -572,7 +342,7 @@ export function Layout() {
                 },
               },
               {
-                label: `版本 v${user?.version || '2.8.0'}`,
+                label: `版本 v${user?.version || '2.8.1'}`,
                 disabled: true,
                 divider: true,
               },
@@ -581,7 +351,7 @@ export function Layout() {
                 icon: <LogOut className="w-4 h-4" />,
                 danger: true,
                 divider: true,
-                onClick: signOut,
+                onClick: () => leave(signOut),
               },
             ]}
           />

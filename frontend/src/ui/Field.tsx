@@ -3,6 +3,12 @@ import { createPortal } from 'react-dom'
 import { Check, ChevronDown } from 'lucide-react'
 import { cn } from './cn'
 
+const FieldLabel = React.createContext<string | undefined>(undefined)
+function useFieldLabel(ariaLabel?: string) {
+  const id = React.useContext(FieldLabel)
+  return ariaLabel ? undefined : id
+}
+
 export function Field({
   label,
   required,
@@ -20,15 +26,16 @@ export function Field({
   className?: string
   children: React.ReactNode
 }) {
+  const labelId = React.useId()
   return (
     <div className={cn('space-y-1 min-w-0', className)}>
       {label && (
-        <label htmlFor={htmlFor} className="block text-[13.5px] font-medium text-slate-700">
+        <label id={labelId} htmlFor={htmlFor} className="block text-[13.5px] font-medium text-slate-700">
           {label}
           {required && <span className="text-rose-500 ml-0.5">*</span>}
         </label>
       )}
-      {children}
+      <FieldLabel.Provider value={label && !htmlFor ? labelId : undefined}>{children}</FieldLabel.Provider>
       {error ? (
         <p role="alert" className="text-xs text-rose-600 leading-snug">
           {error}
@@ -50,6 +57,7 @@ export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> 
 export const Input = forwardRef<HTMLInputElement, InputProps>(({ invalid, className, ...rest }, ref) => (
   <input
     ref={ref}
+    aria-labelledby={useFieldLabel(rest['aria-label'])}
     aria-invalid={invalid || undefined}
     className={cn(
       'h-9',
@@ -66,6 +74,7 @@ interface ParsedOption {
   value: string
   label: React.ReactNode
   text: string
+  hint: string
   disabled?: boolean
 }
 
@@ -93,6 +102,7 @@ function parseSelectOptions(children: React.ReactNode): ParsedOption[] {
           value: val,
           label: child.props.children,
           text,
+          hint: child.props['data-search'] || '',
           disabled: Boolean(child.props.disabled),
         })
       } else if (child.type === 'optgroup') {
@@ -111,6 +121,7 @@ export interface SelectProps extends Omit<React.SelectHTMLAttributes<HTMLSelectE
 
 export const Select = forwardRef<HTMLButtonElement, SelectProps>(
   ({ invalid, className, children, value, defaultValue, onChange, disabled, title, id, name, required, ...rest }, ref) => {
+    const fieldLabel = useFieldLabel(rest['aria-label'])
     const hasWidth = /(^|\s)(?:[a-z]+:)?w-/.test(className || '')
     const options = useMemo(() => parseSelectOptions(children), [children])
     const [internalValue, setInternalValue] = useState<string>(() =>
@@ -120,6 +131,13 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
     const currentValue = controlled ? String(value) : internalValue
     const selectedOption = options.find((o) => o.value === currentValue) || options[0]
 
+    const listId = React.useId()
+    const searchable = options.length > 12
+    const [filter, setFilter] = useState('')
+    const [limit, setLimit] = useState(60)
+    const term = filter.trim().toLowerCase()
+    const matches = useMemo(() => term ? options.filter(o =>
+      (o.text + ' ' + o.value + ' ' + o.hint).toLowerCase().includes(term)) : options, [term, options])
     const [open, setOpen] = useState(false)
     const [focusIdx, setFocusIdx] = useState(-1)
     const [coords, setCoords] = useState<{ top: number; left: number; minWidth: number; maxHeight: number; ready: boolean }>({
@@ -145,6 +163,8 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
     const close = useCallback(() => {
       setOpen(false)
       setFocusIdx(-1)
+      setFilter('')
+      setLimit(60)
     }, [])
 
     const commitValue = useCallback(
@@ -169,7 +189,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
       const vw = window.innerWidth
       const vh = window.innerHeight
       const gap = 6
-      const minWidth = Math.max(rect.width, 130)
+      const minWidth = Math.max(rect.width, searchable ? 255 : 130)
       const pw = Math.min(Math.max(panel?.offsetWidth || minWidth, minWidth), vw - 16)
       const naturalHeight = Math.min(panel?.scrollHeight || 220, 280)
 
@@ -189,19 +209,43 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
       }
 
       setCoords({ top, left, minWidth: Math.min(minWidth, vw - 16), maxHeight, ready: true })
-    }, [open, options.length])
+    }, [open, options.length, searchable, matches.length])
+
+    const initial = term ? -1 : matches.findIndex(o => o.value === currentValue && !o.disabled)
+    const start = initial >= 0 ? initial : matches.findIndex(o => !o.disabled)
+    useLayoutEffect(() => {
+      if (!open) return
+      setFocusIdx(start)
+      setLimit(Math.max(60, start + 1))
+    }, [open, start, term])
+
+    useLayoutEffect(() => {
+      if (!open || focusIdx < 0) return
+      if (focusIdx >= limit) { setLimit(focusIdx + 40); return }
+      const option = document.getElementById(`${listId}-${focusIdx}`)
+      const panel = panelRef.current
+      if (!option || !panel) return
+      if (option.offsetTop < panel.scrollTop + (searchable ? 52 : 0)) {
+        panel.scrollTop = Math.max(0, option.offsetTop - (searchable ? 52 : 0))
+      } else if (option.offsetTop + option.offsetHeight > panel.scrollTop + panel.clientHeight) {
+        panel.scrollTop = option.offsetTop + option.offsetHeight - panel.clientHeight
+      }
+    }, [open, focusIdx, listId, limit, searchable])
 
     useEffect(() => {
-      if (!open) return
-      const selectedIdx = options.findIndex((o) => o.value === currentValue && !o.disabled)
-      setFocusIdx(selectedIdx >= 0 ? selectedIdx : options.findIndex((o) => !o.disabled))
-
+      if (!open) { setFilter(''); return }
       const onPointerDown = (e: MouseEvent) => {
         const target = e.target as Node
         if (triggerRef.current?.contains(target) || panelRef.current?.contains(target)) return
         close()
       }
       const onKeyDown = (e: KeyboardEvent) => {
+        if (e.isComposing) return
+        if (e.key === 'Tab') {
+          if (searchable) triggerRef.current?.focus()
+          close()
+          return
+        }
         if (e.key === 'Escape') {
           e.preventDefault()
           e.stopPropagation()
@@ -209,8 +253,11 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
           triggerRef.current?.focus()
           return
         }
-        const actionable = options.map((o, idx) => (!o.disabled ? idx : -1)).filter((i) => i >= 0)
-        if (!actionable.length) return
+        const actionable = matches.map((o, idx) => (!o.disabled ? idx : -1)).filter((i) => i >= 0)
+        if (!actionable.length) {
+          if (e.key === 'Enter') e.preventDefault()
+          return
+        }
         if (e.key === 'ArrowDown') {
           e.preventDefault()
           const cur = actionable.indexOf(focusIdx)
@@ -219,9 +266,12 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
           e.preventDefault()
           const cur = actionable.indexOf(focusIdx)
           setFocusIdx(actionable[(cur - 1 + actionable.length) % actionable.length])
-        } else if (e.key === 'Enter' || e.key === ' ') {
+        } else if (!searchable && (e.key === 'Home' || e.key === 'End')) {
           e.preventDefault()
-          const opt = options[focusIdx]
+          setFocusIdx(actionable[e.key === 'Home' ? 0 : actionable.length - 1])
+        } else if (e.key === 'Enter' || (!searchable && e.key === ' ')) {
+          e.preventDefault()
+          const opt = matches[focusIdx]
           if (opt && !opt.disabled) commitValue(opt.value)
         }
       }
@@ -239,7 +289,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
         window.removeEventListener('scroll', onScroll, true)
         window.removeEventListener('resize', close)
       }
-    }, [open, close, options, currentValue, focusIdx, commitValue])
+    }, [open, close, matches, focusIdx, commitValue, searchable])
 
     const host =
       open && typeof document !== 'undefined'
@@ -254,10 +304,13 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
           type="button"
           role="combobox"
           aria-haspopup="listbox"
+          aria-controls={open ? listId : undefined}
+          aria-activedescendant={open && !searchable && focusIdx >= 0 ? `${listId}-${focusIdx}` : undefined}
           aria-expanded={open}
           aria-required={required || undefined}
           aria-invalid={invalid || undefined}
           aria-label={rest['aria-label']}
+          aria-labelledby={rest['aria-labelledby'] || fieldLabel}
           title={title || selectedOption?.text}
           disabled={disabled}
           onClick={(e) => {
@@ -268,6 +321,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
           onKeyDown={(e) => {
             if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
               e.preventDefault()
+              e.stopPropagation()
               setOpen(true)
             }
           }}
@@ -292,7 +346,12 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
           createPortal(
             <div
               ref={panelRef}
-              role="listbox"
+              onScroll={event => {
+                const node = event.currentTarget
+                if (node.scrollHeight - node.clientHeight - node.scrollTop < 60 && limit < matches.length) {
+                  setLimit(n => n + 40)
+                }
+              }}
               style={{
                 top: coords.top,
                 left: coords.left,
@@ -303,7 +362,16 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
               onClick={(e) => e.stopPropagation()}
               className="fixed z-[180] max-w-[min(360px,calc(100vw-1rem))] overflow-y-auto scrollbar-thin bg-white border border-slate-200 rounded-xl shadow-lg p-1"
             >
-              {options.map((opt, idx) => {
+              {searchable && <div className="sticky top-0 z-10 p-1 bg-white">
+                <input autoFocus type="search" role="combobox" aria-label="搜索选项" placeholder="搜索选项…"
+                  autoComplete="off" value={filter} aria-controls={listId} aria-expanded
+                  aria-activedescendant={focusIdx >= 0 ? `${listId}-${focusIdx}` : undefined}
+                  onChange={e => { e.stopPropagation(); setFilter(e.target.value) }}
+                  className="w-full px-2 rounded-lg text-sm border border-slate-200 bg-slate-50 text-slate-900" />
+              </div>}
+              {!matches.length && <p role="status" className="p-3 text-sm text-slate-500">没有匹配的选项</p>}
+              <div id={listId} role="listbox" aria-label={rest['aria-label'] || '可选项目'}>
+              {matches.slice(0, limit).map((opt, idx) => {
                 const selected = opt.value === currentValue
                 const focused = focusIdx === idx
                 return (
@@ -311,9 +379,14 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
                     key={`${opt.value}-${idx}`}
                     type="button"
                     role="option"
+                    id={`${listId}-${idx}`}
+                    aria-setsize={matches.length}
+                    aria-posinset={idx + 1}
+                    tabIndex={-1}
+                    title={opt.text}
                     aria-selected={selected}
                     disabled={opt.disabled}
-                    onMouseEnter={() => !opt.disabled && setFocusIdx(idx)}
+                    onMouseMove={() => !opt.disabled && setFocusIdx(idx)}
                     onClick={() => {
                       if (opt.disabled) return
                       commitValue(opt.value)
@@ -332,6 +405,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
                   </button>
                 )
               })}
+              </div>
             </div>,
             host,
           )}
@@ -348,6 +422,7 @@ export interface TextareaProps extends React.TextareaHTMLAttributes<HTMLTextArea
 export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(({ invalid, className, ...rest }, ref) => (
   <textarea
     ref={ref}
+    aria-labelledby={useFieldLabel(rest['aria-label'])}
     aria-invalid={invalid || undefined}
     className={cn(
       inputBase,

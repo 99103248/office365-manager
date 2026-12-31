@@ -630,7 +630,7 @@ sys.exit(0)
         files={"file": ("o365_orgs_import.json", out_json.read_bytes(), "application/json")},
     )
     assert imp_res.status_code == 200, imp_res.text
-    assert imp_res.json() == {"added": 2, "errors": []}
+    assert imp_res.json() == {"added": 2, "errors": [], "names": [r["name"] for r in exported_records]}
 
     # Also verify Windows PowerShell 5.1 PKCS#1 (-----BEGIN RSA PRIVATE KEY-----) compatibility
     b_ps51 = generate_self_signed_certificate("PS51-Compat", 365)
@@ -660,7 +660,7 @@ sys.exit(0)
         files={"file": ("ps51.json", ps51_json, "application/json")},
     )
     assert imp_ps51.status_code == 200
-    assert imp_ps51.json() == {"added": 1, "errors": []}
+    assert imp_ps51.json() == {"added": 1, "errors": [], "names": ["PS51 PKCS1 Cert Org"]}
     jwt_token = build_client_assertion_jwt(
         "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
         "https://login.microsoftonline.com/99999999-9999-9999-9999-999999999999/oauth2/v2.0/token",
@@ -1183,7 +1183,7 @@ sys.exit(0)
         files={"file": ("secret_2099.json", out_json.read_bytes(), "application/json")},
     )
     assert imp.status_code == 200
-    assert imp.json() == {"added": 1, "errors": []}
+    assert imp.json() == {"added": 1, "errors": [], "names": ["LongLived Org (longlived.onmicrosoft.com)"]}
 
 
 

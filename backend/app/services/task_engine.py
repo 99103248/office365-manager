@@ -28,6 +28,7 @@ from app.core.security import (
 from app.db.database import db_session
 from app.db.models import BatchTask, BatchTaskItem, Organization, to_utc_iso, utcnow
 from app.services.cache import invalidate_org_user_cache
+from app.services.graph_gate import background_reads
 from app.services.graph_client import (
     GraphAPIError,
     GraphCredentials,
@@ -41,6 +42,7 @@ from app.services.user_service import (
     assign_licenses_with_retry,
     get_tenant_country_code,
     list_normal_users_for_delete,
+    validate_removal,
 )
 
 TASK_TYPE_LABELS: Dict[str, str] = {
@@ -277,7 +279,19 @@ def csv_create_template() -> str:
     return 'display_name,given_name,surname,username,domain,password,sku_ids,usage_location\n张三,三,张,zhang.san,example.com,,"",US\n'
 
 
-def serialize_task(task: BatchTask) -> Dict[str, Any]:
+def uncertain_item():
+    return func.coalesce(func.json_extract(BatchTaskItem.extra_json, "$.uncertain"), 0) == 1
+
+
+def serialize_tasks(db: Session, tasks) -> List[Dict[str, Any]]:
+    ids = [t.id for t in tasks if t.fail_count]
+    pending = dict(db.execute(select(BatchTaskItem.task_id, func.count()).where(
+        BatchTaskItem.task_id.in_(ids), BatchTaskItem.status == "failed", uncertain_item()
+    ).group_by(BatchTaskItem.task_id)).all()) if ids else {}
+    return [serialize_task(task, pending.get(task.id, 0)) for task in tasks]
+
+
+def serialize_task(task: BatchTask, pending_review=0) -> Dict[str, Any]:
     eta_seconds: Optional[int] = None
     rate_per_min: Optional[float] = None
     if task.status == "running":
@@ -321,6 +335,14 @@ def serialize_task(task: BatchTask) -> Dict[str, Any]:
         safe_cfg.pop("custom_password", None)
 
     skipped = max(0, task.total_count - task.processed_count) if task.status in ("completed", "cancelled") else 0
+    label = TASK_STATUS_LABELS.get(task.status, task.status)
+    if task.status == "completed":
+        if pending_review:
+            label = "待核实"
+        elif task.fail_count:
+            label = "部分完成" if task.success_count else "全部失败"
+        elif skipped:
+            label = "部分未执行"
     progress_percent = (
         round(((task.processed_count + skipped) / task.total_count) * 100, 1) if task.total_count > 0 else 0
     )
@@ -332,15 +354,8 @@ def serialize_task(task: BatchTask) -> Dict[str, Any]:
         "task_type": task.task_type,
         "task_type_label": TASK_TYPE_LABELS.get(task.task_type, task.task_type),
         "status": task.status,
-        "status_label": (
-            ("部分失败" if task.success_count else "全部失败")
-            if task.status == "completed" and task.fail_count
-            else (
-                "重试结束，部分未执行"
-                if task.status == "completed" and skipped
-                else TASK_STATUS_LABELS.get(task.status, task.status)
-            )
-        ),
+        "status_label": label,
+        "pending_review": pending_review,
         "skipped_count": skipped,
         "config": safe_cfg,
         "total_count": task.total_count,
@@ -580,7 +595,7 @@ def create_batch_task(
     elif task_type == "batch_status":
         if not prebuilt_items:
             raise ValueError("请提供要操作的账号列表")
-        if "account_enabled" not in stored_config:
+        if not isinstance(stored_config.get("account_enabled"), bool):
             raise ValueError("请指定目标启用状态")
         total_count = len(prebuilt_items)
     else:
@@ -771,6 +786,7 @@ class TaskEngine:
                     select(BatchTaskItem).where(
                         BatchTaskItem.task_id == task_id,
                         BatchTaskItem.status == ("failed" if failed_only else "pending"),
+                        ~uncertain_item() if failed_only else True,
                     )
                 ).all()
                 snapshot = {r.target_upn.lower(): json.loads(r.extra_json).get("user_id") for r in rows}
@@ -825,7 +841,8 @@ class TaskEngine:
 
             state = TaskRunState(task_id=task_id)
             state.pause_event.set()
-            state.async_task = asyncio.create_task(self._run_task(state), name=f"batch-task-{task_id}")
+            with background_reads():
+                state.async_task = asyncio.create_task(self._run_task(state), name=f"batch-task-{task_id}")
             self._runs[task_id] = state
 
     async def pause(self, task_id: int) -> None:
@@ -892,8 +909,11 @@ class TaskEngine:
                 if not failed_items:
                     raise ValueError("没有可重试的失败记录")
 
-                if any(json.loads(item.extra_json or "{}").get("uncertain") for item in failed_items):
+                safe = [row for row in failed_items if not json.loads(row.extra_json or "{}").get("uncertain")]
+                held_count = len(failed_items) - len(safe)
+                if not safe:
                     raise ValueError("含结果待核实的操作，请先核对目录，避免重复执行")
+                failed_items = safe
                 try:
                     cfg = json.loads(task.config_json or "{}")
                 except Exception:
@@ -905,6 +925,7 @@ class TaskEngine:
                     and any(not item.password_enc for item in failed_items)
                 ):
                     raise ValueError("该任务的统一密码已被擦除，请新建任务重新指定统一密码")
+                # Freeze never-attempted rows after termination. They cannot be picked up by a retry.
                 if task.status == "cancelled":
                     db.query(BatchTaskItem).filter_by(task_id=task_id, status="pending").update(
                         {"status": "skipped", "message": "已终止，未执行"}
@@ -935,8 +956,8 @@ class TaskEngine:
                     or 0
                 )
                 task.success_count = int(success_count)
-                task.processed_count = int(success_count)
-                task.fail_count = 0
+                task.processed_count = int(success_count) + held_count
+                task.fail_count = held_count
                 task.status = "paused"
                 task.completed_at = None
                 task.last_error = None
@@ -1226,8 +1247,12 @@ class TaskEngine:
 
             creds, _ = get_org_credentials(org_id)
             default_loc = (cfg.get("usage_location") or cfg.get("ensure_usage_location") or "").strip().upper()
-            if not default_loc and task_type in ("batch_create_rule", "batch_create_csv", "batch_license"):
-                default_loc = await get_tenant_country_code(creds)
+            if not default_loc and task_type in ("batch_create_rule", "batch_create_csv"):
+                try:
+                    default_loc = await get_tenant_country_code(creds)
+                except GraphAPIError:
+                    if task_type != "batch_create_csv":
+                        raise
 
             await asyncio.to_thread(self._prepare_pending_items, task_id, org_id, task_type, cfg, creds)
 
@@ -1349,7 +1374,9 @@ class TaskEngine:
                             if task_type in ("batch_create_rule", "batch_create_csv"):
                                 pw_plain = cipher.decrypt(pw_enc) if pw_enc else generate_strong_password()
                                 new_pw_enc = cipher.encrypt(pw_plain)
-                                loc = (extra.get("usage_location") or default_loc or "US").upper()
+                                loc = (extra.get("usage_location") or default_loc).upper()
+                                if not loc:
+                                    raise GraphAPIError("使用地区未核实，请先指定地区")
                                 local_part = upn.split("@", 1)[0]
                                 payload: Dict[str, Any] = {
                                     "accountEnabled": True,
@@ -1432,16 +1459,21 @@ class TaskEngine:
                                 rem_skus = [s for s in (cfg.get("remove_sku_ids") or []) if s]
                                 encoded_upn = _encode_user_ref(upn)
                                 loc_patched = False
-                                if add_skus:
-                                    u_info = await graph_client.request(
-                                        creds, "GET", f"/users/{encoded_upn}", params={"$select": "id,usageLocation"}
+                                if add_skus or rem_skus:
+                                    fields = "id,usageLocation" + (
+                                        ",assignedLicenses,licenseAssignmentStates" if rem_skus else ""
                                     )
-                                    if isinstance(u_info, dict) and not u_info.get("usageLocation"):
+                                    u_info = await graph_client.request(
+                                        creds, "GET", f"/users/{encoded_upn}", params={"$select": fields}
+                                    )
+                                    validate_removal(u_info, rem_skus)
+                                    if add_skus and isinstance(u_info, dict) and not u_info.get("usageLocation"):
+                                        eff_loc = default_loc or await get_tenant_country_code(creds)
                                         await graph_client.request(
                                             creds,
                                             "PATCH",
                                             f"/users/{encoded_upn}",
-                                            json_body={"usageLocation": default_loc or "US"},
+                                            json_body={"usageLocation": eff_loc},
                                         )
                                         loc_patched = True
                                 await assign_licenses_with_retry(
@@ -1456,7 +1488,9 @@ class TaskEngine:
                                 success = True
 
                             elif task_type == "batch_status":
-                                target_enabled = bool(cfg.get("account_enabled"))
+                                if not isinstance(cfg.get("account_enabled"), bool):
+                                    raise GraphAPIError("目标状态未核实，请重新创建任务")
+                                target_enabled = cfg["account_enabled"]
                                 encoded_upn = _encode_user_ref(upn)
                                 if not extra.get("status_updated"):
                                     await graph_client.request(
@@ -1479,15 +1513,21 @@ class TaskEngine:
                         except GraphAPIError as exc:
                             success = False
                             message = exc.message
-                            if extra.get("created_id"):
-                                message = "账号已创建，许可未分配。" + message
-                            if extra.get("status_updated"):
-                                message = "状态已更新，会话未撤销。" + message
                             if exc.error_code == "WriteUncertain":
                                 extra["uncertain"] = True
+                                message = "结果待核实，请勿重复提交。"
+                            if extra.get("created_id"):
+                                message = (
+                                    "账号已创建，许可待核实。" if extra.get("uncertain") else "账号已创建，许可未分配。"
+                                ) + message
+                            if extra.get("status_updated"):
+                                message = (
+                                    "状态已更新，撤销会话待核实。" if extra.get("uncertain") else "状态已更新，会话未撤销。"
+                                ) + message
                         except Exception as exc:
                             success = False
-                            message = str(exc)
+                            extra["uncertain"] = True
+                            message = f"操作中断（{type(exc).__name__}），结果待核实"
 
                         extra.pop("in_flight", None)
                         norm_err = None if success else normalize_error_message(message)

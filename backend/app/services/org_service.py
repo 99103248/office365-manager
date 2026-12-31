@@ -7,11 +7,10 @@ import random
 import re
 import time
 import uuid
-import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.security import (
@@ -24,10 +23,21 @@ from app.core.security import (
     validate_tenant_or_client_id,
 )
 from app.db.database import db_session
-from app.db.models import BatchTask, Organization, SystemSetting, to_utc_iso, utcnow
+from app.db.models import (
+    BatchTask,
+    Organization,
+    OrganizationSnapshot,
+    RegistrationCampaign,
+    RegistrationHold,
+    SystemSetting,
+    to_utc_iso,
+    utcnow,
+)
 from app.services.cache import get_or_load_async, invalidate_org_cache, org_cache
+from app.services.fleet import start_scan
 from app.services.graph_client import GraphAPIError, GraphCredentials, graph_client
-from app.services.sku_service import get_sku_map
+from app.services.overview import config_version, mark_unavailable, save_snapshot
+from app.services.sku_service import get_product_name, get_sku_map
 
 CAPABILITY_STATUS_LABELS: Dict[str, str] = {
     "Enabled": "活动",
@@ -63,7 +73,11 @@ def get_secret_warning_days(db: Session) -> int:
         return 30
 
 
-def serialize_org(org: Organization, secret_warn_days: int = 30) -> Dict[str, Any]:
+def serialize_org(
+    org: Organization,
+    secret_warn_days: int = 30,
+    default_domain: Optional[str] = None,
+) -> Dict[str, Any]:
     """Serialize an organization without ever exposing client_secret or cert_private_key."""
     perm_missing: List[str] = []
     if org.perm_missing_json:
@@ -89,6 +103,11 @@ def serialize_org(org: Organization, secret_warn_days: int = 30) -> Dict[str, An
     if auth_type not in ("secret", "certificate"):
         auth_type = "secret"
 
+    eff_perm_status = org.perm_status if org.perm_status is not None else org.permission_status
+    eff_permission_status = org.permission_status if org.permission_status is not None else org.perm_status
+    eff_perm_checked_at = org.perm_checked_at if org.perm_checked_at is not None else org.permission_checked_at
+    eff_permission_checked_at = org.permission_checked_at if org.permission_checked_at is not None else org.perm_checked_at
+
     return {
         "id": org.id,
         "name": org.name,
@@ -101,14 +120,17 @@ def serialize_org(org: Organization, secret_warn_days: int = 30) -> Dict[str, An
         "cert_thumbprint": org.cert_thumbprint,
         "has_certificate": bool(org.cert_pem and org.cert_private_key_enc),
         "notes": org.notes or "",
+        "default_domain": default_domain,
         "api_status": org.api_status,
         "api_last_error": org.api_last_error,
         "api_latency_ms": org.api_latency_ms,
         "api_checked_at": to_utc_iso(org.api_checked_at),
-        "perm_status": org.perm_status,
+        "perm_status": eff_perm_status,
+        "permission_status": eff_permission_status,
         "privilege_mode": org.privilege_mode,
         "perm_missing": perm_missing,
-        "perm_checked_at": to_utc_iso(org.perm_checked_at),
+        "perm_checked_at": to_utc_iso(eff_perm_checked_at),
+        "permission_checked_at": to_utc_iso(eff_permission_checked_at),
         "secret_expires_at": to_utc_iso(org.secret_expires_at),
         "secret_days_remaining": secret_days_remaining,
         "secret_expiring_soon": secret_expiring_soon,
@@ -139,6 +161,7 @@ def get_org_credentials(org_id: str) -> Tuple[GraphCredentials, str]:
             cert_pem=org.cert_pem,
             cert_private_key=cert_key,
             cert_thumbprint=org.cert_thumbprint,
+            config_version=config_version(org),
         )
         return creds, org.name
 
@@ -394,6 +417,8 @@ def update_organization(
         org.notes = notes.strip()
 
     if identity_changed:
+        if db.scalar(select(RegistrationHold.record_id).where(RegistrationHold.org_id == org_id).limit(1)):
+            raise ValueError("请先核实此组织的注册记录，再更换租户或应用")
         _check_duplicate_org_credentials(
             db,
             cloud_env=org.cloud_env,
@@ -403,6 +428,10 @@ def update_organization(
             allow_duplicate_tenant=allow_duplicate_tenant,
         )
 
+        for campaign in db.scalars(select(RegistrationCampaign).where(RegistrationCampaign.org_id == org_id)):
+            campaign.enabled = False
+            campaign.updated_at = utcnow()
+
     if creds_changed:
         check_org_tasks(db, org_id)
         org.api_status = "untested"
@@ -410,14 +439,20 @@ def update_organization(
         org.api_latency_ms = None
         org.api_checked_at = None
         org.perm_status = None
+        org.permission_status = None
         org.privilege_mode = None
         org.perm_missing_json = None
         org.perm_checked_at = None
-        graph_client.invalidate_org_token(org.id)
-        invalidate_org_cache(org.id)
+        org.permission_checked_at = None
+        db.execute(delete(OrganizationSnapshot).where(OrganizationSnapshot.org_id == org_id))
 
     org.updated_at = utcnow()
     db.commit()
+    if creds_changed:
+        graph_client.invalidate_org_token(org.id)
+        invalidate_org_cache(org.id)
+    else:
+        org_cache.delete(f"{org.id}:summary")
     db.refresh(org)
     return org
 
@@ -437,6 +472,8 @@ def delete_organization(db: Session, org_id: str) -> Optional[str]:
     if not org:
         return None
     name = org.name
+    if db.scalar(select(RegistrationHold.record_id).where(RegistrationHold.org_id == org_id).limit(1)):
+        raise ValueError("此组织仍有待核实的注册记录，暂时无法移除")
     check_org_tasks(db, org_id)
     db.delete(org)
     db.commit()
@@ -477,13 +514,14 @@ async def test_organization(org_id: str) -> Dict[str, Any]:
     with db_session() as db:
         warn_days = get_secret_warning_days(db)
         org = db.get(Organization, org_id)
-        if org:
+        if org and config_version(org) == creds.config_version:
             org.api_status = api_status
             org.api_last_error = err_msg
             org.api_latency_ms = latency_ms
             org.api_checked_at = utcnow()
+            snap = db.get(OrganizationSnapshot, org_id)
             db.flush()
-            return serialize_org(org, secret_warn_days=warn_days)
+            return serialize_org(org, secret_warn_days=warn_days, default_domain=snap.default_domain if snap else None)
     raise ValueError("未找到指定组织")
 
 
@@ -574,35 +612,7 @@ async def test_credentials(
 
 
 async def test_all_organizations() -> Dict[str, Any]:
-    """Check all organizations using gentle low-concurrency staggered scheduling (safe for Dev/EDU tenants)."""
-    with db_session() as db:
-        org_ids = list(db.scalars(select(Organization.id)).all())
-
-    if not org_ids:
-        return {"total": 0, "ok": 0, "error": 0, "results": []}
-
-    sem = asyncio.Semaphore(2)
-    apply_stagger = len(org_ids) > 2
-
-    async def _run_one(idx: int, oid: str) -> Dict[str, Any]:
-        async with sem:
-            if apply_stagger and idx > 0:
-                await asyncio.sleep(random.uniform(0.15, 0.35))
-            try:
-                return await test_organization(oid)
-            except Exception as exc:
-                return {
-                    "id": oid,
-                    "name": oid,
-                    "api_status": "error",
-                    "api_last_error": str(exc),
-                    "api_latency_ms": None,
-                }
-
-    results = await asyncio.gather(*[_run_one(idx, oid) for idx, oid in enumerate(org_ids)], return_exceptions=False)
-    ok_count = sum(1 for r in results if r["api_status"] == "ok")
-    err_count = sum(1 for r in results if r["api_status"] != "ok")
-    return {"total": len(results), "ok": ok_count, "error": err_count, "results": results}
+    return await asyncio.shield(start_scan("connection").task)
 
 
 REQUIRED_GRAPH_APP_PERMISSIONS: List[Dict[str, Any]] = [
@@ -948,21 +958,28 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
     with db_session() as db:
         warn_days = get_secret_warning_days(db)
         org = db.get(Organization, org_id)
-        if org:
+        if org and config_version(org) == creds.config_version:
             org.api_status = api_status
             org.api_last_error = err_msg
             org.api_latency_ms = latency_ms
             org.api_checked_at = now
             org.perm_status = status_key
+            org.permission_status = status_key
             org.privilege_mode = privilege_mode
             org.perm_missing_json = json.dumps(missing_required, ensure_ascii=False)
             org.perm_checked_at = now
+            org.permission_checked_at = now
             if detected_secret_exp is not None:
                 org.secret_expires_at = detected_secret_exp
+            snap = db.get(OrganizationSnapshot, org_id)
             db.flush()
-            org_serialized = serialize_org(org, secret_warn_days=warn_days)
+            org_serialized = serialize_org(
+                org,
+                secret_warn_days=warn_days,
+                default_domain=snap.default_domain if snap else None,
+            )
         else:
-            org_serialized = None
+            raise ValueError("组织配置已变化，请重新检测权限")
 
     return {
         "org_id": org_id,
@@ -1414,8 +1431,15 @@ async def issue_org_app_credential(
                 org.api_status = "ok"
                 org.api_last_error = None
                 org.api_checked_at = utcnow()
+            snap = db.get(OrganizationSnapshot, org_id)
+            if snap is not None:
+                snap.config_version = config_version(org)
             db.flush()
-            org_serialized = serialize_org(org, secret_warn_days=warn_days)
+            org_serialized = serialize_org(
+                org,
+                secret_warn_days=warn_days,
+                default_domain=snap.default_domain if snap else None,
+            )
         graph_client.invalidate_org_token(org_id)
         invalidate_org_cache(org_id)
 
@@ -1520,83 +1544,16 @@ async def delete_org_app_credential(
 
 
 async def check_all_organizations_permissions() -> Dict[str, Any]:
-    """Check permissions across all organizations with gentle staggered concurrency (Semaphore 2)."""
-    with db_session() as db:
-        org_ids = list(db.scalars(select(Organization.id).order_by(Organization.name.asc())).all())
-    if not org_ids:
-        return {
-            "total": 0,
-            "ok": 0,
-            "full": 0,
-            "least_privilege": 0,
-            "full_admin": 0,
-            "partial": 0,
-            "error": 0,
-            "with_active_licenses": 0,
-            "results": [],
-        }
-
-    sem = asyncio.Semaphore(2)
-    apply_stagger = len(org_ids) > 2
-
-    async def _run(idx: int, oid: str) -> Dict[str, Any]:
-        async with sem:
-            if apply_stagger and idx > 0:
-                await asyncio.sleep(random.uniform(0.15, 0.35))
-            try:
-                return await check_organization_permissions(oid)
-            except Exception as exc:
-                return {
-                    "org_id": oid,
-                    "org_name": oid,
-                    "organization": None,
-                    "ok": False,
-                    "status": "error",
-                    "privilege_mode": "error",
-                    "can_manage_roles": False,
-                    "fully_authorized": False,
-                    "latency_ms": None,
-                    "error": str(exc),
-                    "app_permissions": [],
-                    "directory_roles": [],
-                    "granted_app_permissions": [],
-                    "granted_directory_roles": [],
-                    "directory_roles_unknown": True,
-                    "directory_roles_error": str(exc),
-                    "missing_required": [],
-                    "missing_recommended": [],
-                    "has_active_core_licenses": False,
-                    "active_core_licenses": [],
-                    "checked_at": to_utc_iso(utcnow()),
-                }
-
-    results = await asyncio.gather(*[_run(idx, oid) for idx, oid in enumerate(org_ids)], return_exceptions=False)
-    ok_count = sum(1 for r in results if r["ok"])
-    full_count = sum(1 for r in results if r["status"] == "full")
-    least_priv_count = sum(1 for r in results if r.get("privilege_mode") == "least_privilege")
-    full_admin_count = sum(1 for r in results if r.get("privilege_mode") == "full_admin")
-    partial_count = sum(1 for r in results if r["status"] == "partial")
-    err_count = sum(1 for r in results if r["status"] == "error")
-    with_active_licenses = sum(1 for r in results if r.get("has_active_core_licenses"))
-    return {
-        "total": len(results),
-        "ok": ok_count,
-        "full": full_count,
-        "least_privilege": least_priv_count,
-        "full_admin": full_admin_count,
-        "partial": partial_count,
-        "error": err_count,
-        "with_active_licenses": with_active_licenses,
-        "results": results,
-    }
+    return await asyncio.shield(start_scan("permissions").task)
 
 
 def org_csv_template() -> str:
     return "name,cloud_env,client_id,tenant_id,client_secret,notes,secret_expires_at,auth_type,cert_pem,cert_private_key\n"
 
 
-def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _insert_org_records(db: Session, records: List[Dict[str, Any]], preview: bool = False) -> Dict[str, Any]:
     added = 0
+    names = []
     errors: List[str] = []
     existing_rows = list(db.scalars(select(Organization)).all())
     existing_names = {o.name for o in existing_rows}
@@ -1698,18 +1655,22 @@ def _insert_org_records(db: Session, records: List[Dict[str, Any]]) -> Dict[str,
                 api_status="untested",
             )
         )
+        names.append(name)
         existing_names.add(name)
         existing_apis[api_key] = name
         existing_tenants[tenant_key] = name
         added += 1
 
+    if preview:
+        db.rollback()
+        return {"added": added, "errors": errors, "names": names}
     if added > 0:
         db.commit()
-    return {"added": added, "errors": errors}
+    return {"added": added, "errors": errors, "names": names}
 
 
-def import_orgs_csv(db: Session, raw_bytes: bytes) -> Dict[str, Any]:
-    """Import organizations from legacy 4-column CSV or new 7/10-column CSV."""
+def import_orgs_csv(db: Session, raw_bytes: bytes, preview: bool = False) -> Dict[str, Any]:
+    """Import organizations from legacy 4-column CSV or new 6/7/10-column CSV."""
     try:
         text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -1724,10 +1685,10 @@ def import_orgs_csv(db: Session, raw_bytes: bytes) -> Dict[str, Any]:
         norm = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
         norm["_label"] = f"第 {idx} 行"
         records.append(norm)
-    return _insert_org_records(db, records)
+    return _insert_org_records(db, records, preview)
 
 
-def import_orgs_json(db: Session, raw_bytes: bytes) -> Dict[str, Any]:
+def import_orgs_json(db: Session, raw_bytes: bytes, preview: bool = False) -> Dict[str, Any]:
     """Import organizations from legacy office365-manager config.json or a JSON array."""
     try:
         text = raw_bytes.decode("utf-8-sig")
@@ -1755,16 +1716,30 @@ def import_orgs_json(db: Session, raw_bytes: bytes) -> Dict[str, Any]:
         norm = {str(k).strip().lower(): v for k, v in item.items()}
         norm["_label"] = f"第 {idx} 项"
         records.append(norm)
-    return _insert_org_records(db, records)
+    return _insert_org_records(db, records, preview)
 
 
-def import_orgs_file(db: Session, raw_bytes: bytes, filename: str = "") -> Dict[str, Any]:
+def import_orgs_file(db: Session, raw_bytes: bytes, filename: str = "", preview: bool = False) -> Dict[str, Any]:
     """Auto-detect JSON (legacy config.json / array) vs CSV and import organizations."""
     fn = (filename or "").strip().lower()
     head = raw_bytes.lstrip(b"\xef\xbb\xbf").lstrip()[:1]
     if fn.endswith(".json") or head in (b"{", b"["):
-        return import_orgs_json(db, raw_bytes)
-    return import_orgs_csv(db, raw_bytes)
+        return import_orgs_json(db, raw_bytes, preview)
+    return import_orgs_csv(db, raw_bytes, preview)
+
+
+def export_inventory(db: Session, fmt: str) -> str:
+    fields = ["name", "cloud_env", "client_id", "tenant_id", "notes"]
+    items = [dict(row) for row in db.execute(select(*(getattr(Organization, col) for col in fields))
+                                           .order_by(Organization.name)).mappings()]
+    if fmt == "json":
+        return json.dumps(items, ensure_ascii=False, indent=2)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(fields)
+    for row in items:
+        writer.writerow([sanitize_spreadsheet_cell(row[col] or "") for col in fields])
+    return "\ufeff" + buf.getvalue()
 
 
 def export_orgs_csv(db: Session, include_secrets: bool = False) -> str:
@@ -2035,13 +2010,23 @@ async def get_org_domains(org_id: str, force_refresh: bool = False) -> Dict[str,
     return await get_or_load_async(org_cache, cache_key, 600.0, _load, force_refresh=force_refresh)
 
 
+async def get_subscribed(creds, force_refresh=False):
+    return await get_or_load_async(
+        org_cache, f"{creds.org_id}:subscribed", 300,
+        lambda: graph_client.get_all_pages(creds, "/subscribedSkus"), force_refresh=force_refresh,
+    )
+
+
 async def get_org_skus(org_id: str, force_refresh: bool = False) -> List[Dict[str, Any]]:
     cache_key = f"{org_id}:skus"
 
     async def _load() -> List[Dict[str, Any]]:
         creds, _ = get_org_credentials(org_id)
-        skus_task = graph_client.get_all_pages(creds, "/subscribedSkus")
-        subs_task = graph_client.get_all_pages(creds, "/directory/subscriptions")
+        skus_task = get_subscribed(creds, force_refresh)
+        subs_task = get_or_load_async(
+            org_cache, f"{org_id}:subscriptions", 600,
+            lambda: graph_client.get_all_pages(creds, "/directory/subscriptions"), force_refresh=force_refresh,
+        )
         skus_raw, subs_raw = await asyncio.gather(skus_task, subs_task, return_exceptions=True)
 
         if isinstance(skus_raw, Exception):
@@ -2052,36 +2037,69 @@ async def get_org_skus(org_id: str, force_refresh: bool = False) -> List[Dict[st
             sku_map = get_sku_map(db)
             alert_cfg = get_alert_settings(db)
         enriched = enrich_skus_with_alerts(skus_raw, subs_list, sku_map, alert_cfg)
-        org_cache.set(
-            f"{org_id}:sku_names",
-            {s["sku_id"]: s.get("product_name") or s["sku_id"] for s in enriched if s.get("sku_id")},
-            ttl_seconds=600.0,
-        )
+        if not isinstance(subs_raw, list):
+            for item in enriched:
+                item["renewal_unknown"] = True
         return enriched
 
     return await get_or_load_async(org_cache, cache_key, 300.0, _load, force_refresh=force_refresh)
 
 
 _SUMMARY_COUNTED_ROLES = {"Global Administrator", "Privileged Role Administrator"}
-_SUMMARY_LOOP_SEMS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
-    weakref.WeakKeyDictionary()
-)
 
 
-def _get_summary_semaphore() -> asyncio.Semaphore:
-    loop = asyncio.get_running_loop()
-    sem = _SUMMARY_LOOP_SEMS.get(loop)
-    if sem is None:
-        sem = asyncio.Semaphore(2)
-        _SUMMARY_LOOP_SEMS[loop] = sem
-    return sem
-
-
-async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[str, Any]:
+async def get_tenant_summary(org_id: str, force_refresh: bool = False, *, background=False) -> Dict[str, Any]:
     cache_key = f"{org_id}:summary"
+    retry_key = f"{org_id}:inventory_backoff"
+    if background and not force_refresh and org_cache.get(retry_key):
+        raise GraphAPIError("上次更新未成功，请稍后刷新概况")
+    pending: Dict[str, Any] = {}
 
-    async def _load_inner() -> Dict[str, Any]:
+    def failed(exc):
+        creds = pending.get("creds")
+        if not creds or not isinstance(exc, GraphAPIError):
+            return
+        # Back off repeated automatic reads, but let a manual check recover immediately
+        # when credentials or permissions have been corrected. Graph keeps its own gate.
+        delay = max(60, graph_client.cooldown(creds))
+        with db_session() as db:
+            org = db.get(Organization, org_id)
+            if not org or config_version(org) != creds.config_version:
+                return
+            mark_unavailable(db, org, utcnow() + timedelta(seconds=min(delay, 86400)))
+        org_cache.delete(cache_key)
+        org_cache.set(retry_key, True, ttl_seconds=delay)
+
+    def publish():
+        result = pending["result"]
+        with db_session() as db:
+            warn_days = get_secret_warning_days(db)
+            org = db.get(Organization, org_id)
+            if not org or config_version(org) != pending["version"]:
+                raise ValueError("组织配置已变化，请刷新")
+            org.api_status = "ok"
+            org.api_last_error = None
+            org.api_latency_ms = pending["latency"]
+            org.api_checked_at = utcnow()
+            if result["total_users"] is not None:
+                org.cached_total_users = result["total_users"]
+            org.cached_alerts_count = result["alerts_count"]
+            result["overview"] = save_snapshot(db, org, result)
+            db.flush()
+            result["organization"] = serialize_org(
+                org,
+                secret_warn_days=warn_days,
+                default_domain=result["overview"].get("default_domain"),
+            )
+        org_cache.delete(retry_key)
+        if "activated" in pending:
+            org_cache.set(f"{org_id}:activated_roles", pending["activated"], ttl_seconds=300.0)
+        if result["country_code"]:
+            org_cache.set(f"{org_id}:country_code", result["country_code"], ttl_seconds=3600.0)
+
+    async def _load() -> Dict[str, Any]:
         creds, org_name = get_org_credentials(org_id)
+        pending["creds"] = creds
         start = time.monotonic()
 
         async def _safe(coro, default):
@@ -2104,9 +2122,10 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
                 None,
             ),
             _safe(graph_client.get_all_pages(creds, "/directoryRoles"), None),
+            return_exceptions=True,
         )
-
-        latency_ms = int((time.monotonic() - start) * 1000)
+        if isinstance(licenses, BaseException):
+            raise licenses
 
         if isinstance(roles_raw, list):
             activated_cached = [
@@ -2127,7 +2146,7 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
                     r["display_name"],
                 )
             )
-            org_cache.set(f"{org_id}:activated_roles", activated_cached, ttl_seconds=300.0)
+            pending["activated"] = activated_cached
 
         role_summary: List[Dict[str, Any]] = []
         global_admin_count: Optional[int] = 0
@@ -2142,7 +2161,7 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
                     "id": rid,
                     "display_name": rname,
                     "role_template_id": role.get("roleTemplateId"),
-                    "member_count": 0,
+                    "member_count": None,
                 }
             safe_rid = encode_graph_ref(str(rid), "角色 ID")
             async with sem:
@@ -2195,16 +2214,13 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
                 except (ValueError, TypeError):
                     total_users = None
 
-        country_code = "US"
+        country_code = ""
         tenant_display_name = org_name
         if isinstance(org_info, dict) and org_info.get("value"):
             org_rec = org_info["value"][0]
             raw_cc = org_rec.get("countryLetterCode")
             if raw_cc and isinstance(raw_cc, str) and len(raw_cc.strip()) == 2:
                 country_code = raw_cc.strip().upper()
-                org_cache.set(f"{org_id}:country_code", country_code, ttl_seconds=3600.0)
-            else:
-                country_code = "US"
             tenant_display_name = org_rec.get("displayName") or org_name
 
         verified_domains = [
@@ -2213,28 +2229,24 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
             if d.get("is_verified") and d.get("id")
         ]
 
-        alerts_count = sum(len(l["alerts"]) for l in licenses)
-
         with db_session() as db:
             alert_cfg = get_alert_settings(db)
-            warn_days = alert_cfg.get("secret_expiry_days", 30)
-            org = db.get(Organization, org_id)
-            if org:
-                # Connectivity succeeded (get_org_skus succeeded); decouple api_status from directory role read scope!
-                org.api_status = "ok"
-                org.api_last_error = None
-                org.api_latency_ms = latency_ms
-                org.api_checked_at = utcnow()
-                if roles_unknown and org.perm_status != "partial":
-                    org.perm_status = "partial"
-                if total_users is not None:
-                    org.cached_total_users = total_users
-                org.cached_alerts_count = alerts_count
-                db.flush()
-            org_serialized = serialize_org(org, secret_warn_days=warn_days) if org else None
 
-        return {
-            "organization": org_serialized,
+        incomplete = []
+        if roles_unknown:
+            incomplete.append("角色")
+        if total_users is None:
+            incomplete.append("用户数")
+        if not verified_domains:
+            incomplete.append("域名")
+        if not country_code:
+            incomplete.append("地区")
+        if any(s.get("renewal_unknown") for s in licenses):
+            incomplete.append("续期")
+        alerts_count = sum(len(l["alerts"]) for l in licenses)
+
+        result = {
+            "incomplete": incomplete,
             "tenant_display_name": tenant_display_name,
             "country_code": country_code,
             "total_users": total_users,
@@ -2248,9 +2260,12 @@ async def get_tenant_summary(org_id: str, force_refresh: bool = False) -> Dict[s
             "alerts_count": alerts_count,
             "alert_settings": alert_cfg,
         }
+        pending.update(result=result, version=creds.config_version, latency=int((time.monotonic() - start) * 1000))
+        return result
 
-    async def _load() -> Dict[str, Any]:
-        async with _get_summary_semaphore():
-            return await _load_inner()
-
-    return await get_or_load_async(org_cache, cache_key, 300.0, _load, force_refresh=force_refresh)
+    response = await get_or_load_async(
+        org_cache, cache_key, 300.0, _load, force_refresh=force_refresh, on_store=publish, on_failure=failed
+    )
+    if "organization" not in response:
+        raise ValueError("组织数据已变化，请刷新查看最新概况")
+    return response

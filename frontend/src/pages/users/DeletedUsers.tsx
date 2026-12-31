@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { ChevronLeft, ChevronRight, MoreHorizontal, RefreshCw, RotateCcw, Search, Trash2 } from 'lucide-react'
-import { api } from '../../api/client'
+import { api, uncertainWrite } from '../../api/client'
 import type { DeletedUser } from '../../api/types'
 import { useToast } from '../../components/Toast'
+import { useMedia } from '../../lib/hooks'
 import { markRecycleRemoved, reconcileDeletedUsers, useOrgOptimistic } from '../../lib/optimistic'
 import { invalidate, useQuery } from '../../lib/query'
 import {
@@ -33,41 +34,34 @@ export function DeletedUsers({
   orgName: string
 }) {
   const { showToast } = useToast()
+  const compact = useMedia('(max-width: 940px)')
+  const [results, setResults] = useState<ResultItem[]>([])
+  const [lastAction, setLastAction] = useState<'restore' | 'permanent_delete'>('restore')
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
   const [selection, setSelected] = useState<string[]>([])
   const [processing, setProcessing] = useState(false)
   const [confirmTarget, setConfirmTarget] = useState<{ mode: 'single' | 'batch'; ids: string[] } | null>(null)
-  const [batchReport, setBatchReport] = useState<{
-    title: string
-    action: 'restore' | 'purge'
-    items: ResultItem[]
-    failedIds: string[]
-  } | null>(null)
 
-  const { data: items = [], error, loading, fetching, refetch } = useQuery<DeletedUser[]>(
+  const { data: items = [], error, loading, fetching, refetch, mutate } = useQuery<DeletedUser[]>(
     `recycle:${orgId}`,
     (signal, refresh) => api.listDeletedUsers(orgId, signal, refresh),
-    { staleTime: 30_000, keepPrevious: true },
+    { staleTime: 60_000 },
   )
   const optimistic = useOrgOptimistic(orgId)
 
   useEffect(() => {
-    if (!loading) reconcileDeletedUsers(orgId, items)
+    if (!loading && !error) reconcileDeletedUsers(orgId, items)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, loading, orgId])
 
   useEffect(() => {
-    if (!optimistic.isSyncing) return
-    const delays = [6_000, 16_000, 32_000]
-    const timers = delays.map((ms) =>
-      window.setTimeout(() => {
-        if (!document.hidden) void refetch(true)
-      }, ms),
-    )
-    return () => timers.forEach((t) => window.clearTimeout(t))
-  }, [optimistic.isSyncing, refetch])
+    if (fetching || error) {
+      setSelected([])
+      setConfirmTarget(null)
+    }
+  }, [error, fetching])
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -89,9 +83,7 @@ export function DeletedUsers({
     [filtered, safePage, pageSize],
   )
 
-  const itemById = useMemo(() => new Map(items.map((i) => [i.id, i])), [items])
-
-  const selected = filtered.filter(item => selection.includes(item.id)).map(item => item.id)
+  const selected = error || fetching ? [] : filtered.filter((item) => selection.includes(item.id)).map((item) => item.id)
   const allPageChecked = pagedItems.length > 0 && pagedItems.every((i) => selected.includes(i.id))
   const somePageChecked = pagedItems.some((i) => selected.includes(i.id)) && !allPageChecked
 
@@ -109,117 +101,71 @@ export function DeletedUsers({
     setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
   }
 
-  const handleRestore = async (ids: string[]) => {
-    if (!ids.length) return
+  const perform = async (ids: string[], action: 'restore' | 'permanent_delete') => {
+    if (!ids.length || processing || fetching || error) return
+    const labels = new Map(filtered.map((u) => [u.id, u.user_principal_name]))
+    if (!ids.every((id) => labels.has(id))) {
+      setConfirmTarget(null)
+      showToast('名单已变化，请刷新后重新选择。', 'warning')
+      return
+    }
     setProcessing(true)
+    setLastAction(action)
+    const restore = action === 'restore'
     try {
-      let optimisticApplied = false
+      let completed: string[]
       if (ids.length === 1) {
-        await api.restoreDeletedUser(orgId, ids[0])
-        markRecycleRemoved(orgId, ids, 'restore', filtered.length)
-        optimisticApplied = true
-        showToast('已恢复用户（微软目录同步中，列表已即时更新）', 'success')
-        setSelected((prev) => prev.filter((id) => id !== ids[0]))
+        if (restore) await api.restoreDeletedUser(orgId, ids[0])
+        else await api.permanentDeleteUser(orgId, ids[0])
+        completed = ids
       } else {
-        const res = await api.batchDeletedUsers(orgId, ids, 'restore')
-        const okIds = (res.results || []).filter((r: any) => r.success).map((r: any) => String(r.id))
-        const failedRows = (res.results || []).filter((r: any) => !r.success)
-        if (okIds.length) {
-          markRecycleRemoved(orgId, okIds, 'restore', filtered.length)
-          optimisticApplied = true
-        }
-        if (failedRows.length > 0) {
-          const failedIds = failedRows.map((r: any) => String(r.id))
-          setSelected(failedIds)
-          setBatchReport({
-            title: '批量恢复结果',
-            action: 'restore',
-            failedIds,
-            items: (res.results || []).map((r: any) => {
-              const u = itemById.get(String(r.id))
-              return {
-                id: String(r.id),
-                label: u?.user_principal_name || String(r.id),
-                ok: Boolean(r.success),
-                message: r.message || (r.success ? '已恢复' : '恢复失败'),
-              }
-            }),
-          })
-        } else {
-          setSelected([])
-          showToast(
-            `已恢复全部 ${res.success} 个账号${okIds.length ? '（目录同步中）' : ''}`,
-            'success',
-          )
-        }
+        const res = await api.batchDeletedUsers(orgId, ids, action)
+        const rows = (res.results || []).map((r) => ({
+          id: r.id,
+          label: labels.get(r.id) || r.id,
+          ok: r.success,
+          pending: r.pending,
+          message: r.message,
+        }))
+        completed = rows.filter((r) => r.ok).map((r) => r.id)
+        if (completed.length < ids.length) setResults(rows)
       }
-      if (optimisticApplied) {
-        invalidate(`users:${orgId}`, false, true)
-        invalidate(`summary:${orgId}`, false, true)
-        invalidate(`recycle:${orgId}`, false, true)
+      if (completed.length === ids.length) {
+        showToast((restore ? '已恢复 ' : '已永久清除 ') + ids.length + ' 人', 'success')
+      }
+      if (completed.length) {
+        markRecycleRemoved(orgId, completed, restore ? 'restore' : 'purge', items.length)
+        const confirmed = new Set(completed)
+        mutate((previous) => (previous || []).filter((row) => !confirmed.has(row.id)))
+        if (restore) invalidate('users:' + orgId, false, true)
+        invalidate('summary:' + orgId, false, true)
+        invalidate('recycle:' + orgId, false, true)
+        invalidate('overview:', false, true)
+        invalidate('dashboard:', false, true)
       }
     } catch (err: any) {
-      showToast(err.message || '恢复失败', 'error')
+      if (uncertainWrite(err)) {
+        setResults(
+          ids.map((id) => ({
+            id,
+            label: labels.get(id) || id,
+            ok: false,
+            pending: true,
+            message: err.message,
+          })),
+        )
+      } else {
+        showToast(err.message || '操作失败', 'error')
+      }
     } finally {
       setProcessing(false)
+      setConfirmTarget(null)
+      setSelected([])
     }
   }
 
-  const handlePurge = async () => {
-    if (!confirmTarget) return
-    setProcessing(true)
-    try {
-      let optimisticApplied = false
-      if (confirmTarget.mode === 'single') {
-        await api.permanentDeleteUser(orgId, confirmTarget.ids[0])
-        markRecycleRemoved(orgId, confirmTarget.ids, 'purge', filtered.length)
-        optimisticApplied = true
-        showToast('已永久清除（回收站索引同步中，列表已即时更新）', 'success')
-        setSelected((prev) => prev.filter((id) => id !== confirmTarget.ids[0]))
-      } else {
-        const res = await api.batchDeletedUsers(orgId, confirmTarget.ids, 'permanent_delete')
-        const okIds = (res.results || []).filter((r: any) => r.success).map((r: any) => String(r.id))
-        const failedRows = (res.results || []).filter((r: any) => !r.success)
-        if (okIds.length) {
-          markRecycleRemoved(orgId, okIds, 'purge', filtered.length)
-          optimisticApplied = true
-        }
-        if (failedRows.length > 0) {
-          const failedIds = failedRows.map((r: any) => String(r.id))
-          setSelected(failedIds)
-          setBatchReport({
-            title: '批量永久清除结果',
-            action: 'purge',
-            failedIds,
-            items: (res.results || []).map((r: any) => {
-              const u = itemById.get(String(r.id))
-              return {
-                id: String(r.id),
-                label: u?.user_principal_name || String(r.id),
-                ok: Boolean(r.success),
-                message: r.message || (r.success ? '已永久清除' : '清除失败'),
-              }
-            }),
-          })
-        } else {
-          setSelected([])
-          showToast(
-            `已永久清除全部 ${res.success} 个账号${okIds.length ? '（回收站索引同步中）' : ''}`,
-            'success',
-          )
-        }
-      }
-      setConfirmTarget(null)
-      if (optimisticApplied) {
-        invalidate(`summary:${orgId}`, false, true)
-        invalidate(`recycle:${orgId}`, false, true)
-      }
-    } catch (err: any) {
-      showToast(err.message || '彻底清除失败', 'error')
-    } finally {
-      setProcessing(false)
-    }
-  }
+  const handleRestore = (ids: string[]) => perform(ids, 'restore')
+  const handlePurge = () => confirmTarget && perform(confirmTarget.ids, 'permanent_delete')
 
   return (
     <div className={selected.length > 0 ? 'pb-24' : ''}>
@@ -245,11 +191,13 @@ export function DeletedUsers({
           <div className="relative flex-1 min-w-[180px] max-w-xs">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
             <Input
+              aria-label="筛选已删除用户"
               data-search-input="true"
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value)
                 setPage(1)
+                setConfirmTarget(null)
                 setSelected([])
               }}
               placeholder="筛选已删除用户…"
@@ -292,7 +240,7 @@ export function DeletedUsers({
               {error}
             </Notice>
           </div>
-        ) : loading && items.length === 0 ? (
+        ) : loading || fetching ? (
           <TableSkeleton rows={5} cols={5} />
         ) : filtered.length === 0 ? (
           <EmptyState
@@ -308,140 +256,148 @@ export function DeletedUsers({
           />
         ) : (
           <>
-            {/* Mobile compact 2-line rows */}
-            <div className="sm:hidden divide-y divide-slate-100">
-              {pagedItems.map((u) => (
-                <div
-                  key={u.id}
-                  className={`px-3 py-2 flex items-start gap-2.5 ${selected.includes(u.id) ? 'bg-blue-50/55' : ''}`}
-                >
-                  <div className="pt-1 shrink-0">
-                    <Checkbox
-                      aria-label={u.user_principal_name}
-                      checked={selected.includes(u.id)}
-                      onChange={() => toggleOne(u.id)}
-                    />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-sm font-semibold text-slate-900 truncate">
-                        {u.display_name || '—'}
-                      </span>
-                      {u.days_remaining !== null && (
-                        <Badge tone={u.days_remaining <= 5 ? 'danger' : 'warning'}>剩 {u.days_remaining} 天</Badge>
-                      )}
-                    </div>
-                    <div className="text-[12.5px] font-mono text-slate-500 truncate mt-0.5">
-                      {u.user_principal_name}
-                    </div>
-                    <div className="text-[12.5px] text-slate-400 tabular-nums mt-0.5">
-                      删除于 {formatDateTime(u.deleted_at).slice(5, 16)}
-                    </div>
-                  </div>
-                  <div className="inline-flex items-center gap-0.5 shrink-0">
-                    <Button size="xs" variant="secondary" disabled={processing} onClick={() => handleRestore([u.id])}>
-                      恢复
-                    </Button>
-                    <Menu
-                      trigger={
-                        <IconButton label="更多操作" size="sm">
-                          <MoreHorizontal className="w-4 h-4" />
-                        </IconButton>
-                      }
-                      items={[
-                        {
-                          label: '彻底清除',
-                          icon: <Trash2 className="w-4 h-4" />,
-                          danger: true,
-                          disabled: processing,
-                          onClick: () => setConfirmTarget({ mode: 'single', ids: [u.id] }),
-                        },
-                      ]}
-                    />
-                  </div>
+            {compact ? (
+              <div className="divide-y divide-slate-100">
+                <div className="flex px-3 py-2">
+                  <Checkbox
+                    checked={allPageChecked}
+                    indeterminate={somePageChecked}
+                    onChange={toggleAllOnPage}
+                    label={`全选本页（${pagedItems.length} 人）`}
+                  />
                 </div>
-              ))}
-            </div>
-
-            {/* PC Table */}
-            <div className="hidden sm:block tbl-wrap">
-              <table className="tbl">
-                <thead>
-                  <tr>
-                    <th className="w-9">
+                {pagedItems.map((u) => (
+                  <div
+                    key={u.id}
+                    className={`px-3 py-2 flex items-start gap-2.5 ${selected.includes(u.id) ? 'bg-blue-50/55' : ''}`}
+                  >
+                    <label className="row-check shrink-0">
                       <Checkbox
-                        aria-label="选择本页全部"
-                        checked={allPageChecked}
-                        indeterminate={somePageChecked}
-                        onChange={toggleAllOnPage}
+                        aria-label={u.user_principal_name}
+                        checked={selected.includes(u.id)}
+                        onChange={() => toggleOne(u.id)}
                       />
-                    </th>
-                    <th>用户</th>
-                    <th>删除时间</th>
-                    <th>剩余保留</th>
-                    <th className="w-[1%] whitespace-nowrap text-right">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {pagedItems.map((u) => (
-                    <tr key={u.id} className={selected.includes(u.id) ? 'row-selected' : undefined}>
-                      <td>
-                        <Checkbox
-                          aria-label={u.user_principal_name}
-                          checked={selected.includes(u.id)}
-                          onChange={() => toggleOne(u.id)}
-                        />
-                      </td>
-                      <td>
-                        <div className="text-sm font-semibold text-slate-900">{u.display_name || '—'}</div>
-                        <div className="font-mono text-[12.5px] text-slate-500">{u.user_principal_name}</div>
-                      </td>
-                      <td className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
-                        {formatDateTime(u.deleted_at)}
-                      </td>
-                      <td className="whitespace-nowrap">
-                        {u.days_remaining !== null ? (
-                          <Badge tone={u.days_remaining <= 5 ? 'danger' : 'warning'}>
-                            剩 {u.days_remaining} 天
-                          </Badge>
-                        ) : (
-                          '—'
+                    </label>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-sm font-semibold text-slate-900 truncate">
+                          {u.display_name || '—'}
+                        </span>
+                        {u.days_remaining !== null && (
+                          <Badge tone={u.days_remaining <= 5 ? 'danger' : 'warning'}>剩 {u.days_remaining} 天</Badge>
                         )}
-                      </td>
-                      <td className="w-[1%] text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            disabled={processing}
-                            icon={<RotateCcw className="w-3 h-3" />}
-                            onClick={() => handleRestore([u.id])}
-                          >
-                            恢复
-                          </Button>
-                          <Menu
-                            trigger={
-                              <IconButton label="更多操作" size="sm">
-                                <MoreHorizontal className="w-4 h-4" />
-                              </IconButton>
-                            }
-                            items={[
-                              {
-                                label: '彻底清除',
-                                icon: <Trash2 className="w-4 h-4" />,
-                                danger: true,
-                                disabled: processing,
-                                onClick: () => setConfirmTarget({ mode: 'single', ids: [u.id] }),
-                              },
-                            ]}
-                          />
-                        </div>
-                      </td>
+                      </div>
+                      <div className="text-[12.5px] font-mono text-slate-500 break-all mt-0.5">
+                        {u.user_principal_name}
+                      </div>
+                      <div className="text-[12.5px] text-slate-400 tabular-nums mt-0.5">
+                        删除于 {formatDateTime(u.deleted_at).slice(5, 16)}
+                      </div>
+                    </div>
+                    <div className="inline-flex items-center gap-0.5 shrink-0">
+                      <Button size="xs" variant="secondary" disabled={processing} onClick={() => handleRestore([u.id])}>
+                        恢复
+                      </Button>
+                      <Menu
+                        trigger={
+                          <IconButton label="更多操作" size="sm">
+                            <MoreHorizontal className="w-4 h-4" />
+                          </IconButton>
+                        }
+                        items={[
+                          {
+                            label: '彻底清除',
+                            icon: <Trash2 className="w-4 h-4" />,
+                            danger: true,
+                            disabled: processing,
+                            onClick: () => setConfirmTarget({ mode: 'single', ids: [u.id] }),
+                          },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="tbl-wrap">
+                <table className="tbl">
+                  <thead>
+                    <tr>
+                      <th className="w-9">
+                        <Checkbox
+                          aria-label="选择本页全部"
+                          checked={allPageChecked}
+                          indeterminate={somePageChecked}
+                          onChange={toggleAllOnPage}
+                        />
+                      </th>
+                      <th>用户</th>
+                      <th>删除时间</th>
+                      <th>剩余保留</th>
+                      <th className="w-[1%] whitespace-nowrap text-right">操作</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {pagedItems.map((u) => (
+                      <tr key={u.id} className={selected.includes(u.id) ? 'row-selected' : undefined}>
+                        <td>
+                          <Checkbox
+                            aria-label={u.user_principal_name}
+                            checked={selected.includes(u.id)}
+                            onChange={() => toggleOne(u.id)}
+                          />
+                        </td>
+                        <td>
+                          <div className="text-sm font-semibold text-slate-900">{u.display_name || '—'}</div>
+                          <div className="font-mono text-[12.5px] text-slate-500">{u.user_principal_name}</div>
+                        </td>
+                        <td className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                          {formatDateTime(u.deleted_at)}
+                        </td>
+                        <td className="whitespace-nowrap">
+                          {u.days_remaining !== null ? (
+                            <Badge tone={u.days_remaining <= 5 ? 'danger' : 'warning'}>
+                              剩 {u.days_remaining} 天
+                            </Badge>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td className="w-[1%] text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              disabled={processing}
+                              icon={<RotateCcw className="w-3 h-3" />}
+                              onClick={() => handleRestore([u.id])}
+                            >
+                              恢复
+                            </Button>
+                            <Menu
+                              trigger={
+                                <IconButton label="更多操作" size="sm">
+                                  <MoreHorizontal className="w-4 h-4" />
+                                </IconButton>
+                              }
+                              items={[
+                                {
+                                  label: '彻底清除',
+                                  icon: <Trash2 className="w-4 h-4" />,
+                                  danger: true,
+                                  disabled: processing,
+                                  onClick: () => setConfirmTarget({ mode: 'single', ids: [u.id] }),
+                                },
+                              ]}
+                            />
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
             {filtered.length > 25 && (
               <div className="px-3 py-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
@@ -450,6 +406,7 @@ export function DeletedUsers({
                     第 {safePage}/{totalPages} 页 · 共 {filtered.length} 人
                   </span>
                   <Select
+                    aria-label="每页显示条数"
                     value={String(pageSize)}
                     onChange={(e) => {
                       setPageSize(Number(e.target.value))
@@ -513,7 +470,21 @@ export function DeletedUsers({
         />
       </SelectionBar>
 
+      <ResultDialog
+        open={!!results.length}
+        title="回收站处理结果"
+        items={results}
+        retrying={processing}
+        onClose={() => setResults([])}
+        onRetryFailed={(failedIds) => {
+          setResults([])
+          if (lastAction === 'restore') void handleRestore(failedIds)
+          else setConfirmTarget({ mode: 'batch', ids: failedIds })
+        }}
+      />
+
       <ConfirmDialog
+        disabled={fetching || !!error}
         open={Boolean(confirmTarget)}
         title="彻底清除用户"
         danger
@@ -545,24 +516,6 @@ export function DeletedUsers({
         }
         onCancel={() => setConfirmTarget(null)}
         onConfirm={handlePurge}
-      />
-
-      <ResultDialog
-        open={Boolean(batchReport)}
-        title={batchReport?.title || '批量操作结果'}
-        items={batchReport?.items || []}
-        onClose={() => setBatchReport(null)}
-        onRetryFailed={
-          batchReport?.failedIds.length
-            ? () => {
-                const failedIds = batchReport.failedIds
-                const act = batchReport.action
-                setBatchReport(null)
-                if (act === 'restore') void handleRestore(failedIds)
-                else setConfirmTarget({ mode: 'batch', ids: failedIds })
-              }
-            : undefined
-        }
       />
     </div>
   )

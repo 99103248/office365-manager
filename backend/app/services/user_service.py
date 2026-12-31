@@ -10,9 +10,15 @@ from sqlalchemy import select
 from app.core.security import encode_graph_ref, generate_strong_password, odata_quote, validate_graph_ref
 from app.db.database import db_session
 from app.db.models import Organization
-from app.services.cache import get_or_load_async, invalidate_org_user_cache, org_cache
+from app.services.cache import (
+    get_or_load_async,
+    invalidate_org_cache,
+    invalidate_org_user_cache,
+    org_cache,
+    user_cache,
+)
 from app.services.graph_client import GraphAPIError, GraphCredentials, extract_batch_error_message, graph_client
-from app.services.org_service import get_org_credentials, get_org_domains
+from app.services.org_service import can_org_manage_roles, get_org_credentials, get_org_domains, get_subscribed
 from app.services.sku_service import get_sku_map
 
 _ROLE_CACHE_TTL = 1800.0
@@ -23,6 +29,17 @@ _HIGH_PRIVILEGE_ROLE_NAMES = {
     "privileged role administrator",
     "privileged authentication administrator",
 }
+
+
+class DirectoryConflict(ValueError):
+    """The submitted editor snapshot no longer matches Microsoft Graph."""
+
+
+def _check_baseline(label, expected, current, removing):
+    if (expected is None and removing) or (expected is not None and set(expected) != current):
+        added = len(current - set(expected or []))
+        removed = len(set(expected or []) - current)
+        raise DirectoryConflict(f"{label}已变化（新增 {added}，移除 {removed}）。未覆盖，请刷新后重新核对。")
 
 
 def _safe_mail_nickname(local_part: str, fallback: str = "user") -> str:
@@ -47,6 +64,8 @@ def _is_retryable_license_error(
     newly_created: bool,
     usage_location_just_set: bool,
 ) -> bool:
+    if exc.error_code == "WriteUncertain" or exc.status_code not in (400, 404, 409, 412, 423):
+        return False
     code = (exc.error_code or "").lower()
     msg = (exc.message or "").lower()
     if exc.status_code in (409, 412, 423) or "concurrency" in code or "concurrency" in msg or "try again" in msg:
@@ -141,9 +160,11 @@ async def get_tenant_country_code(creds: GraphCredentials) -> str:
                 normalized = code.strip().upper()
                 org_cache.set(cache_key, normalized, ttl_seconds=3600.0)
                 return normalized
-    except Exception:
+    except GraphAPIError:
+        raise
+    except (AttributeError, IndexError, TypeError):
         pass
-    return "US"
+    raise GraphAPIError("未能核实组织地区，请手动指定使用地区后重试")
 
 
 async def list_directory_roles(org_id: str, force_refresh: bool = False) -> List[Dict[str, Any]]:
@@ -281,31 +302,44 @@ async def _get_role_assignment_map(
     return await get_or_load_async(org_cache, cache_key, 300.0, _load, force_refresh=force_refresh)
 
 
+def _account_state(user: Dict[str, Any]) -> Optional[bool]:
+    enabled = user.get("accountEnabled")
+    return enabled if type(enabled) is bool else None
+
+
+def _read_licenses(user: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    entries = user.get("assignedLicenses")
+    if isinstance(entries, list) and all(isinstance(x, dict) and isinstance(x.get("skuId"), str)
+                                         and x.get("skuId") for x in entries):
+        return entries
+    return None
+
+
 def _format_user_row(
     u: Dict[str, Any],
     user_roles_map: Optional[Dict[str, List[Dict[str, str]]]],
     sku_id_to_name: Dict[str, str],
 ) -> Dict[str, Any]:
     uid = u.get("id") or ""
-    assigned = u.get("assignedLicenses") or []
+    assigned = _read_licenses(u)
     license_labels = [
         {
             "sku_id": lic.get("skuId"),
             "product_name": sku_id_to_name.get(lic.get("skuId") or "", lic.get("skuId") or ""),
         }
-        for lic in assigned
-        if lic.get("skuId")
+        for lic in assigned or []
     ]
     roles = (user_roles_map or {}).get(uid, [])
     return {
         "id": uid,
         "roles_unknown": user_roles_map is None,
+        "licenses_unknown": assigned is None,
         "display_name": u.get("displayName") or "",
         "given_name": u.get("givenName") or "",
         "surname": u.get("surname") or "",
         "user_principal_name": u.get("userPrincipalName") or "",
         "mail": u.get("mail") or "",
-        "account_enabled": bool(u.get("accountEnabled", True)),
+        "account_enabled": _account_state(u),
         "usage_location": u.get("usageLocation") or "",
         "created_at": u.get("createdDateTime"),
         "roles": [{"id": r["id"], "display_name": r["display_name"]} for r in roles],
@@ -333,7 +367,7 @@ async def _get_sku_id_to_product_name(creds: GraphCredentials, force_refresh: bo
     async def _load():
         with db_session() as db:
             sku_map = get_sku_map(db)
-        skus = await graph_client.get_all_pages(creds, "/subscribedSkus", params={"$select": "skuId,skuPartNumber"})
+        skus = await get_subscribed(creds, force_refresh)
         out: Dict[str, str] = {}
         parts: Dict[str, str] = {}
         for s in skus:
@@ -351,6 +385,41 @@ async def _get_sku_id_to_product_name(creds: GraphCredentials, force_refresh: bo
         return {}
 
 
+_USER_LIST_FIELDS = ("id,displayName,givenName,surname,userPrincipalName,mail,accountEnabled,"
+                     "usageLocation,createdDateTime,assignedLicenses")
+
+
+async def _read_by_id(creds: GraphCredentials, user_ids: List[str], fields: str) -> Dict[str, Any]:
+    result = {}
+    for start in range(0, len(user_ids), 15):
+        chunk = user_ids[start:start + 15]
+        values = ",".join(odata_quote(str(uid), "用户 ID") for uid in chunk)
+        response = await graph_client.request(
+            creds, "GET", "/users",
+            params={"$filter": f"id in ({values})", "$select": fields, "$top": len(chunk)},
+        )
+        rows = response.get("value") if isinstance(response, dict) else None
+        if not isinstance(rows, list) or response.get("@odata.nextLink"):
+            raise GraphAPIError("目录结果不完整，请稍后刷新")
+        for row in rows:
+            if not isinstance(row, dict) or row.get("id") not in chunk or row["id"] in result:
+                raise GraphAPIError("目录包含重复或未知记录，请稍后刷新")
+            result[row["id"]] = row
+    return result
+
+
+async def read_changed_users(org_id: str, user_ids: List[str]) -> List[Dict[str, Any]]:
+    """Reconcile display state after *acknowledged* writes. Never authorize a write with these rows."""
+    creds, _ = get_org_credentials(org_id)
+    rows = await _read_by_id(creds, user_ids, _USER_LIST_FIELDS)
+    results = []
+    for row in rows.values():
+        if _account_state(row) is None or not row.get("userPrincipalName") or _read_licenses(row) is None:
+            raise GraphAPIError("账号状态或许可不完整，请稍后刷新")
+        results.append(_format_user_row(row, None, {}))
+    return results
+
+
 async def list_users(
     org_id: str,
     search: str = "",
@@ -360,6 +429,8 @@ async def list_users(
     page: int = 1,
     page_size: int = 50,
     force_refresh: bool = False,
+    expanded: bool = True,
+    page_cache=None,
 ) -> Dict[str, Any]:
     page = max(1, page)
     page_size = max(10, min(page_size, 200))
@@ -369,22 +440,20 @@ async def list_users(
     if domain_clean and not re.fullmatch(r"[a-z0-9.-]+", domain_clean):
         domain_clean = ""
 
+    pages = page_cache if page_cache is not None else user_cache
     page_cache_key = (
-        f"{org_id}:users_page:{search_clean.lower()}:{role_clean}:{domain_clean}:{account_enabled}:{page}:{page_size}"
+        f"{org_id}:users_page:{expanded}:{search_clean.lower()}:{role_clean}:{domain_clean}:{account_enabled}:{page}:{page_size}"
     )
-    cursor_key = f"{org_id}:users_cursor:{search_clean.lower()}:{domain_clean}:{account_enabled}:{page_size}"
+    cursor_key = f"{org_id}:users_cursor:{expanded}:{search_clean.lower()}:{domain_clean}:{account_enabled}:{page_size}"
     updated_cursor: Dict[str, Any] = {}
 
     def store_cursor() -> None:
         if updated_cursor:
-            org_cache.set(cursor_key, updated_cursor, ttl_seconds=60.0)
+            pages.set(cursor_key, updated_cursor, ttl_seconds=60.0)
 
     async def _load() -> Dict[str, Any]:
         creds, _ = get_org_credentials(org_id)
-        select_fields = (
-            "id,displayName,givenName,surname,userPrincipalName,mail,"
-            "accountEnabled,usageLocation,createdDateTime,assignedLicenses"
-        )
+        select_fields = _USER_LIST_FIELDS
 
         async def _safe(coro, default):
             try:
@@ -478,7 +547,7 @@ async def list_users(
             for u in fetched:
                 if not u:
                     continue
-                if account_enabled is not None and bool(u.get("accountEnabled", True)) != account_enabled:
+                if account_enabled is not None and _account_state(u) != account_enabled:
                     continue
                 if domain_clean and not (u.get("userPrincipalName") or "").lower().endswith(f"@{domain_clean}"):
                     continue
@@ -529,7 +598,8 @@ async def list_users(
         if filters:
             params["$filter"] = " and ".join(filters)
 
-        cursor_state = None if force_refresh else org_cache.get(cursor_key)
+        # Walk nextLink to reach the requested page using cached cursors to avoid re-crawling from page 1
+        cursor_state = None if force_refresh else pages.get(cursor_key)
         if not isinstance(cursor_state, dict):
             cursor_state = {"links": {}, "total": None}
         cursor_state = dict(cursor_state)
@@ -589,7 +659,8 @@ async def list_users(
         raw_items = current_data.get("value", []) if isinstance(current_data, dict) else []
 
         if (
-            start_page == 1
+            expanded
+            and start_page == 1
             and not links
             and not raw_items
             and search_clean
@@ -654,7 +725,7 @@ async def list_users(
                         if approx_total <= 1000:
                             all_users_key = f"{org_id}:all_users_scan"
                             all_users = await get_or_load_async(
-                                org_cache,
+                                pages,
                                 all_users_key,
                                 60.0,
                                 lambda: graph_client.get_all_pages(
@@ -666,7 +737,7 @@ async def list_users(
                             matched = [
                                 u
                                 for u in all_users
-                                if (account_enabled is None or bool(u.get("accountEnabled", True)) == account_enabled)
+                                if (account_enabled is None or _account_state(u) == account_enabled)
                                 and (
                                     not domain_clean
                                     or (u.get("userPrincipalName") or "").lower().endswith(f"@{domain_clean}")
@@ -710,7 +781,7 @@ async def list_users(
         }
 
     return await get_or_load_async(
-        org_cache, page_cache_key, 25.0, _load, force_refresh=force_refresh, on_store=store_cursor
+        pages, page_cache_key, 25.0, _load, force_refresh=force_refresh, on_store=store_cursor
     )
 
 
@@ -800,31 +871,33 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
                 }
             )
 
-    inh = inherited_only(user)
     licenses = []
-    for lic in user.get("assignedLicenses") or []:
+    assigned = _read_licenses(user)
+    for lic in assigned or []:
         sid = lic.get("skuId")
         if not sid:
             continue
+        source = _license_source(user, sid)
         licenses.append(
             {
                 "sku_id": sid,
                 "sku_part_number": parts_map.get(sid) or sid,
                 "product_name": names.get(sid, sid),
-                "inherited": sid in inh,
+                "inherited": source == "group",
+                "source_unknown": source == "unknown",
             }
         )
 
     return {
         "roles_unknown": roles_unknown,
-        "licenses_unknown": not isinstance(user.get("assignedLicenses"), list),
+        "licenses_unknown": assigned is None,
         "id": user.get("id"),
         "display_name": user.get("displayName") or "",
         "given_name": user.get("givenName") or "",
         "surname": user.get("surname") or "",
         "user_principal_name": user.get("userPrincipalName") or "",
         "mail": user.get("mail") or "",
-        "account_enabled": bool(user.get("accountEnabled", True)),
+        "account_enabled": _account_state(user),
         "usage_location": user.get("usageLocation") or "",
         "user_type": user.get("userType") or "Member",
         "created_at": user.get("createdDateTime"),
@@ -854,10 +927,12 @@ async def assign_roles_with_retry(
                 break
             except GraphAPIError as exc:
                 last_err = exc.message
-                if exc.status_code in (401, 403):
-                    break
+                if exc.error_code == "WriteUncertain" or (exc.status_code or 0) >= 500:
+                    raise GraphAPIError("角色分配结果待核实，请先刷新目录", error_code="WriteUncertain") from exc
                 if exc.status_code == 400 and "already exists" in exc.message.lower():
                     assigned = True
+                    break
+                if exc.status_code not in (404, 409, 412, 423):
                     break
                 if i < attempts - 1:
                     await asyncio.sleep(2.5)
@@ -921,8 +996,13 @@ async def create_user(
         payload["surname"] = surname.strip()
 
     created = await graph_client.request(creds, "POST", "/users", json_body=payload)
-    new_user_id = created.get("id")
+    new_user_id = created.get("id") if isinstance(created, dict) else None
+    if not new_user_id:
+        invalidate_org_user_cache(org_id)
+        raise GraphAPIError("账号创建结果待核实，请先查询账号，勿重复创建", error_code="WriteUncertain")
     warnings: List[str] = []
+    license_status = "skipped"
+    role_status = "skipped"
 
     if new_user_id and sku_ids:
         clean_skus = [sid for sid in sku_ids if sid]
@@ -935,13 +1015,22 @@ async def create_user(
                     newly_created=True,
                 )
             except GraphAPIError as exc:
-                warnings.append(f"许可证分配失败: {exc.message}")
+                pending = exc.error_code == "WriteUncertain" or (exc.status_code or 0) >= 500
+                license_status = "pending" if pending else "failed"
+                warnings.append("许可分配结果待核实" if pending else f"许可未分配。{exc.message}")
+            else:
+                license_status = "success"
 
     if new_user_id and role_definition_ids:
         clean_roles = [r for r in role_definition_ids if r]
         if clean_roles:
-            role_errs = await assign_roles_with_retry(creds, str(new_user_id), clean_roles, attempts=4)
-            warnings.extend(role_errs)
+            try:
+                role_errs = await assign_roles_with_retry(creds, str(new_user_id), clean_roles, attempts=4)
+                warnings.extend(role_errs)
+                role_status = "failed" if role_errs else "success"
+            except GraphAPIError as exc:
+                role_status = "pending"
+                warnings.append(exc.message)
 
     invalidate_org_user_cache(org_id, include_roles=bool(role_definition_ids))
     return {
@@ -951,6 +1040,10 @@ async def create_user(
         "password": initial_password,
         "usage_location": loc,
         "warnings": warnings,
+        "license_status": license_status,
+        "role_status": role_status,
+        "status": ("pending" if "pending" in (license_status, role_status)
+                   else "partial" if warnings else "success"),
     }
 
 
@@ -978,6 +1071,7 @@ async def update_user(
     force_change_password: bool = False,
     revoke_sessions: bool = False,
     allow_privileged: bool = False,
+    original: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     creds, _ = get_org_credentials(org_id)
     clean_uid = validate_graph_ref(user_id, "用户 ID")
@@ -1005,8 +1099,23 @@ async def update_user(
 
     if not patch and not revoke_sessions:
         return {"updated": False}
+
+    if original is not None and patch:
+        fields = [k for k in patch if k != "passwordProfile"]
+        if fields:
+            current = await graph_client.request(
+                creds, "GET", f"/users/{safe_uid}", params={"$select": ",".join(fields)}
+            )
+            for key in fields:
+                if key == "accountEnabled":
+                    if _account_state(current) is None or _account_state(current) is not _account_state(original):
+                        raise DirectoryConflict("账号状态已变化或未核实，请刷新后核对。")
+                elif key not in original or key not in current or (current[key] or "") != (original[key] or ""):
+                    raise DirectoryConflict("用户信息已变化，请刷新后核对。已保留其他管理员的更改。")
+
     if patch:
         await graph_client.request(creds, "PATCH", f"/users/{safe_uid}", json_body=patch)
+
     sessions_revoked = False
     revoke_warning: Optional[str] = None
     if revoke_sessions:
@@ -1017,6 +1126,7 @@ async def update_user(
             if not patch:
                 raise
             revoke_warning = exc.message
+
     invalidate_org_user_cache(org_id)
     result: Dict[str, Any] = {"updated": True, "fields": list(patch.keys()), "sessions_revoked": sessions_revoked}
     if revoke_warning:
@@ -1031,6 +1141,53 @@ def inherited_only(user: Dict[str, Any]) -> Set[str]:
     }
 
 
+def _license_source(user, sku_id):
+    states = user.get("licenseAssignmentStates")
+    if not isinstance(states, list):
+        return "unknown"
+    by_group = False
+    for state in states:
+        if not isinstance(state, dict) or state.get("skuId") != sku_id:
+            continue
+        if "assignedByGroup" in state and state["assignedByGroup"] is None:
+            return "direct"
+        if state.get("assignedByGroup"):
+            by_group = True
+    return "group" if by_group else "unknown"
+
+
+def validate_removal(user, sku_ids):
+    if not sku_ids:
+        return
+    if not isinstance(user, dict) or _read_licenses(user) is None:
+        raise GraphAPIError("许可来源未核实，已停止回收")
+    current = {lic["skuId"] for lic in user["assignedLicenses"]}
+    for sid in sku_ids:
+        source = _license_source(user, sid)
+        if source == "group":
+            raise GraphAPIError("组继承的许可请在所属组内调整")
+        if source != "direct" or sid not in current:
+            raise GraphAPIError("未核实到直接分配的许可，已停止回收")
+
+
+async def removal_exclusions(creds, user_ids, sku_ids):
+    """Read live assignment origins in small groups. Never reuse display snapshots."""
+    fields = "id,assignedLicenses,licenseAssignmentStates"
+    rows = await _read_by_id(creds, [uid for uid in user_ids if "@" not in uid], fields)
+    errors = {}
+    for idx, uid in enumerate(user_ids):
+        try:
+            row = rows.get(uid)
+            if "@" in uid:
+                row = await graph_client.request(
+                    creds, "GET", f"/users/{encode_graph_ref(uid, '用户标识')}", params={"$select": fields}
+                )
+            validate_removal(row, sku_ids)
+        except GraphAPIError as exc:
+            errors[idx] = {"id": uid, "success": False, "message": exc.message}
+    return errors
+
+
 async def update_user_licenses(
     org_id: str,
     user_id: str,
@@ -1038,28 +1195,33 @@ async def update_user_licenses(
     add_sku_ids: Optional[List[str]] = None,
     remove_sku_ids: Optional[List[str]] = None,
     ensure_usage_location: Optional[str] = None,
+    original_sku_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     creds, _ = get_org_credentials(org_id)
     safe_uid = encode_graph_ref(user_id, "用户 ID")
-    if target_sku_ids is not None:
+    user = None
+    current_ids: Set[str] = set()
+    if target_sku_ids is not None or original_sku_ids is not None or remove_sku_ids:
         user = await graph_client.request(
             creds,
             "GET",
             f"/users/{safe_uid}",
-            params={"$select": "assignedLicenses,licenseAssignmentStates"},
+            params={"$select": "assignedLicenses,licenseAssignmentStates,usageLocation"},
         )
-        current_lics = user.get("assignedLicenses")
+        current_lics = _read_licenses(user)
         if not isinstance(current_lics, list):
             raise ValueError("无法读取现有许可，已停止保存")
-        if inherited_only(user) - set(target_sku_ids):
-            raise ValueError("组继承的许可请在所属组内调整")
-        current_ids = {l.get("skuId") for l in current_lics if l.get("skuId")}
+        current_ids = {lic.get("skuId") for lic in current_lics if lic.get("skuId")}
+    if target_sku_ids is not None:
         target_ids = {s for s in target_sku_ids if s}
-        to_add = list(target_ids - current_ids)
-        to_remove = list(current_ids - target_ids)
+        to_add = sorted(target_ids - current_ids)
+        to_remove = sorted(current_ids - target_ids)
     else:
         to_add = [s for s in (add_sku_ids or []) if s]
         to_remove = [s for s in (remove_sku_ids or []) if s]
+    if user is not None:
+        _check_baseline("许可", original_sku_ids, current_ids, target_sku_ids is not None and to_remove)
+        validate_removal(user, to_remove)
 
     if set(to_add) & set(to_remove):
         raise ValueError("同一许可不能同时分配和回收")
@@ -1068,7 +1230,11 @@ async def update_user_licenses(
 
     loc_patched = False
     if to_add:
-        user_info = await graph_client.request(creds, "GET", f"/users/{safe_uid}", params={"$select": "usageLocation"})
+        user_info = (
+            user
+            if user is not None and isinstance(user, dict) and "usageLocation" in user
+            else await graph_client.request(creds, "GET", f"/users/{safe_uid}", params={"$select": "usageLocation"})
+        )
         if isinstance(user_info, dict) and not user_info.get("usageLocation"):
             loc = (ensure_usage_location or "").strip().upper() or await get_tenant_country_code(creds)
             await graph_client.request(creds, "PATCH", f"/users/{safe_uid}", json_body={"usageLocation": loc})
@@ -1085,8 +1251,18 @@ async def update_user_licenses(
     return {"added": to_add, "removed": to_remove}
 
 
-async def update_user_roles(org_id: str, user_id: str, target_role_ids: List[str]) -> Dict[str, Any]:
+async def update_user_roles(
+    org_id: str,
+    user_id: str,
+    target_role_ids: List[str],
+    original_role_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     creds, _ = get_org_credentials(org_id)
+    if not can_org_manage_roles(org_id, creds):
+        raise GraphAPIError(
+            "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
+            status_code=403,
+        )
     clean_uid = validate_graph_ref(user_id, "用户 ID")
     safe_uid_lit = odata_quote(clean_uid, "用户 ID")
     current = await graph_client.get_all_pages(
@@ -1098,36 +1274,41 @@ async def update_user_roles(org_id: str, user_id: str, target_role_ids: List[str
     for a in current:
         rid = a.get("roleDefinitionId")
         aid = a.get("id")
-        if rid and aid:
-            current_map[rid] = aid
+        if not rid or not aid or rid in current_map or a.get("directoryScopeId", "/") != "/":
+            raise DirectoryConflict("角色包含非全局范围或不完整的分配，请在目录中单独核实")
+        current_map[rid] = aid
 
     target_set = {validate_graph_ref(r, "角色 ID") for r in target_role_ids if r}
     current_set = set(current_map.keys())
-    to_add = list(target_set - current_set)
-    to_remove = list(current_set - target_set)
-
+    to_add = sorted(target_set - current_set)
+    to_remove = sorted(current_set - target_set)
+    _check_baseline("角色", original_role_ids, current_set, to_remove)
     try:
-        try:
-            for rid in to_remove:
-                safe_aid = encode_graph_ref(str(current_map[rid]), "角色分配 ID")
-                await graph_client.request(creds, "DELETE", f"/roleManagement/directory/roleAssignments/{safe_aid}")
-        except GraphAPIError as exc:
-            if exc.status_code == 403:
-                raise GraphAPIError(
-                    "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
-                    status_code=403,
-                    error_code=exc.error_code,
-                ) from exc
-            raise
         errs = await assign_roles_with_retry(creds, clean_uid, to_add, attempts=3)
         if errs:
-            joined = "; ".join(errs)
+            joined = "。".join(errs)
             if "authorization_requestdenied" in joined.lower() or "insufficient privileges" in joined.lower():
                 raise GraphAPIError(
-                    "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
+                    "旧角色已保留。当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
                     status_code=403,
                 )
-            raise GraphAPIError(joined, status_code=400)
+            raise GraphAPIError("旧角色已保留。" + joined, status_code=400)
+        for rid in to_remove:
+            try:
+                safe_aid = encode_graph_ref(str(current_map[rid]), "角色分配 ID")
+                await graph_client.request(creds, "DELETE", f"/roleManagement/directory/roleAssignments/{safe_aid}")
+            except GraphAPIError as exc:
+                if exc.status_code == 403:
+                    raise GraphAPIError(
+                        "角色变更未全部完成，请刷新核实。当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
+                        status_code=403,
+                        error_code=exc.error_code,
+                    ) from exc
+                raise GraphAPIError(
+                    "角色变更未全部完成，请刷新核实。" + exc.message,
+                    status_code=exc.status_code,
+                    error_code=exc.error_code,
+                ) from exc
         return {"added": to_add, "removed": to_remove}
     finally:
         invalidate_org_user_cache(org_id, include_roles=True)
@@ -1349,6 +1530,8 @@ async def batch_deleted_users_action(
     if not clean_ids:
         return {"total": 0, "success": 0, "fail": 0, "results": []}
 
+    if len(set(uid.lower().strip() for uid in clean_ids)) != len(clean_ids):
+        raise ValueError("请勿重复选择同一账号")
     encoded_ids = [encode_graph_ref(uid, "已删除用户 ID") for uid in clean_ids]
     creds, _ = get_org_credentials(org_id)
     specs = [
@@ -1368,9 +1551,11 @@ async def batch_deleted_users_action(
         if 200 <= status_code < 300:
             results.append({"id": uid, "success": True, "message": "操作成功"})
         else:
-            results.append({"id": uid, "success": False, "message": extract_batch_error_message(status_code, body)})
+            results.append({"id": uid, "success": False, "pending": status_code >= 500,
+                            "message": extract_batch_error_message(status_code, body)})
 
     ok = sum(1 for r in results if r["success"])
     fail = len(results) - ok
     invalidate_org_user_cache(org_id)
-    return {"total": len(results), "success": ok, "fail": fail, "results": results}
+    return {"total": len(results), "success": ok, "fail": fail,
+            "pending": sum(1 for r in results if r.get("pending")), "results": results}

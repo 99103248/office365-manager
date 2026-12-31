@@ -28,8 +28,10 @@ import type {
   TestCredentialsResult,
 } from '../api/types'
 import { useAuth } from '../context/AuthContext'
+import { useUnsaved } from '../context/LeaveGuard'
 import { useOrg } from '../context/OrgContext'
-import { getQueryData, invalidate, prefetchQuery, setQueryData } from '../lib/query'
+import { markSummaryFailure } from '../lib/inventory'
+import { getQueryData, invalidate, prefetchQuery, setQueryData, useQuery } from '../lib/query'
 import {
   Badge,
   Button,
@@ -49,6 +51,7 @@ import {
 import {
   classifyLicenseAlerts,
   formatDateOnly,
+  formatDateTime,
   formatSeatSummary,
   isFreeOrViralSku,
   isUpcomingRenewalAlert,
@@ -89,6 +92,24 @@ const EMPTY_FORM: OrgFormState = {
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i
 
+function initialOrgForm(editingOrg: Organization | null): OrgFormState {
+  if (!editingOrg) return EMPTY_FORM
+  return {
+    name: editingOrg.name,
+    cloud_env: editingOrg.cloud_env,
+    tenant_id: editingOrg.tenant_id,
+    client_id: editingOrg.client_id,
+    auth_type: editingOrg.auth_type === 'certificate' ? 'certificate' : 'secret',
+    client_secret: '',
+    cert_pem: '',
+    cert_private_key: '',
+    cert_thumbprint: editingOrg.cert_thumbprint || '',
+    cert_preset: '2099',
+    secret_expires_at: editingOrg.secret_expires_at ? editingOrg.secret_expires_at.slice(0, 10) : '',
+    notes: editingOrg.notes || '',
+  }
+}
+
 export function OrgFormModal({
   open,
   editingOrg,
@@ -115,30 +136,32 @@ export function OrgFormModal({
   const [credResult, setCredResult] = useState<TestCredentialsResult | null>(null)
   const [showSecret, setShowSecret] = useState(false)
   const [confirmSameTenant, setConfirmSameTenant] = useState(false)
+  const [changing, setChanging] = useState(false)
+  const impact = useQuery(changing && editingOrg ? 'impact:' + editingOrg.id : null,
+    signal => api.impact(editingOrg!.id, signal), { staleTime: 0 })
+  const counts = impact.data
+  const baseline = useMemo(() => initialOrgForm(editingOrg), [editingOrg])
+  const newIdentity = !!editingOrg && (
+    editingOrg.cloud_env !== form.cloud_env ||
+    editingOrg.tenant_id !== form.tenant_id.trim() ||
+    editingOrg.client_id !== form.client_id.trim()
+  )
+  const credChanged = !!editingOrg && (
+    baseline.auth_type !== form.auth_type ||
+    !!form.client_secret.trim() ||
+    !!form.cert_pem.trim() ||
+    !!form.cert_private_key.trim()
+  )
+  const dirty = (Object.keys(EMPTY_FORM) as (keyof OrgFormState)[]).some(k => form[k] !== baseline[k])
+  const close = useUnsaved(open && dirty, onClose)
 
   useEffect(() => {
     if (!open) return
-    if (editingOrg) {
-      setForm({
-        name: editingOrg.name,
-        cloud_env: editingOrg.cloud_env,
-        tenant_id: editingOrg.tenant_id,
-        client_id: editingOrg.client_id,
-        auth_type: editingOrg.auth_type === 'certificate' ? 'certificate' : 'secret',
-        client_secret: '',
-        cert_pem: '',
-        cert_private_key: '',
-        cert_thumbprint: editingOrg.cert_thumbprint || '',
-        cert_preset: '2099',
-        secret_expires_at: editingOrg.secret_expires_at ? editingOrg.secret_expires_at.slice(0, 10) : '',
-        notes: editingOrg.notes || '',
-      })
-    } else {
-      setForm(EMPTY_FORM)
-      setTestAfter(true)
-    }
+    setForm(initialOrgForm(editingOrg))
+    if (!editingOrg) setTestAfter(true)
     setFormErrors({})
     setCredResult(null)
+    setChanging(false)
     setShowSecret(false)
     setShowManualPem(false)
     setConfirmSameTenant(false)
@@ -267,6 +290,15 @@ export function OrgFormModal({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
     if (saving || credTesting || certGenerating || !validateForm(false)) return
+    if (newIdentity || credChanged) {
+      setChanging(true)
+      return
+    }
+    await save()
+  }
+
+  const save = async () => {
+    if (saving) return
     setSaving(true)
     try {
       const allowDupTenant = sameTenantOrgs.length > 0 && confirmSameTenant
@@ -315,6 +347,7 @@ export function OrgFormModal({
         showToast('已添加组织', 'success')
       }
       onClose()
+      invalidate('overview:', true)
       invalidate('dashboard:')
       await refreshOrgs()
       if (onSaved) {
@@ -338,17 +371,18 @@ export function OrgFormModal({
       showToast(err.message || '保存失败', 'error')
     } finally {
       setSaving(false)
+      setChanging(false)
     }
   }
 
-  return (
+  return <>
     <Modal
       open={open}
       title={editingOrg ? '编辑组织' : '新增组织'}
       subtitle="密钥与证书私钥均采用本地对称加密存储，保存后不再回显。"
       busy={saving || credTesting || certGenerating}
       closeOnBackdrop={false}
-      onClose={onClose}
+      onClose={close}
       size="md"
       footer={
         <div className="w-full flex flex-wrap items-center justify-between gap-2">
@@ -365,7 +399,7 @@ export function OrgFormModal({
           <div className="flex items-center gap-2">
             <Button
               variant="secondary"
-              onClick={onClose}
+              onClick={close}
               disabled={saving || credTesting || certGenerating}
             >
               取消
@@ -707,14 +741,25 @@ export function OrgFormModal({
                 </li>
               </ul>
               <p className="text-slate-500">
-                3. 若使用 <strong>X.509 证书认证</strong>：点击上方「一键生成证书」并「下载公钥 (.cer)」，在 Entra 应用注册的「证书和密码 → 证书」中上传该 <code className="font-mono">.cer</code> 文件即可，全程无需创建客户端密钥。仅当您需要在面板内任免管理员角色时，才需额外授予 <code className="font-mono">RoleManagement.ReadWrite.Directory</code>。
+                3. 若使用 <strong>X.509 证书认证</strong>：点击上方「一键生成证书」并「下载公钥 (.cer)」，在 Entra 应用注册的「证书和密码 → 证书」中上传该 <code className="font-mono">.cer</code> 文件即可，全程无需创建客户端密钥。仅当您需要在面板内任免管理员角色时，才需额外授予 <code className="font-mono">RoleManagement.ReadWrite.Directory</code>。中国版租户请选择「世纪互联」。
               </p>
             </div>
           </CollapsibleSection>
         </fieldset>
       </form>
     </Modal>
-  )
+    <ConfirmDialog open={open && changing} title={newIdentity ? '确认更换租户或应用' : '确认更新应用凭证'}
+      message={<><strong className="break-all">{editingOrg?.name}</strong> 将使用新凭证，旧概况会失效。
+        {newIdentity && <div className="break-all mt-2">目标租户 {form.tenant_id}<br />应用 {form.client_id}</div>}</>}
+      extra={!counts ? <p role="status">{impact.error || '正在核对关联数据…'}</p> : <Notice tone="warning">
+        关联入口 {counts.campaigns} 个 · 未结束任务 {counts.tasks} 个 · 待核实注册 {counts.pending} 条
+        {newIdentity && !!counts.campaigns && <div>关联入口将暂停。请核实域名、许可后重新开放。</div>}
+        {!!(counts.tasks || (newIdentity && counts.pending)) && <div>请先处理未完成的任务或注册。</div>}
+      </Notice>}
+      danger={newIdentity} requireText={newIdentity ? editingOrg?.name : undefined} confirmText="确认更换"
+      disabled={impact.fetching || !!impact.error || !counts || !!counts.tasks || (newIdentity && !!counts.pending)}
+      loading={saving} onConfirm={save} onCancel={() => setChanging(false)} />
+  </>
 }
 
 export function OrgImportModal({
@@ -733,7 +778,7 @@ export function OrgImportModal({
   const [dragging, setDragging] = useState(false)
   const [importFile, setImportFile] = useState<File | null>(null)
   const [importing, setImporting] = useState(false)
-  const [importResult, setImportResult] = useState<{ added: number; errors: string[] } | null>(null)
+  const [importResult, setImportResult] = useState<{ added: number; errors: string[]; names?: string[] } | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -760,9 +805,12 @@ export function OrgImportModal({
     setImporting(true)
     setImportResult(null)
     try {
-      const res = await api.importOrgs(file)
+      const preview = !importResult
+      const res = await api.importOrgs(file, preview)
       setImportResult(res)
+      if (preview) return
       setImportFile(null)
+      invalidate('overview:', true)
       invalidate('dashboard:')
       await refreshOrgs()
       if (res.added > 0) {
@@ -783,7 +831,7 @@ export function OrgImportModal({
     <Modal
       open={open}
       title="导入组织配置"
-      subtitle="支持 CSV、旧版 config.json 与批量初始化脚本 JSON 数组，重复名称、API 配置或同租户将自动跳过。"
+      subtitle="先预览再导入。支持 CSV、旧版 config.json 与批量初始化脚本 JSON 数组，重复配置将自动跳过。"
       onClose={() => {
         setImportFile(null)
         onClose()
@@ -817,10 +865,10 @@ export function OrgImportModal({
             <Button
               variant="primary"
               loading={importing}
-              disabled={!importFile}
+              disabled={!importFile || importResult?.added === 0}
               onClick={() => importFile && processImportFile(importFile)}
             >
-              确认导入
+              {importFile && importResult ? '确认导入 ' + importResult.added + ' 个' : '预览导入'}
             </Button>
           </div>
         </div>
@@ -858,7 +906,7 @@ export function OrgImportModal({
         >
           <Upload className="w-6 h-6 text-slate-400 mx-auto mb-2" />
           <div className="text-sm font-medium text-slate-800">
-            {importing ? '正在导入…' : importFile?.name || '选择文件或拖到这里'}
+            {importing ? '正在处理…' : importFile?.name || '选择文件或拖到这里'}
           </div>
           <div className="text-xs text-slate-500 mt-1">
             {importFile ? '点击可重新选择' : 'CSV 或 JSON，最大 10 MB'}
@@ -868,9 +916,12 @@ export function OrgImportModal({
         {importResult && (
           <div className="space-y-2.5">
             <Notice tone={importResult.errors.length ? 'warning' : 'success'}>
-              成功导入 {importResult.added} 个组织
+              {importFile ? '预计新增' : '已导入'} {importResult.added} 个组织
               {importResult.errors.length ? `，${importResult.errors.length} 条异常` : ''}
             </Notice>
+            {importFile && !!importResult.names?.length && <div className="text-sm max-h-32 overflow-y-auto break-all">
+              {importResult.names.join('、')}
+            </div>}
             {importResult.errors.length > 0 && (
               <div className="max-h-44 overflow-y-auto border border-amber-200 rounded-xl p-3 bg-amber-50/40 text-xs text-amber-900 space-y-1 scrollbar-thin">
                 {importResult.errors.map((m, i) => (
@@ -909,6 +960,7 @@ export function OrgSummaryModal({
 
   const [loading, setLoading] = useState(false)
   const [data, setData] = useState<TenantSummary | null>(null)
+  const [outdated, setOutdated] = useState(false)
   const seqRef = useRef(0)
 
   const load = async (target: Organization, forceRefresh = false) => {
@@ -916,6 +968,7 @@ export function OrgSummaryModal({
     setLoading(true)
     const cacheKey = `summary:${target.id}`
     if (!forceRefresh) {
+      setOutdated(false)
       setData(initialData ?? getQueryData<TenantSummary>(cacheKey) ?? null)
     }
     try {
@@ -924,20 +977,22 @@ export function OrgSummaryModal({
         : await prefetchQuery(cacheKey, () => api.getOrgSummary(target.id), 120_000)
       if (!res) throw new Error('概况读取失败，请检查组织连接后重试。')
       if (seq !== seqRef.current) return
+      setOutdated(false)
       setData(res)
-      if (res.organization) mergeOrgStatus(res.organization)
+      if (res.organization) mergeOrgStatus({ ...res.organization, default_domain: res.overview.default_domain })
+      onRefreshed?.(target, res)
       if (forceRefresh) {
         setQueryData(cacheKey, res)
         showToast('已刷新', 'success')
-        onRefreshed?.(target, res)
         void refreshOrgs()
       }
     } catch (err: any) {
       if (seq === seqRef.current) {
         showToast(err.message || '获取概况失败', 'error')
-        if (!forceRefresh && !initialData && !getQueryData<TenantSummary>(cacheKey)) {
-          onClose()
-        }
+        const canKeep = forceRefresh ? !!data : !!(initialData ?? getQueryData<TenantSummary>(cacheKey))
+        setOutdated(true)
+        markSummaryFailure(target.id)
+        if (!canKeep) onClose()
       }
     } finally {
       if (seq === seqRef.current) setLoading(false)
@@ -957,7 +1012,7 @@ export function OrgSummaryModal({
     <Modal
       open={open}
       title={org ? org.name : '租户概况'}
-      subtitle={data ? `${data.tenant_display_name} · ${data.country_code}` : org?.cloud_env_label}
+      subtitle={data ? [data.tenant_display_name, data.country_code].filter(Boolean).join(' · ') : org?.cloud_env_label}
       onClose={() => {
         ++seqRef.current
         onClose()
@@ -1023,6 +1078,8 @@ export function OrgSummaryModal({
           <DetailSkeleton />
         ) : data ? (
           <div className="space-y-3.5">
+            {outdated && <Notice tone="warning">更新失败，以下为 {formatDateTime(data.overview.checked_at)} 的概况。</Notice>}
+            {!!data.incomplete.length && <Notice tone="warning">{data.incomplete.join('、')}未核实。可检测权限或稍后刷新。</Notice>}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div className="bg-slate-50 rounded-xl p-3 border border-slate-200">
                 <div className="text-xs text-slate-500">总用户数</div>
@@ -1045,7 +1102,7 @@ export function OrgSummaryModal({
               <div className="bg-slate-50 rounded-xl p-3 border border-slate-200">
                 <div className="text-xs text-slate-500">地区 / 预警</div>
                 <div className="text-xl font-semibold text-slate-900 mt-0.5 flex items-center gap-2">
-                  <span>{data.country_code}</span>
+                  <span>{data.country_code || '—'}</span>
                   {(() => {
                     const { seriousCount, renewalCount } = classifyLicenseAlerts(data.licenses)
                     if (seriousCount > 0) {
@@ -1574,6 +1631,7 @@ export function OrgCredentialModal({
         mergeOrgStatus(res.organization)
       }
       invalidate(`summary:${org.id}`)
+      invalidate('overview:', true)
       invalidate('dashboard:')
       await refreshOrgs()
       showToast(
@@ -1596,6 +1654,8 @@ export function OrgCredentialModal({
       const updated = await api.deleteOrgAppCredential(org.id, deletingTarget.type, deletingTarget.keyId)
       setInventory(updated)
       setDeletingTarget(null)
+      invalidate('overview:', true)
+      invalidate('dashboard:')
       showToast('已从 Entra 云端移除该旧凭证', 'success')
     } catch (err: any) {
       showToast(err.message || '移除云端凭证失败', 'error')

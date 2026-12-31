@@ -13,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   ToggleLeft,
   Trash2,
   UserCheck,
@@ -20,12 +21,12 @@ import {
   UserX,
   X,
 } from 'lucide-react'
-import { api, downloadFile } from '../../api/client'
+import { api, downloadFile, uncertainWrite } from '../../api/client'
 import type { BatchTaskType, DomainInfo, PaginatedResponse, RoleSummary, SkuInfo, UserRow } from '../../api/types'
 import { CollapsibleSection } from '../../components/CollapsibleSection'
 import { useToast } from '../../components/Toast'
 import { useOrg } from '../../context/OrgContext'
-import { useDebouncedValue } from '../../lib/hooks'
+import { useDebouncedValue, useMedia } from '../../lib/hooks'
 import { TaskWizard } from '../tasks/TaskWizard'
 import {
   applyPatchToUserRow,
@@ -34,6 +35,7 @@ import {
   reconcileActiveUsers,
   useOrgOptimistic,
 } from '../../lib/optimistic'
+import { useVerifyChanges } from '../../lib/verifyChanges'
 import { invalidate, useQuery } from '../../lib/query'
 import {
   Badge,
@@ -50,7 +52,6 @@ import {
   Modal,
   Notice,
   ResultDialog,
-  Segmented,
   Select,
   SelectionBar,
   TableSkeleton,
@@ -101,7 +102,15 @@ export function UserList({
 
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
-  const [searchInput, setSearchInput] = useState('')
+  const compact = useMedia('(max-width: 1099px)')
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  const [searchInput, setSearch] = useState('')
+  const setSearchInput = (value: string) => {
+    setPage(1)
+    setExpanded(false)
+    setSearch(value)
+  }
   const search = useDebouncedValue(searchInput.trim(), 280)
   const [statusFilter, setStatusFilter] = useState('')
   const [roleFilter, setRoleFilter] = useState('')
@@ -135,41 +144,18 @@ export function UserList({
     items: ResultItem[]
   }>(null)
 
-  useEffect(() => {
-    setPage(1)
-    setSearchInput('')
-    setStatusFilter('')
-    setRoleFilter('')
-    setDomainFilter('')
-    setShowAllRoles(false)
-    setSelectedIds([])
-  }, [orgId])
-
-  useEffect(() => {
-    setPage(1)
-    setSelectedIds([])
-  }, [search, statusFilter, roleFilter, domainFilter, pageSize])
-
-  const queryKey = `users:${orgId}:${search}:${roleFilter}:${domainFilter}:${statusFilter}:${page}:${pageSize}`
-  const { data, error, loading, fetching, refetch } = useQuery<PaginatedResponse<UserRow>>(
-    queryKey,
-    (signal, refresh) =>
-      api.listUsers(
-        orgId,
-        {
-          refresh,
-          search,
-          role_id: roleFilter,
-          domain: domainFilter,
-          account_enabled: statusFilter,
-          page,
-          page_size: pageSize,
-        },
-        signal,
-      ),
-    { staleTime: 60_000, keepPrevious: true },
+  const waiting = searchInput.trim() !== search
+  const queryKey = 'users:' + orgId + ':' + JSON.stringify([search, expanded, roleFilter, domainFilter, statusFilter, page, pageSize])
+  const { data, error, fetching: reading, refetch } = useQuery<PaginatedResponse<UserRow>>(
+    waiting ? null : queryKey,
+    (signal, refresh) => api.listUsers(orgId, {
+      refresh, search, expanded, role_id: roleFilter, domain: domainFilter, account_enabled: statusFilter, page, page_size: pageSize,
+    }, signal),
+    { staleTime: 60_000 },
   )
-
+  const fetching = waiting || reading
+  const locked = fetching || !!error || !data
+  const loading = locked && !error
   const optimistic = useOrgOptimistic(orgId)
   const noFilters = !search && !roleFilter && !domainFilter && !statusFilter
 
@@ -220,17 +206,7 @@ export function UserList({
     if (data) onTotalChange(Math.max(0, data.total - hiddenCount + prependedIds.size))
   }, [data, hiddenCount, prependedIds.size, onTotalChange])
 
-  // Gentle auto-convergence refetches while Microsoft Graph directory index settles
-  useEffect(() => {
-    if (!optimistic.isSyncing) return
-    const delays = [6_000, 16_000, 32_000]
-    const timers = delays.map((ms) =>
-      window.setTimeout(() => {
-        if (!document.hidden) void refetch(true)
-      }, ms),
-    )
-    return () => timers.forEach((t) => window.clearTimeout(t))
-  }, [optimistic.isSyncing, refetch])
+  const checkWarning = useVerifyChanges(orgId, queryKey, data, optimistic, skus, noFilters, statusFilter, locked)
 
   useEffect(() => {
     if (!batchRunning) {
@@ -246,11 +222,27 @@ export function UserList({
     if (data && page > Math.max(1, data.total_pages)) setPage(Math.max(1, data.total_pages))
   }, [data, page])
 
-  useEffect(() => { setSelectedIds([]) }, [queryKey, searchInput])
-  const selectedUsers = users.filter((u) => selection.includes(u.id))
+  useEffect(() => {
+    setSelectedIds([])
+    setBatchConfirm(null)
+    setBatchLicMode(null)
+    setResultDialog(null)
+  }, [queryKey, searchInput])
+  useEffect(() => {
+    if (locked && !batchRunning) {
+      setSelectedIds([])
+      setBatchConfirm(null)
+      setBatchLicMode(null)
+    }
+  }, [locked, batchRunning])
+  const selectedUsers = locked ? [] : users.filter((u) => selection.includes(u.id))
   const selectedIds = selectedUsers.map((u) => u.id)
+  const largeBatch = selectedIds.length > 20
+  const stateUnknown = selectedUsers.some(u => u.account_enabled == null)
+  const stateHint = stateUnknown ? '请先取消选择状态未核实的账号' : undefined
   const hasProtected = selectedUsers.some((u) => u.roles_unknown || u.roles.length > 0)
   const hasFilters = Boolean(searchInput.trim() || statusFilter || roleFilter || domainFilter)
+  const filterCount = [statusFilter, roleFilter, domainFilter].filter(Boolean).length
   const roleOptions = showAllRoles && allRoles.length > 0 ? allRoles : activatedRoles
 
   const clearFilters = () => {
@@ -278,10 +270,11 @@ export function UserList({
   }
 
   const exportUsers = (scope: 'page' | 'selected' | 'all', fmt: 'xlsx' | 'csv' | 'txt') => {
-    if (exporting || fetching || searchInput.trim() !== search) return
+    if (exporting || locked) return
     const qs = new URLSearchParams({
       fmt,
       scope,
+      expanded: String(expanded),
       page: String(scope === 'all' ? 1 : page),
       page_size: String(pageSize),
     })
@@ -309,7 +302,12 @@ export function UserList({
     ids: string[],
     opts: { skuIds?: string[]; revoke?: boolean; allowPrivileged?: boolean; title?: string } = {},
   ) => {
-    if (!ids.length || batchRunning) return
+    if (!ids.length || batchRunning || locked) return
+    if (ids.some(id => !users.some(u => u.id === id))) {
+      setBatchConfirm(null)
+      showToast('名单已变化，请刷新后重新选择。', 'warning')
+      return
+    }
     setBatchRunning(true)
     const idToLabel = new Map(users.map((u) => [u.id, u.user_principal_name]))
     try {
@@ -321,6 +319,8 @@ export function UserList({
         allow_privileged: Boolean(opts.allowPrivileged),
       })
       const okIds = (res.results || []).filter((r: any) => r.success).map((r: any) => String(r.id))
+      const disabledIds = res.results.filter(r => r.completed_step === 'disable').map(r => r.id)
+      if (disabledIds.length) markUsersPatched(orgId, disabledIds, { account_enabled: false })
       if (okIds.length > 0) {
         if (action === 'delete') {
           markUsersDeleted(orgId, okIds, total)
@@ -342,7 +342,9 @@ export function UserList({
       setAllowPrivilegedDisable(false)
       setBatchSkuIds([])
       setSelectedIds([])
-      if (okIds.length > 0 && action !== 'revoke_sessions') {
+      if ((okIds.length || res.pending || disabledIds.length) && action !== 'revoke_sessions') {
+        invalidate('dashboard:', false, true)
+        invalidate('overview:', false, true)
         invalidate(`users:${orgId}`, false, true)
         invalidate(`summary:${orgId}`, false, true)
         if (action === 'delete') {
@@ -363,6 +365,8 @@ export function UserList({
           id: r.id,
           label: idToLabel.get(r.id) || r.id,
           ok: Boolean(r.success),
+          pending: !!r.pending,
+          completedStep: !!r.completed_step,
           message: r.message,
         }))
         setResultDialog({
@@ -373,15 +377,33 @@ export function UserList({
           items,
         })
       } else if (action === 'delete') {
-        showToast(`已删除 ${res.success} 人（微软目录索引同步中，列表已即时更新）`, 'success')
+        showToast(`已删除 ${res.success} 人`, 'success')
       } else {
-        showToast(`已完成 ${res.success} 人（列表已即时更新，微软目录后台同步中）`, 'success')
+        showToast(`已完成 ${res.success} 人`, 'success')
       }
     } catch (err: any) {
-      if (String(err?.message || '').includes('特权角色')) {
-        setAllowPrivilegedDisable(true)
+      if (uncertainWrite(err)) {
+        setBatchLicMode(null)
+        setBatchConfirm(null)
+        setAllowPrivilegedDisable(false)
+        setSelectedIds([])
+        setResultDialog({
+          title: '操作待核实',
+          action,
+          items: ids.map((id) => ({
+            id,
+            label: idToLabel.get(id) || id,
+            ok: false,
+            pending: true,
+            message: err.message || '未收到确认',
+          })),
+        })
+      } else {
+        if (String(err?.message || '').includes('特权角色') || String(err?.message || '').includes('管理员')) {
+          setAllowPrivilegedDisable(true)
+        }
+        showToast(err.message || '操作失败', 'error')
       }
-      showToast(err.message || '操作失败', 'error')
     } finally {
       setBatchRunning(false)
     }
@@ -392,7 +414,8 @@ export function UserList({
       {/* Unified Panel Card: Filter Bar + List/Table + Pagination */}
       <Card padding={false} className="relative overflow-hidden">
         <InlineProgress active={fetching} />
-        {optimistic.isSyncing && (
+        {checkWarning && <Notice tone="warning">{checkWarning}</Notice>}
+        {optimistic.isSyncing && !checkWarning && (
           <div className="px-3 sm:px-4 py-1.5 bg-blue-50/75 border-b border-blue-100 flex items-center justify-between gap-2 text-xs text-blue-700">
             <span className="inline-flex items-center gap-2 min-w-0">
               <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse shrink-0" />
@@ -409,99 +432,30 @@ export function UserList({
           </div>
         )}
 
-        {/* Integrated Compact Filter Header */}
-        <div className="p-3 sm:p-4 border-b border-slate-200/80 bg-surface">
-          {/* Desktop / Tablet single-row toolbar */}
-          <div className="hidden sm:flex items-center gap-2 flex-wrap lg:flex-nowrap">
-            <div className="relative flex-1 min-w-[170px] max-w-[260px]">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <Input
-                data-search-input="true"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="搜索姓名、账号或 @域名"
-                className="pl-8 pr-9 text-[12.5px]"
-              />
-              {searchInput ? (
-                <button
-                  type="button"
-                  onClick={() => setSearchInput('')}
-                  aria-label="清除搜索"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              ) : (
-                <kbd className="hidden lg:inline-flex items-center px-1.5 h-[18px] text-[12.5px] font-mono text-slate-400 bg-surface border border-slate-200 rounded absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none">
-                  /
-                </kbd>
-              )}
+        <div className="p-3 sm:p-4 border-b border-slate-100 bg-surface">
+          <div className="flex items-center flex-wrap gap-2">
+            <div className="relative grow w-full sm:w-auto sm:max-w-lg min-w-0">
+              <Search size={16} className="text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Input aria-label="搜索用户" data-search-input="true" value={searchInput}
+                onChange={e => setSearchInput(e.target.value)} placeholder="搜索姓名、账号或 @域名"
+                className="pl-9 pr-10" />
+              {searchInput ? <button type="button" onClick={() => setSearchInput('')} aria-label="清除搜索"
+                className="absolute inset-y-0 right-0 w-10 grid place-items-center text-slate-500"><X size={16} /></button> :
+                <kbd className="hidden lg:block text-xs text-slate-500 border border-slate-200 rounded absolute px-1.5 right-2 top-1/2 -translate-y-1/2">/</kbd>}
             </div>
-
-            <Segmented
-              size="sm"
-              options={[
-                { value: '', label: '全部' },
-                { value: 'true', label: '启用' },
-                { value: 'false', label: '禁用' },
-              ]}
-              value={statusFilter}
-              onChange={(v) => setStatusFilter(v)}
-            />
-
-            {verifiedDomains.length > 1 && (
-              <Select
-                value={domainFilter}
-                onChange={(e) => setDomainFilter(e.target.value)}
-                className="w-auto min-w-[106px] max-w-[155px] text-xs"
-                aria-label="按域名筛选"
-              >
-                <option value="">全部域名</option>
-                {verifiedDomains.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    @{d.id}
-                  </option>
-                ))}
-              </Select>
-            )}
-
-            <Select
-              value={roleFilter}
-              onChange={(e) => {
-                if (e.target.value === '__ALL__') {
-                  setShowAllRoles(true)
-                  ensureAllRoles()
-                  return
-                }
-                setRoleFilter(e.target.value)
-              }}
-              className="w-auto min-w-[106px] max-w-[155px] text-xs"
-              aria-label="按角色筛选"
-            >
-              <option value="">{showAllRoles ? '全部角色' : '已激活角色'}</option>
-              {roleOptions.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.display_name}
-                </option>
-              ))}
-              {!showAllRoles && <option value="__ALL__">更多角色…</option>}
-            </Select>
-
-            {hasFilters && (
-              <Button size="xs" variant="ghost" onClick={clearFilters}>
-                清除
-              </Button>
-            )}
-
-            <div className="flex items-center gap-1.5 ml-auto">
-              <IconButton label="刷新" disabled={fetching} size="sm" variant="secondary" onClick={handleHardRefresh}>
-                <RefreshCw className={`w-3.5 h-3.5 ${fetching ? 'animate-spin' : ''}`} />
+            <Button aria-expanded={filtersOpen} size="sm" icon={<SlidersHorizontal size={15} />}
+              onClick={() => setFiltersOpen(v => !v)} className={filterCount || filtersOpen ? 'tinted-button' : ''}>
+              筛选{filterCount > 0 && ' ' + filterCount}
+            </Button>
+            <div className="flex gap-2 items-center ml-auto">
+              <IconButton label="刷新" disabled={fetching} variant="secondary" onClick={handleHardRefresh}>
+                <RefreshCw size={15} className={fetching ? 'animate-spin' : ''} />
               </IconButton>
               <Menu
                 size="sm"
                 label={exporting ? '导出中…' : '导出'}
                 icon={<Download className="w-3.5 h-3.5 text-slate-500" />}
-                disabled={users.length === 0 || exporting || fetching || searchInput.trim() !== search}
+                disabled={users.length === 0 || exporting || locked}
                 items={[
                   { header: `当前页 (${users.length})` },
                   { label: 'Excel (.xlsx)', icon: <FileSpreadsheet className="w-4 h-4" />, onClick: () => exportUsers('page', 'xlsx') },
@@ -521,101 +475,30 @@ export function UserList({
               />
             </div>
           </div>
-
-          {/* Mobile compact 2-row balanced toolbar */}
-          <div className="sm:hidden space-y-1.5">
-            <div className="flex items-center gap-1.5">
-              <div className="relative flex-1 min-w-0">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <Input
-                  value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
-                  placeholder="搜索姓名或账号…"
-                  className="pl-8 pr-7 text-xs"
-                />
-                {searchInput && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchInput('')}
-                    aria-label="清除搜索"
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-              <IconButton label="刷新" disabled={fetching} size="sm" variant="secondary" onClick={handleHardRefresh}>
-                <RefreshCw className={`w-3.5 h-3.5 ${fetching ? 'animate-spin' : ''}`} />
-              </IconButton>
-              <Menu
-                size="sm"
-                trigger={
-                  <IconButton label="导出" size="sm" variant="secondary" disabled={users.length === 0 || exporting || fetching || searchInput.trim() !== search}>
-                    <Download className="w-3.5 h-3.5" />
-                  </IconButton>
-                }
-                disabled={users.length === 0 || exporting || fetching || searchInput.trim() !== search}
-                items={[
-                  { header: `当前页 (${users.length})` },
-                  { label: 'Excel (.xlsx)', icon: <FileSpreadsheet className="w-4 h-4" />, onClick: () => exportUsers('page', 'xlsx') },
-                  { label: 'CSV (.csv)', icon: <FileText className="w-4 h-4" />, onClick: () => exportUsers('page', 'csv') },
-                  { label: '仅 UPN (.txt)', icon: <FileText className="w-4 h-4" />, onClick: () => exportUsers('page', 'txt') },
-                  { header: `全部筛选结果 (${total})`, divider: true },
-                  { label: 'Excel (.xlsx)', icon: <FileSpreadsheet className="w-4 h-4" />, onClick: () => exportUsers('all', 'xlsx') },
-                  { label: 'CSV (.csv)', icon: <FileText className="w-4 h-4" />, onClick: () => exportUsers('all', 'csv') },
-                ]}
-              />
-            </div>
-
-            <div className={`grid gap-1.5 ${verifiedDomains.length > 1 ? 'grid-cols-3' : 'grid-cols-2'}`}>
-              <Select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="text-xs"
-                aria-label="状态筛选"
-              >
-                <option value="">全部状态</option>
-                <option value="true">仅启用</option>
-                <option value="false">仅禁用</option>
-              </Select>
-              <Select
-                value={roleFilter}
-                onChange={(e) => {
-                  if (e.target.value === '__ALL__') {
-                    setShowAllRoles(true)
-                    ensureAllRoles()
-                    return
-                  }
-                  setRoleFilter(e.target.value)
-                }}
-                className="text-xs"
-                aria-label="角色筛选"
-              >
-                <option value="">全部角色</option>
-                {roleOptions.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.display_name}
-                  </option>
-                ))}
-                {!showAllRoles && <option value="__ALL__">更多角色…</option>}
-              </Select>
-              {verifiedDomains.length > 1 && (
-                <Select
-                  value={domainFilter}
-                  onChange={(e) => setDomainFilter(e.target.value)}
-                  className="text-xs"
-                  aria-label="域名筛选"
-                >
-                  <option value="">全部域名</option>
-                  {verifiedDomains.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      @{d.id}
-                    </option>
-                  ))}
-                </Select>
-              )}
-            </div>
-          </div>
+          {filtersOpen && <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Select value={statusFilter} onChange={e => { setPage(1); setStatusFilter(e.target.value) }}
+              className="sm:w-auto sm:min-w-[130px]" aria-label="状态筛选">
+              <option value="">全部状态</option><option value="true">仅启用</option><option value="false">仅禁用</option>
+            </Select>
+            {verifiedDomains.length > 1 && <Select value={domainFilter}
+              onChange={e => { setPage(1); setDomainFilter(e.target.value) }}
+              className="sm:w-auto sm:max-w-[275px]" aria-label="按域名筛选">
+              <option value="">全部域名</option>
+              {verifiedDomains.map(d => <option key={d.id} value={d.id}>@{d.id}</option>)}
+            </Select>}
+            <Select value={roleFilter} onChange={e => {
+              if (e.target.value === '__ALL__') { setShowAllRoles(true); void ensureAllRoles(); return }
+              setPage(1)
+              setRoleFilter(e.target.value)
+            }} className="sm:w-auto sm:max-w-[260px]" aria-label="按角色筛选">
+              <option value="">全部角色</option>
+              {roleOptions.map(r => <option key={r.id} value={r.id}>{r.display_name}</option>)}
+              {!allRoles.length && <option value="__ALL__">更多角色…</option>}
+            </Select>
+            {hasFilters && <Button size="sm" variant="ghost" onClick={clearFilters}>清除筛选</Button>}
+          </div>}
+          {expanded && <p className="text-xs text-slate-500 pt-2">已扩大搜索范围 · <button type="button" className="text-blue-700"
+            onClick={() => { setPage(1); setExpanded(false) }}>恢复前缀搜索</button></p>}
         </div>
 
         {/* Body */}
@@ -632,7 +515,7 @@ export function UserList({
               {error}
             </Notice>
           </div>
-        ) : loading && users.length === 0 ? (
+        ) : loading ? (
           <TableSkeleton rows={8} cols={5} />
         ) : users.length === 0 ? (
           <EmptyState
@@ -642,14 +525,15 @@ export function UserList({
               hasFilters
                 ? '请调整搜索词或筛选条件'
                 : optimistic.isSyncing
-                  ? '变更已提交云端，正在自动刷新最新名单，无需手动操作'
+                  ? '目录尚未更新，请稍后刷新'
                   : '可以新建第一个用户'
             }
             actions={
               hasFilters ? (
-                <Button size="xs" variant="secondary" onClick={clearFilters}>
-                  清除筛选
-                </Button>
+                <>
+                  {search && !expanded && <Button variant="primary" onClick={() => { setPage(1); setExpanded(true) }}>扩大搜索</Button>}
+                  <Button onClick={clearFilters}>清除筛选</Button>
+                </>
               ) : (
                 <Button
                   size="sm"
@@ -665,8 +549,7 @@ export function UserList({
           />
         ) : (
           <>
-            {/* High-density Mobile List (fits ~7-8 users per phone screen!) */}
-            <div className={`sm:hidden transition-opacity duration-150 ${fetching ? 'opacity-65' : 'opacity-100'}`}>
+            {compact ? <div>
               <div className="px-3 py-1.5 bg-surface-2/40 border-b border-slate-100 flex items-center justify-between text-[12.5px] text-slate-500">
                 <Checkbox
                   checked={users.length > 0 && selectedIds.length === users.length}
@@ -690,19 +573,19 @@ export function UserList({
                         isSelected ? 'bg-blue-50/55' : 'active:bg-slate-50'
                       }`}
                     >
-                      <div className="pt-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      <label className="row-check shrink-0" onClick={(e) => e.stopPropagation()}>
                         <Checkbox
                           aria-label={u.user_principal_name}
                           checked={isSelected}
                           onChange={() => toggleOne(u.id)}
                         />
-                      </div>
+                      </label>
                       <UserAvatar name={u.display_name} upn={u.user_principal_name} size="md" className="mt-0.5" />
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="text-sm font-semibold text-slate-900 truncate">{u.display_name}</span>
+                          <button type="button" className="text-sm text-left font-semibold text-slate-900 truncate" aria-label={`打开 ${u.user_principal_name}`}>{u.display_name || u.user_principal_name}</button>
                           {prependedIds.has(u.id) && <Badge tone="primary">同步中</Badge>}
-                          {u.account_enabled ? (
+                          {u.account_enabled == null ? <Badge tone="warning">状态未核实</Badge> : u.account_enabled ? (
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" title="已启用" />
                           ) : (
                             <Badge tone="danger">禁用</Badge>
@@ -716,9 +599,10 @@ export function UserList({
                           ) : null}
                           {u.roles.length > 1 && <span className="text-[12.5px] text-slate-400">+{u.roles.length - 1}</span>}
                         </div>
-                        <div className="text-[12.5px] font-mono text-slate-500 truncate leading-tight mt-0.5">
+                        <div className="text-[12.5px] font-mono text-slate-500 break-all leading-tight mt-0.5">
                           {u.user_principal_name}
                         </div>
+                        {u.licenses_unknown && <Badge tone="warning">许可待核实</Badge>}
                         {orderedLics.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1 mt-1">
                             {orderedLics.slice(0, 2).map((l) => (
@@ -740,7 +624,7 @@ export function UserList({
                           items={[
                             { label: '管理', icon: <Users className="w-4 h-4" />, onClick: () => onOpenUser(u) },
                             { label: '重置密码', icon: <KeyRound className="w-4 h-4" />, onClick: () => onResetPassword(u) },
-                            u.account_enabled
+                            u.account_enabled == null ? { label: '状态未核实', disabled: true } : u.account_enabled
                               ? {
                                   label: '禁用',
                                   icon: <UserX className="w-4 h-4" />,
@@ -789,10 +673,7 @@ export function UserList({
                   )
                 })}
               </div>
-            </div>
-
-            {/* Dense PC / Tablet Table */}
-            <div key={queryKey} className="hidden sm:block tbl-wrap">
+            </div> : <div key={queryKey} className="tbl-wrap">
               <table className="tbl">
                 <thead>
                   <tr>
@@ -843,7 +724,7 @@ export function UserList({
                             <UserAvatar name={u.display_name} upn={u.user_principal_name} />
                             <div className="min-w-0 leading-tight">
                               <div className="flex items-center gap-1.5 min-w-0">
-                                <span className="text-sm font-semibold text-slate-900 truncate">{u.display_name}</span>
+                                <button type="button" className="text-sm text-left font-semibold text-slate-900 truncate" aria-label={`打开 ${u.user_principal_name}`}>{u.display_name || u.user_principal_name}</button>
                                 {prependedIds.has(u.id) && <Badge tone="primary">同步中</Badge>}
                               </div>
                               <div className="inline-flex items-center gap-1 max-w-full mt-0.5">
@@ -860,8 +741,8 @@ export function UserList({
                           </div>
                         </td>
                         <td className="whitespace-nowrap">
-                          <Badge tone={u.account_enabled ? 'success' : 'danger'}>
-                            {u.account_enabled ? '启用' : '禁用'}
+                          <Badge tone={u.account_enabled == null ? 'warning' : u.account_enabled ? 'success' : 'danger'}>
+                            {u.account_enabled == null ? '未核实' : u.account_enabled ? '启用' : '禁用'}
                           </Badge>
                         </td>
                         <td className="whitespace-nowrap">
@@ -890,7 +771,7 @@ export function UserList({
                             className="flex flex-wrap gap-1 max-w-[360px]"
                             title={orderedLics.map((l) => l.product_name).join('、') || undefined}
                           >
-                            {orderedLics.length === 0 ? (
+                            {u.licenses_unknown ? <Badge tone="warning">待核实</Badge> : orderedLics.length === 0 ? (
                               <span className="text-xs text-slate-400">—</span>
                             ) : (
                               <>
@@ -926,7 +807,7 @@ export function UserList({
                               items={[
                                 { label: '管理', icon: <Users className="w-4 h-4" />, onClick: () => onOpenUser(u) },
                                 { label: '重置密码', icon: <KeyRound className="w-4 h-4" />, onClick: () => onResetPassword(u) },
-                                u.account_enabled
+                                u.account_enabled == null ? { label: '状态未核实', disabled: true } : u.account_enabled
                                   ? {
                                       label: '禁用',
                                       icon: <UserX className="w-4 h-4" />,
@@ -977,12 +858,12 @@ export function UserList({
                   })}
                 </tbody>
               </table>
-            </div>
+            </div>}
           </>
         )}
 
         {/* Pagination */}
-        {users.length > 0 && (
+        {!locked && users.length > 0 && (
           <div className="px-3 py-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
             <span className="tabular-nums">
               {page}/{totalPages} 页 · 共 {total} 人
@@ -990,7 +871,7 @@ export function UserList({
             <div className="flex items-center gap-1.5">
               <Select
                 value={pageSize}
-                onChange={(e) => setPageSize(Number(e.target.value))}
+                onChange={(e) => { setPage(1); setPageSize(Number(e.target.value)) }}
                 className="h-7 w-auto text-xs py-0.5"
                 aria-label="每页条数"
               >
@@ -1033,7 +914,7 @@ export function UserList({
             disabled={hasProtected || batchRunning}
             title={hasProtected ? '请先取消选择管理员或角色未核实的账号' : undefined}
             icon={<Trash2 className="w-3.5 h-3.5" />}
-            onClick={() =>
+            onClick={() => largeBatch ? sendToTask('batch_delete') :
               setBatchConfirm({
                 action: 'delete',
                 ids: selectedIds,
@@ -1041,14 +922,18 @@ export function UserList({
               })
             }
           >
-            {hasProtected ? '受保护' : '删除'}
+            {hasProtected ? '受保护' : largeBatch ? '批量删除' : '删除'}
           </Button>
         }
       >
+        {largeBatch ? <Button size="sm" disabled={batchRunning || stateUnknown} title={stateHint} icon={<ToggleLeft size={16} />}
+          onClick={() => sendToTask('batch_status')}>启用 / 禁用</Button> : <>
         <Button
           size="sm"
           variant="secondary"
           loading={batchRunning}
+          disabled={stateUnknown}
+          title={stateHint}
           icon={<UserCheck className="w-3.5 h-3.5" />}
           onClick={() => setBatchConfirm({ action: 'enable', ids: selectedIds, labels: selectedUsers.map(u => u.user_principal_name) })}
         >
@@ -1057,7 +942,8 @@ export function UserList({
         <Button
           size="sm"
           variant="secondary"
-          disabled={batchRunning}
+          disabled={batchRunning || stateUnknown}
+          title={stateHint}
           icon={<UserX className="w-3.5 h-3.5" />}
           onClick={() => {
             setDisableRevoke(true)
@@ -1069,7 +955,7 @@ export function UserList({
           }}
         >
           禁用
-        </Button>
+        </Button></>}
         <Button
           size="sm"
           variant="secondary"
@@ -1088,6 +974,7 @@ export function UserList({
           disabled={batchRunning}
           icon={<CreditCard className="w-3.5 h-3.5" />}
           onClick={() => {
+            if (largeBatch) { sendToTask('batch_license'); return }
             setBatchSkuIds([])
             setBatchLicMode('assign_licenses')
           }}
@@ -1100,6 +987,7 @@ export function UserList({
           items={[
             {
               label: '回收许可',
+              disabled: largeBatch,
               icon: <CreditCard className="w-4 h-4" />,
               onClick: () => {
                 setBatchSkuIds([])
@@ -1122,7 +1010,7 @@ export function UserList({
               onClick: () => exportUsers('selected', 'xlsx'),
             },
             {
-              label: '转为后台任务执行…',
+              label: '批量许可（后台任务）…',
               hint: '适用于大批量操作与日志追踪',
               icon: <ToggleLeft className="w-4 h-4" />,
               divider: true,
@@ -1142,7 +1030,7 @@ export function UserList({
 
       {/* Batch License Modal */}
       <Modal
-        open={Boolean(batchLicMode)}
+        open={!!batchLicMode && (!locked || batchRunning)}
         title={batchLicMode === 'assign_licenses' ? '批量分配许可' : '批量回收许可'}
         subtitle={`${orgName} · ${selectedIds.length} 人`}
         busy={batchRunning}
@@ -1238,6 +1126,7 @@ export function UserList({
         return (
           <ConfirmDialog
             open={Boolean(batchConfirm)}
+            disabled={locked}
             title={
               batchConfirm?.action === 'enable'
                 ? '启用账号'
@@ -1283,7 +1172,7 @@ export function UserList({
             message={
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center gap-2 font-semibold">
-                  <Badge tone="primary">{orgName}</Badge>
+                  <strong className="break-all">{orgName}</strong>
                   <span>共 {batchConfirm?.ids.length} 人</span>
                 </div>
                 <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 text-xs font-mono text-slate-700 space-y-0.5 scrollbar-thin">
@@ -1295,7 +1184,7 @@ export function UserList({
                 </div>
                 {batchConfirm?.action === 'delete' && (
                   <div className="text-xs space-y-1">
-                    <div>将移入回收站，30 天内可恢复。删除后微软目录索引需约 5–30 秒同步，页面将即时更新并自动核对。</div>
+                    <div>将移入回收站，30 天内可恢复。</div>
                     {batchConfirm.ids.length >= 20 && (
                       <div className="text-rose-700">提示：人数较多时也可通过底部「更多 → 批量删除（后台任务）」异步执行。</div>
                     )}
@@ -1308,7 +1197,17 @@ export function UserList({
               setAllowPrivilegedDisable(false)
             }}
             onConfirm={() => {
-              if (!batchConfirm) return
+              if (!batchConfirm || locked) return
+              if (
+                batchConfirm.ids.some(
+                  (id, i) => !users.some((u) => u.id === id && u.user_principal_name === batchConfirm.labels[i]),
+                )
+              ) {
+                setBatchConfirm(null)
+                setAllowPrivilegedDisable(false)
+                showToast('名单已变化，请刷新后重新选择。', 'warning')
+                return
+              }
               if (batchConfirm.action === 'disable') {
                 void runQuickBatch('disable', batchConfirm.ids, {
                   revoke: disableRevoke,
@@ -1338,11 +1237,11 @@ export function UserList({
         retrying={batchRunning}
         onClose={() => setResultDialog(null)}
         onRetryFailed={(failedIds) => {
-          if (!resultDialog) return
+          if (!resultDialog || locked) return
           const { action, skuIds, revoke, title } = resultDialog
           setResultDialog(null)
           if (action === 'delete' || action === 'disable' || action === 'enable' || action === 'revoke_sessions') {
-            setBatchConfirm({ action, ids: failedIds, labels: resultDialog.items.filter(i => !i.ok).map(i => i.label) })
+            setBatchConfirm({ action, ids: failedIds, labels: resultDialog.items.filter(i => failedIds.includes(i.id)).map(i => i.label) })
           } else {
             void runQuickBatch(action, failedIds, { skuIds, revoke, title })
           }

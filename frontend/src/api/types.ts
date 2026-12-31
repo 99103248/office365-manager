@@ -21,7 +21,7 @@ export interface GlobalUserSearchHit {
   id: string
   display_name: string
   user_principal_name: string
-  account_enabled: boolean
+  account_enabled: boolean | null
 }
 
 export type OrgAuthType = 'secret' | 'certificate'
@@ -34,7 +34,73 @@ export interface GeneratedCertificateBundle {
   expires_at: string | null
 }
 
+export interface OverviewLicense {
+  sku_part_number: string
+  product_name: string
+  used: number
+  total: number
+  available: number
+  capability_status: string
+}
+
+export interface Overview {
+  id: string
+  checked_at: string | null
+  stale: boolean
+  retry_at?: string | null
+  last_known?: {
+    total_users?: { value: number; at: string }
+    global_admin_count?: { value: number; at: string }
+    domain_at?: string
+  }
+  incomplete: string[]
+  default_domain?: string | null
+  country_code?: string | null
+  total_users?: number | null
+  global_admin_count?: number | null
+  roles_unknown?: boolean
+  pending?: number
+  alerts?: number
+  first_alert?: string | null
+  renewal_days?: number | null
+  products?: number
+  seats_used?: number
+  seats_total?: number
+  seats_available?: number
+  licenses?: OverviewLicense[]
+}
+
+export type ScanKind = 'connection' | 'permissions' | 'summary'
+export interface Scan {
+  id: string
+  kind: ScanKind
+  total: number
+  done: number
+  running: boolean
+  cancelled: boolean
+  result: { total: number; ok: number; error: number; partial?: number; results: (OrgPermissionCheckResult | Organization)[] } | null
+}
+
+export interface OverviewResponse {
+  items: Overview[]
+  scans: Scan[]
+}
+
+export interface OrgImpact {
+  campaigns: number
+  pending: number
+  tasks: number
+}
+
+export type DashboardMetrics = Record<string, number>
+
+export interface RegistrationReviewResult {
+  status: string
+  message: string
+}
+
 export interface Organization {
+  default_domain?: string | null
   id: string
   name: string
   cloud_env: 'global' | 'china'
@@ -50,7 +116,9 @@ export interface Organization {
   api_last_error: string | null
   api_latency_ms: number | null
   api_checked_at: string | null
-  perm_status?: 'untested' | 'full' | 'partial' | 'error'
+  permission_status?: 'full' | 'partial' | 'error' | null
+  permission_checked_at?: string | null
+  perm_status?: 'untested' | 'full' | 'partial' | 'error' | null
   privilege_mode?: PrivilegeMode | null
   perm_missing?: string[]
   perm_checked_at?: string | null
@@ -228,6 +296,8 @@ export interface RoleSummary {
 }
 
 export interface TenantSummary {
+  overview: Overview
+  incomplete: string[]
   organization: Organization | null
   tenant_display_name: string
   country_code: string
@@ -257,18 +327,18 @@ export interface UserRow {
   surname: string
   user_principal_name: string
   mail: string
-  account_enabled: boolean
+  account_enabled: boolean | null
   usage_location: string
   created_at: string | null
   roles: { id: string; display_name: string }[]
-  licenses: { inherited?: boolean; sku_id: string; product_name: string }[]
+  licenses: { inherited?: boolean; source_unknown?: boolean; sku_id: string; product_name: string }[]
 }
 
 export interface UserDetail extends UserRow {
   user_type: string
   last_password_change_at: string | null
   roles: { assignment_id?: string; id: string; display_name: string }[]
-  licenses: { inherited?: boolean; sku_id: string; sku_part_number: string; product_name: string }[]
+  licenses: { inherited?: boolean; source_unknown?: boolean; sku_id: string; sku_part_number: string; product_name: string }[]
 }
 
 export interface PaginatedResponse<T> {
@@ -310,6 +380,7 @@ export interface BatchTask {
   status_label: string
   config: Record<string, any>
   total_count: number
+  pending_review: number
   skipped_count?: number
   processed_count: number
   success_count: number
@@ -340,6 +411,7 @@ export interface BatchTaskDetail extends BatchTask {
     display_name: string | null
     password: string | null
     status: string
+    pending_review: boolean
     message: string | null
     processed_at: string | null
   }[]
@@ -410,6 +482,9 @@ export interface TestCredentialsResult {
 }
 
 export interface DashboardData {
+  overview: Overview[]
+  scans: Scan[]
+  metrics: Record<string, number>
   is_default_password: boolean
   totp_enabled?: boolean
   org_stats: {
@@ -428,6 +503,7 @@ export interface DashboardData {
     cert_auth_count?: number
   }
   task_stats: {
+    pending_review: number
     total: number
     running: number
     paused: number
@@ -449,6 +525,7 @@ export type RegistrationCampaignStatus =
   | 'active'
   | 'disabled'
   | 'org_missing'
+  | 'verification_missing'
   | 'not_started'
   | 'expired'
   | 'exhausted'
@@ -487,6 +564,7 @@ export interface RegistrationCampaign {
   success_message: string
   total_codes: number
   active_codes: number
+  pending_count: number
   success_count: number
   failed_count: number
   created_at: string | null
@@ -520,6 +598,7 @@ export interface RegistrationCampaignPayload {
 
 export interface RegistrationCode {
   id: number
+  version: string
   campaign_id: string
   code: string
   code_type: 'shared' | 'unique'
@@ -547,7 +626,10 @@ export interface RegistrationRecord {
   user_principal_name: string
   display_name: string
   assigned_sku_ids: string[]
-  status: 'success' | 'failed'
+  status: 'success' | 'failed' | 'pending' | 'partial'
+  review_step?: string | null
+  object_id?: string | null
+  next_check?: string | null
   status_label: string
   message: string
   ip_address: string

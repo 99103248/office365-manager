@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { KeyRound, LogOut, Search, Trash2, UserCheck, UserX } from 'lucide-react'
-import { api } from '../../api/client'
+import { useUnsaved } from '../../context/LeaveGuard'
+import { useOrg } from '../../context/OrgContext'
+import { api, uncertainWrite } from '../../api/client'
 import type { RoleSummary, SkuInfo, UserDetail, UserRow } from '../../api/types'
 import { CollapsibleSection } from '../../components/CollapsibleSection'
 import { useToast } from '../../components/Toast'
 import { markUsersDeleted, markUsersPatched } from '../../lib/optimistic'
-import { Badge, Button, Checkbox, ConfirmDialog, CopyButton, DetailSkeleton, Drawer, Field, InlineProgress, Input, Tabs, UserAvatar } from '../../ui'
+import { Badge, Button, Checkbox, ConfirmDialog, CopyButton, DetailSkeleton, Drawer, Field, InlineProgress, Input, Tabs, UserAvatar, Notice } from '../../ui'
 import { formatDateTime, formatSeatSummary, isFreeOrViralSku } from '../../utils/format'
 
 type TabKey = 'overview' | 'licenses' | 'roles'
@@ -39,7 +41,7 @@ export function UserDrawer({
   canManageRoles?: boolean
   ensureAllRoles: () => void
   onClose: () => void
-  onChanged: () => void
+  onChanged: (kind: 'profile' | 'roles' | 'licenses' | 'delete') => void
   onResetPassword: (user: UserDetail) => void
   refreshNonce?: number
 }) {
@@ -52,6 +54,9 @@ export function UserDrawer({
   const ensureAllRolesRef = useRef(ensureAllRoles)
   ensureAllRolesRef.current = ensureAllRoles
 
+  const { activeOrg } = useOrg()
+  const [conflict, setConflict] = useState('')
+  const [changeReview, setChangeReview] = useState(false)
   const [tab, setTab] = useState<TabKey>('overview')
   const [loading, setLoading] = useState(false)
   const [detail, setDetail] = useState<UserDetail | null>(null)
@@ -100,6 +105,7 @@ export function UserDrawer({
         }
       }
       setLoading(true)
+      setConflict('')
       try {
         const d = await api.getUserDetail(orgId, uid)
         if (seq !== seqRef.current) return
@@ -149,6 +155,17 @@ export function UserDrawer({
   const dirtyRoles = Boolean(detail && !sameSet(selectedRoleIds, initialRoleIds))
   const isDirty = tab === 'overview' ? dirtyOverview : tab === 'licenses' ? dirtyLicenses : dirtyRoles
 
+  useUnsaved(open && isDirty)
+
+  const roleName = (id: string) => allRoles.find(r => r.id === id)?.display_name || detail?.roles.find(r => r.id === id)?.display_name || id
+  const skuName = (id: string) => skus.find(s => s.sku_id === id)?.product_name || detail?.licenses.find(l => l.sku_id === id)?.product_name || id
+  const roleChange = tab === 'roles'
+  const currentIds = roleChange ? initialRoleIds : initialSkuIds
+  const wanted = roleChange ? selectedRoleIds : selectedSkuIds
+  const nameOf = roleChange ? roleName : skuName
+  const adding = wanted.filter(id => !currentIds.includes(id)).map(nameOf)
+  const removing = currentIds.filter(id => !wanted.includes(id)).map(nameOf)
+
   const licDiff = useMemo(() => {
     const added = selectedSkuIds.filter((id) => !initialSkuIds.includes(id)).length
     const removed = initialSkuIds.filter((id) => !selectedSkuIds.includes(id)).length
@@ -171,16 +188,48 @@ export function UserDrawer({
     }
   }
 
+  const reportConflict = async (err: any) => {
+    if (!detail) return
+    setConflict(err.message)
+    if (err.status !== 409) return
+    try {
+      const latest = await api.getUserDetail(orgId, detail.id)
+      const changes: string[] = []
+      if (tab === 'overview') {
+        const names = { display_name: '显示名称', given_name: '名', surname: '姓', usage_location: '地区', account_enabled: '启用状态' }
+        for (const key of Object.keys(names) as (keyof typeof names)[]) {
+          if (latest[key] !== detail[key]) {
+            const show = (v: string | boolean | null) => v == null ? '未核实' : typeof v === 'boolean' ? (v ? '启用' : '禁用') : v || '空'
+            changes.push(names[key] + ' ' + show(detail[key]) + ' → ' + show(latest[key]))
+          }
+        }
+      } else if (!(roleChange ? latest.roles_unknown : latest.licenses_unknown)) {
+        const fresh = roleChange ? latest.roles.map(r => r.id) : latest.licenses.map(l => l.sku_id)
+        for (const id of fresh) if (!currentIds.includes(id)) changes.push('已新增 ' + nameOf(id))
+        for (const id of currentIds) if (!fresh.includes(id)) changes.push('已移除 ' + nameOf(id))
+      }
+      setConflict([err.message, ...changes].join(' · '))
+    } catch { /* Retain the server conflict when the second read is unavailable. */ }
+  }
+
   const handleSave = async () => {
     if (!detail || loading || saving) return
     setSaving(true)
     try {
       if (tab === 'overview') {
-        await api.updateUser(orgId, detail.id, profile)
-        markUsersPatched(orgId, [detail.id], { display_name: profile.display_name.trim() })
+        const names = { display_name: 'displayName', given_name: 'givenName', surname: 'surname', usage_location: 'usageLocation' }
+        const patch: Record<string, string> = {}
+        const original: Record<string, string> = {}
+        for (const key of Object.keys(names) as (keyof typeof profile)[]) {
+          if (profile[key] === detail[key]) continue
+          patch[key] = profile[key].trim()
+          original[names[key]] = detail[key] || ''
+        }
+        await api.updateUser(orgId, detail.id, { ...patch, original })
+        markUsersPatched(orgId, [detail.id], patch)
         showToast('已保存资料', 'success')
       } else if (tab === 'licenses') {
-        await api.updateUserLicenses(orgId, detail.id, selectedSkuIds)
+        await api.updateUserLicenses(orgId, detail.id, selectedSkuIds, initialSkuIds)
         const addLicenses = selectedSkuIds
           .filter((id) => !initialSkuIds.includes(id))
           .map((id) => ({
@@ -191,45 +240,63 @@ export function UserDrawer({
         markUsersPatched(orgId, [detail.id], { addLicenses, removeLicenseIds })
         showToast('已更新许可', 'success')
       } else {
-        await api.updateUserRoles(orgId, detail.id, selectedRoleIds)
+        await api.updateUserRoles(orgId, detail.id, selectedRoleIds, initialRoleIds)
         showToast('已更新角色', 'success')
       }
-      onChanged()
+      onChanged(tab === 'roles' || tab === 'licenses' ? tab : 'profile')
       await loadDetail(detail.id, true)
     } catch (err: any) {
-      showToast(err.message || '保存失败', 'error')
+      if (err.status === 409 || uncertainWrite(err) || roleChange) await reportConflict(err)
+      else showToast(err.message || '保存失败', 'error')
     } finally {
+      setChangeReview(false)
       setSaving(false)
     }
   }
 
-  const handleToggleEnabled = async (enable: boolean) => {
-    if (!detail || loading || saving) return
+  const handleToggleEnabled = async (enable: boolean, forceAllowPrivileged = false) => {
+    if (!detail || detail.account_enabled == null || loading || saving) return
     setSaving(true)
     try {
       const res = await api.updateUser(orgId, detail.id, {
         account_enabled: enable,
         revoke_sessions: !enable && disableRevoke,
-        allow_privileged: !enable && allowPrivilegedDisable,
+        allow_privileged: !enable && (forceAllowPrivileged || allowPrivilegedDisable),
         target_upn: detail.user_principal_name,
+        original: { accountEnabled: detail.account_enabled },
       })
       markUsersPatched(orgId, [detail.id], { account_enabled: enable })
       setEnableOpen(false)
       if (!enable && disableRevoke) {
-        if (res.sessions_revoked) {
+        if (res.sessions_revoked === true) {
           showToast('已禁用账号并撤销会话', 'success')
+        } else if (res.sessions_revoked === false) {
+          showToast(res.revoke_warning || '账号已禁用，但会话未能撤销。请单独重试撤销会话。', 'warning')
         } else {
-          showToast('账号已禁用，但会话未能撤销。请单独重试撤销会话。', 'warning')
+          try {
+            await api.revokeUserSessions(orgId, detail.id)
+            showToast('已禁用账号并撤销会话', 'success')
+          } catch (err) {
+            showToast(uncertainWrite(err) ? '账号已禁用，会话撤销待核实。' : '账号已禁用，会话撤销失败。', 'warning')
+          }
         }
       } else {
         showToast(enable ? '已启用' : '已禁用', 'success')
       }
       setDisableOpen(false)
       setAllowPrivilegedDisable(false)
-      onChanged()
+      onChanged('profile')
       await loadDetail(detail.id, true)
     } catch (err: any) {
-      showToast(err.message || '操作失败', 'error')
+      if (!enable && (String(err?.message || '').includes('特权角色') || String(err?.message || '').includes('管理员'))) {
+        setAllowPrivilegedDisable(true)
+        showToast(err.message || '操作失败', 'error')
+        return
+      }
+      setEnableOpen(false)
+      setDisableOpen(false)
+      if (err.status === 409 || uncertainWrite(err)) await reportConflict(err)
+      else showToast(err.message || '操作失败', 'error')
     } finally {
       setSaving(false)
     }
@@ -243,7 +310,9 @@ export function UserDrawer({
       showToast('已撤销登录会话', 'success')
       setRevokeOpen(false)
     } catch (err: any) {
-      showToast(err.message || '撤销失败', 'error')
+      setRevokeOpen(false)
+      if (uncertainWrite(err)) setConflict(err.message)
+      else showToast(err.message || '撤销失败', 'error')
     } finally {
       setSaving(false)
     }
@@ -255,12 +324,14 @@ export function UserDrawer({
     try {
       await api.deleteUser(orgId, detail.id)
       markUsersDeleted(orgId, [detail.id])
-      showToast('已移入回收站（微软目录同步中，列表已即时更新）', 'success')
+      showToast('已移入回收站', 'success')
       setDeleteOpen(false)
-      onChanged()
+      onChanged('delete')
       onClose()
     } catch (err: any) {
-      showToast(err.message || '删除失败', 'error')
+      setDeleteOpen(false)
+      if (uncertainWrite(err)) setConflict(err.message)
+      else showToast(err.message || '删除失败', 'error')
     } finally {
       setSaving(false)
     }
@@ -295,8 +366,8 @@ export function UserDrawer({
             <span className="inline-flex items-center gap-2.5 min-w-0">
               <UserAvatar name={detail.display_name} upn={detail.user_principal_name} size="md" />
               <span className="truncate">{detail.display_name}</span>
-              <Badge tone={detail.account_enabled ? 'success' : 'danger'}>
-                {detail.account_enabled ? '启用' : '禁用'}
+              <Badge tone={detail.account_enabled == null ? 'warning' : detail.account_enabled ? 'success' : 'danger'}>
+                {detail.account_enabled == null ? '状态未核实' : detail.account_enabled ? '启用' : '禁用'}
               </Badge>
             </span>
           ) : (
@@ -312,7 +383,7 @@ export function UserDrawer({
           )
         }
         headerExtra={
-          detail && !loading && !isDirty && (
+          detail && !loading && !isDirty && !conflict && (
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
@@ -322,7 +393,7 @@ export function UserDrawer({
               >
                 重置密码
               </Button>
-              {detail.account_enabled ? (
+              {detail.account_enabled == null ? null : detail.account_enabled ? (
                 <Button
                   size="sm"
                   variant="secondary"
@@ -388,8 +459,8 @@ export function UserDrawer({
                   size="sm"
                   variant="primary"
                   loading={saving}
-                  disabled={tab === 'roles' && (detail?.roles_unknown || !allRoles.length)}
-                  onClick={handleSave}
+                  disabled={loading || !!conflict || (tab === 'licenses' && detail?.licenses_unknown) || (tab === 'roles' && (!canManageRoles || detail?.roles_unknown || !allRoles.length))}
+                  onClick={() => roleChange || (tab === 'licenses' && removing.length) ? setChangeReview(true) : void handleSave()}
                 >
                   保存
                 </Button>
@@ -401,7 +472,10 @@ export function UserDrawer({
         {loading && !detail ? (
           <DetailSkeleton />
         ) : detail ? (
-          <fieldset disabled={loading || saving} aria-busy={loading} className="relative space-y-4 min-w-0">
+          <>
+          {conflict && <Notice tone="warning" className="mb-3" action={<Button size="sm" onClick={() => void loadDetail(detail.id, true)}>
+            放弃草稿并刷新</Button>}><div className="break-all">{conflict}</div></Notice>}
+          <fieldset disabled={loading || saving || !!conflict} aria-busy={loading} className="relative space-y-4 min-w-0">
             <InlineProgress active={loading} />
             <Tabs
               value={tab}
@@ -472,7 +546,7 @@ export function UserDrawer({
                     <Button
                       size="sm"
                       variant="danger-soft"
-                      disabled={saving || protectedDelete}
+                      disabled={isDirty || saving || protectedDelete}
                       icon={<Trash2 className="w-3.5 h-3.5" />}
                       onClick={() => setDeleteOpen(true)}
                     >
@@ -485,10 +559,11 @@ export function UserDrawer({
 
             {tab === 'licenses' && (
               <div className="space-y-3">
+                {detail.licenses_unknown && <Notice tone="warning">许可未核实，已暂停修改。</Notice>}
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <Input
-                    value={licSearch}
+                    aria-label="搜索许可" value={licSearch}
                     onChange={(e) => setLicSearch(e.target.value)}
                     placeholder="搜索许可证…"
                     className="pl-8 h-8 text-xs"
@@ -504,8 +579,8 @@ export function UserDrawer({
                     : sortedSkus.filter((s) => !selectedSkuIds.includes(s.sku_id) && isFreeOrViralSku(s))
                   const renderItem = (s: SkuInfo) => {
                     const checked = selectedSkuIds.includes(s.sku_id)
-                    const inherited = detail.licenses.some((l) => l.sku_id === s.sku_id && l.inherited)
-                    const disabled = inherited || (!checked && s.available === 0)
+                    const source = detail.licenses.find(l => l.sku_id === s.sku_id)
+                    const disabled = detail.licenses_unknown || source?.inherited || source?.source_unknown || (!checked && s.available === 0)
                     return (
                       <label
                         key={s.sku_id}
@@ -530,7 +605,8 @@ export function UserDrawer({
                           <div className="min-w-0">
                             <div className="text-sm font-medium text-slate-800 truncate">
                               {s.product_name}
-                              {inherited && <span className="text-xs text-slate-500 ml-1.5">· 组继承</span>}
+                              {source?.inherited && <span className="text-xs text-slate-500 ml-1.5">· 组继承</span>}
+                              {source?.source_unknown && <span className="text-xs text-slate-500 ml-1.5">· 来源未核实</span>}
                             </div>
                             <div className="text-[12.5px] font-mono text-slate-400 truncate">{s.sku_part_number}</div>
                           </div>
@@ -595,6 +671,7 @@ export function UserDrawer({
                     <div className="relative">
                       <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                       <Input
+                        aria-label="搜索目录角色"
                         value={roleSearch}
                         onChange={(e) => setRoleSearch(e.target.value)}
                         placeholder="搜索目录角色…"
@@ -629,10 +706,16 @@ export function UserDrawer({
                 )}
               </div>
             )}
-          </fieldset>
+          </fieldset></>
         ) : null}
       </Drawer>
 
+      <ConfirmDialog open={changeReview} title={roleChange ? '核对角色变更' : '核对许可变更'} danger={!!removing.length || roleChange}
+        message={<div className="space-y-2 break-all">
+          <strong>{activeOrg?.name} · {detail?.user_principal_name}</strong>
+          {adding.length > 0 && <div>新增 {adding.join('、')}</div>}
+          {removing.length > 0 && <div>移除 {removing.join('、')}</div>}
+        </div>} confirmText="确认保存" loading={saving} onConfirm={handleSave} onCancel={() => setChangeReview(false)} />
       <ConfirmDialog
         open={Boolean(pendingAction)}
         title="放弃未保存的修改？"
@@ -652,9 +735,9 @@ export function UserDrawer({
       <ConfirmDialog
         open={enableOpen}
         title="启用账号"
-        message={`允许 ${detail?.user_principal_name} 重新登录？`}
+        message={`${activeOrg?.name} · 允许 ${detail?.user_principal_name} 重新登录？`}
         onCancel={() => setEnableOpen(false)}
-        onConfirm={() => handleToggleEnabled(true)}
+        onConfirm={() => void handleToggleEnabled(true)}
         loading={saving}
         confirmText="确认启用"
       />
@@ -663,7 +746,7 @@ export function UserDrawer({
         title="禁用用户"
         message={
           <>
-            确定禁用 <strong>{detail?.user_principal_name}</strong> 吗？
+            {activeOrg?.name} · 确定禁用 <strong>{detail?.user_principal_name}</strong> 吗？
           </>
         }
         requireCheckLabel={
@@ -685,38 +768,7 @@ export function UserDrawer({
         }}
         onConfirm={() => {
           if (hasAdminRoles) setAllowPrivilegedDisable(true)
-          void (async () => {
-            if (!detail || loading || saving) return
-            setSaving(true)
-            try {
-              const res = await api.updateUser(orgId, detail.id, {
-                account_enabled: false,
-                revoke_sessions: disableRevoke,
-                allow_privileged: hasAdminRoles || allowPrivilegedDisable,
-                target_upn: detail.user_principal_name,
-              })
-              markUsersPatched(orgId, [detail.id], { account_enabled: false })
-              if (disableRevoke) {
-                showToast(
-                  res.sessions_revoked ? '已禁用账号并撤销会话' : '账号已禁用，但会话未能撤销。请单独重试撤销会话。',
-                  res.sessions_revoked ? 'success' : 'warning',
-                )
-              } else {
-                showToast('已禁用', 'success')
-              }
-              setDisableOpen(false)
-              setAllowPrivilegedDisable(false)
-              onChanged()
-              await loadDetail(detail.id, true)
-            } catch (err: any) {
-              if (String(err?.message || '').includes('特权角色')) {
-                setAllowPrivilegedDisable(true)
-              }
-              showToast(err.message || '操作失败', 'error')
-            } finally {
-              setSaving(false)
-            }
-          })()
+          void handleToggleEnabled(false, hasAdminRoles || allowPrivilegedDisable)
         }}
       />
 
@@ -725,7 +777,7 @@ export function UserDrawer({
         title="撤销登录会话"
         message={
           <>
-            确定撤销 <strong>{detail?.user_principal_name}</strong> 的所有登录会话吗？对方将被强制下线。
+            {activeOrg?.name} · 确定撤销 <strong>{detail?.user_principal_name}</strong> 的所有登录会话吗？对方将被强制下线。
           </>
         }
         confirmText="确认撤销"
@@ -739,7 +791,7 @@ export function UserDrawer({
         title="删除用户"
         message={
           <>
-            确定将 <strong>{detail?.user_principal_name}</strong> 移入回收站吗？（30 天内可恢复）
+            {activeOrg?.name} · 确定将 <strong>{detail?.user_principal_name}</strong> 移入回收站吗？（30 天内可恢复）
           </>
         }
         confirmText="确认删除"

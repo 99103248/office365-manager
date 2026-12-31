@@ -4,8 +4,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, defer
 
 from app.core.security import (
     build_content_disposition,
@@ -17,10 +17,19 @@ from app.core.security import (
     verify_password,
     verify_totp_code,
 )
-from app.db.database import get_db
-from app.db.models import AdminUser, Organization, to_utc_iso
+from app.db.database import begin_sqlite_tx, get_db
+from app.db.models import (
+    AdminUser,
+    BatchTask,
+    Organization,
+    OrganizationSnapshot,
+    RegistrationCampaign,
+    RegistrationHold,
+    to_utc_iso,
+)
 from app.services.audit_service import record_audit
-from app.services.graph_client import GraphAPIError
+from app.services.fleet import background_org, get_scan, running_scans, start_scan
+from app.services.graph_client import GraphAPIError, graph_client
 from app.services.org_service import (
     DuplicateTenantWarningError,
     can_org_manage_roles,
@@ -48,6 +57,7 @@ from app.services.org_service import (
     test_organization,
     update_organization,
 )
+from app.services.overview import list_overview
 from app.services.user_service import list_activated_roles, list_directory_roles
 
 router = APIRouter(prefix="/api/orgs", tags=["组织管理"])
@@ -104,7 +114,15 @@ class IssueAppCredentialRequest(BaseModel):
 class OrgExportRequest(BaseModel):
     fmt: str = "csv"
     include_secrets: bool = False
+    count: Optional[int] = None
     password: Optional[str] = Field(default=None, max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
+
+
+class BackupRequest(BaseModel):
+    password: str = Field(..., max_length=256)
+    fmt: str = "json"
+    count: Optional[int] = None
     totp_code: Optional[str] = Field(default=None, max_length=16)
 
 
@@ -119,11 +137,56 @@ class TestCredentialsRequest(BaseModel):
     org_id: Optional[str] = None
 
 
+def _verify_admin_secret_export(
+    db: Session,
+    *,
+    admin: str,
+    ip: str,
+    rate_key: str,
+    password: Optional[str],
+    totp_code: Optional[str],
+    audit_prefix: str,
+) -> None:
+    login_rate_limiter.check(rate_key)
+    account = db.scalar(select(AdminUser).where(AdminUser.username == admin))
+    if not password or not account or not verify_password(password, account.password_hash):
+        login_rate_limiter.record_failure(rate_key)
+        record_audit(
+            "organization",
+            f"{audit_prefix}验证失败",
+            status="failed",
+            actor=admin,
+            ip_address=ip,
+            db=db,
+        )
+        raise HTTPException(status_code=400, detail="需要输入正确的当前管理员密码以导出应用密钥")
+    if account.totp_enabled and account.totp_secret_enc:
+        secret = cipher.decrypt(account.totp_secret_enc)
+        if not verify_totp_code(secret, totp_code):
+            login_rate_limiter.record_failure(rate_key)
+            record_audit(
+                "organization",
+                f"{audit_prefix}两步验证失败",
+                status="failed",
+                actor=admin,
+                ip_address=ip,
+                db=db,
+            )
+            raise HTTPException(status_code=400, detail="请输入有效的 6 位两步验证动态口令")
+    login_rate_limiter.reset(rate_key)
+
+
 @router.get("")
 def list_orgs(admin: str = Depends(get_current_admin), db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
+    # The switcher and search index never read encrypted credentials or large summary payloads.
     warn_days = get_secret_warning_days(db)
-    orgs = db.scalars(select(Organization).order_by(Organization.name.asc())).all()
-    return [serialize_org(o, secret_warn_days=warn_days) for o in orgs]
+    rows = db.execute(
+        select(Organization, OrganizationSnapshot.default_domain)
+        .options(defer(Organization.client_secret_enc), defer(Organization.cert_private_key_enc))
+        .outerjoin(OrganizationSnapshot)
+        .order_by(Organization.name)
+    )
+    return [serialize_org(org, secret_warn_days=warn_days, default_domain=domain) for org, domain in rows]
 
 
 @router.post("/generate-certificate")
@@ -162,6 +225,63 @@ def generate_org_certificate(
         "thumbprint": cert_bundle["thumbprint"],
         "expires_at": exp_iso,
     }
+
+
+@router.get("/overview")
+def overview(ids: str, admin: str = Depends(get_current_admin), db: Session = Depends(get_db)):
+    selected = list(dict.fromkeys(i for i in ids.split(",") if i))
+    if not 1 <= len(selected) <= 25:
+        raise HTTPException(400, "每页最多 25 个组织")
+    return {"items": list_overview(db, selected), "scans": running_scans()}
+
+
+@router.post("/scans/{kind}")
+@router.post("/fleet/{kind}", include_in_schema=False)
+async def scan_start(kind: str, admin: str = Depends(get_current_admin)):
+    try:
+        return start_scan(kind, admin).progress()
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/scans/{kind}")
+@router.get("/fleet/{kind}", include_in_schema=False)
+async def scan_status(kind: str, admin: str = Depends(get_current_admin)):
+    scan = get_scan(kind)
+    if not scan:
+        raise HTTPException(404, "检测记录已过期，请刷新组织列表")
+    return scan.progress()
+
+
+class FleetCancelRequest(BaseModel):
+    run_id: Optional[str] = None
+
+
+@router.delete("/scans/{kind}")
+@router.delete("/fleet/{kind}", include_in_schema=False)
+async def scan_stop(kind: str, run_id: str, admin: str = Depends(get_current_admin)):
+    scan = get_scan(kind)
+    if not scan or scan.id != run_id:
+        raise HTTPException(409, "检测任务已变化，请刷新")
+    if not scan.task.done():
+        scan.cancelled = True
+    return scan.progress()
+
+
+@router.post("/fleet/{kind}/cancel", include_in_schema=False)
+async def scan_cancel_alias(
+    kind: str,
+    run_id: Optional[str] = None,
+    payload: Optional[FleetCancelRequest] = None,
+    admin: str = Depends(get_current_admin),
+):
+    scan = get_scan(kind)
+    eff_run_id = run_id or (payload.run_id if payload else None)
+    if not scan or (eff_run_id is not None and scan.id != eff_run_id):
+        raise HTTPException(409 if eff_run_id is not None else 404, "检测任务已变化，请刷新")
+    if not scan.task.done():
+        scan.cancelled = True
+    return scan.progress()
 
 
 @router.post("")
@@ -223,6 +343,37 @@ def download_template(admin: str = Depends(get_current_admin)) -> Response:
     )
 
 
+@router.get("/export")
+def export_orgs_sanitized(
+    request: Request,
+    fmt: str = "csv",
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Response:
+    fmt_clean = (fmt or "csv").strip().lower()
+    if fmt_clean not in ("csv", "json"):
+        raise HTTPException(status_code=400, detail="导出格式仅支持 csv 或 json")
+    content = (
+        export_orgs_json(db, include_secrets=False)
+        if fmt_clean == "json"
+        else export_orgs_csv(db, include_secrets=False)
+    )
+    record_audit(
+        "organization",
+        "导出组织脱敏清单",
+        actor=admin,
+        detail=f"格式 {fmt_clean.upper()} · 已脱敏（不含密钥）",
+        ip_address=get_client_ip(request),
+        db=db,
+    )
+    media = "application/json; charset=utf-8" if fmt_clean == "json" else "text/csv; charset=utf-8"
+    return Response(
+        content=content.encode("utf-8"),
+        media_type=media,
+        headers={"Content-Disposition": f"attachment; filename=organizations_sanitized.{fmt_clean}"},
+    )
+
+
 @router.post("/export")
 def export_orgs(
     payload: OrgExportRequest,
@@ -236,75 +387,130 @@ def export_orgs(
 
     ip = get_client_ip(request)
     if payload.include_secrets:
-        rate_key = f"org_export:{ip}:{admin}"
-        login_rate_limiter.check(rate_key)
-        account = db.scalar(select(AdminUser).where(AdminUser.username == admin))
-        if not payload.password or not account or not verify_password(payload.password, account.password_hash):
-            login_rate_limiter.record_failure(rate_key)
-            record_audit(
-                "organization",
-                "导出组织密钥备份验证失败",
-                status="failed",
-                actor=admin,
-                ip_address=ip,
-                db=db,
-            )
-            raise HTTPException(status_code=400, detail="需要输入正确的当前管理员密码以导出应用密钥")
-        if account.totp_enabled and account.totp_secret_enc:
-            secret = cipher.decrypt(account.totp_secret_enc)
-            if not verify_totp_code(secret, payload.totp_code):
-                login_rate_limiter.record_failure(rate_key)
-                record_audit(
-                    "organization",
-                    "导出组织密钥备份两步验证失败",
-                    status="failed",
-                    actor=admin,
-                    ip_address=ip,
-                    db=db,
-                )
-                raise HTTPException(status_code=400, detail="请输入有效的 6 位两步验证动态口令")
-        login_rate_limiter.reset(rate_key)
+        _verify_admin_secret_export(
+            db,
+            admin=admin,
+            ip=ip,
+            rate_key=f"org_export:{ip}:{admin}",
+            password=payload.password,
+            totp_code=payload.totp_code,
+            audit_prefix="导出组织密钥备份",
+        )
+
+    begin_sqlite_tx(db)
+    actual_count = db.scalar(select(func.count(Organization.id))) or 0
+    if payload.count is not None and payload.count != actual_count:
+        raise HTTPException(status_code=409, detail="组织数量已变化，请刷新后重新确认")
+    content = (
+        export_orgs_json(db, include_secrets=payload.include_secrets)
+        if fmt_clean == "json"
+        else export_orgs_csv(db, include_secrets=payload.include_secrets)
+    )
+    db.commit()
 
     record_audit(
         "organization",
         "导出组织迁移备份（含密钥）" if payload.include_secrets else "导出组织脱敏清单",
         status="warning" if payload.include_secrets else "success",
         actor=admin,
-        detail=f"格式 {fmt_clean.upper()} · {'包含密钥' if payload.include_secrets else '已脱敏'}",
+        detail=f"格式 {fmt_clean.upper()} · {'包含密钥' if payload.include_secrets else '已脱敏'}，共 {actual_count} 个组织",
         ip_address=ip,
         db=db,
     )
     suffix = "backup" if payload.include_secrets else "sanitized"
-    if fmt_clean == "json":
-        json_text = export_orgs_json(db, include_secrets=payload.include_secrets)
-        return Response(
-            content=json_text.encode("utf-8"),
-            media_type="application/json; charset=utf-8",
-            headers={"Content-Disposition": f"attachment; filename=organizations_{suffix}.json"},
-        )
-    csv_text = export_orgs_csv(db, include_secrets=payload.include_secrets)
+    media = "application/json; charset=utf-8" if fmt_clean == "json" else "text/csv; charset=utf-8"
     return Response(
-        content=csv_text.encode("utf-8"),
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f"attachment; filename=organizations_{suffix}.csv"},
+        content=content.encode("utf-8"),
+        media_type=media,
+        headers={"Content-Disposition": f"attachment; filename=organizations_{suffix}.{fmt_clean}"},
     )
+
+
+@router.post("/backup")
+def backup_orgs(
+    payload: BackupRequest,
+    request: Request,
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Response:
+    fmt_clean = (payload.fmt or "json").strip().lower()
+    if fmt_clean not in ("json", "csv"):
+        raise HTTPException(status_code=400, detail="请选择 CSV 或 JSON")
+    ip = get_client_ip(request)
+    _verify_admin_secret_export(
+        db,
+        admin=admin,
+        ip=ip,
+        rate_key=f"org_backup:{ip}:{admin}",
+        password=payload.password,
+        totp_code=payload.totp_code,
+        audit_prefix="迁移备份",
+    )
+    # Keep count and encrypted rows in one SQLite snapshot.
+    begin_sqlite_tx(db)
+    actual_count = db.scalar(select(func.count(Organization.id))) or 0
+    if payload.count is not None and payload.count != actual_count:
+        raise HTTPException(status_code=409, detail="组织数量已变化，请刷新后重新确认")
+    content = (
+        export_orgs_json(db, include_secrets=True)
+        if fmt_clean == "json"
+        else export_orgs_csv(db, include_secrets=True)
+    )
+    db.commit()
+    record_audit(
+        "organization",
+        "导出组织迁移备份（含密钥）",
+        status="warning",
+        actor=admin,
+        detail=f"格式 {fmt_clean.upper()}，共 {actual_count} 个组织",
+        ip_address=ip,
+        db=db,
+    )
+    media = "application/json; charset=utf-8" if fmt_clean == "json" else "text/csv; charset=utf-8"
+    return Response(
+        content=content.encode("utf-8"),
+        media_type=media,
+        headers={"Content-Disposition": f"attachment; filename=organizations_{suffix}.{fmt_clean}" if (suffix := "backup") else ""},
+    )
+
+
+@router.get("/{org_id}/impact")
+def org_impact(org_id: str, admin: str = Depends(get_current_admin), db: Session = Depends(get_db)):
+    if not db.scalar(select(Organization.id).where(Organization.id == org_id)):
+        raise HTTPException(404, "组织不存在")
+    return {
+        "campaigns": db.scalar(
+            select(func.count()).select_from(RegistrationCampaign).where(RegistrationCampaign.org_id == org_id)
+        ),
+        "pending": db.scalar(
+            select(func.count()).select_from(RegistrationHold).where(RegistrationHold.org_id == org_id)
+        ),
+        "tasks": db.scalar(
+            select(func.count())
+            .select_from(BatchTask)
+            .where(BatchTask.org_id == org_id, BatchTask.status.in_(["pending", "running", "paused"]))
+        ),
+    }
 
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 @router.post("/import")
-async def import_orgs(
+def import_orgs(
     request: Request,
+    preview: bool = False,
     file: UploadFile = File(...),
     admin: str = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    raw = await file.read(MAX_UPLOAD_BYTES + 1)
+    raw = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="上传文件大小不能超过 10 MB")
     try:
-        result = import_orgs_file(db, raw, file.filename or "")
+        result = import_orgs_file(db, raw, file.filename or "", preview)
+        if preview:
+            return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     record_audit(
@@ -546,14 +752,24 @@ async def org_meta(
 @router.get("/{org_id}/summary")
 async def org_summary(
     org_id: str,
+    request: Request,
     refresh: bool = False,
+    background: bool = False,
     admin: str = Depends(get_current_admin),
 ) -> Dict[str, Any]:
     try:
+        if background:
+            async with background_org():
+                if await request.is_disconnected():
+                    raise HTTPException(499, "请求已取消")
+                return await get_tenant_summary(org_id, force_refresh=refresh, background=True)
         return await get_tenant_summary(org_id, force_refresh=refresh)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except GraphAPIError as exc:
+        if exc.status_code == 429:
+            creds, _ = get_org_credentials(org_id)
+            raise HTTPException(429, exc.message, headers={"Retry-After": str(int(graph_client.cooldown(creds)) + 1)})
         raise HTTPException(status_code=502, detail=exc.message)
 
 

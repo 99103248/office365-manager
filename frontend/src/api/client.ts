@@ -15,9 +15,11 @@ import type {
   IssuedAppCredentialResult,
   OrgAppCredentialsInventory,
   OrgAuthType,
+  OrgImpact,
   Organization,
   OrgMeta,
   OrgPermissionCheckResult,
+  OverviewResponse,
   PaginatedResponse,
   PublicAvailabilityResult,
   PublicRegisterConfig,
@@ -26,7 +28,10 @@ import type {
   RegistrationCampaignPayload,
   RegistrationCode,
   RegistrationRecord,
+  RegistrationReviewResult,
   RoleSummary,
+  Scan,
+  ScanKind,
   SkuInfo,
   SkuMappingItem,
   TenantSummary,
@@ -63,6 +68,11 @@ export class ApiError extends Error {
   }
 }
 
+export function uncertainWrite(err: unknown) {
+  return !(err instanceof ApiError) || err.status === 0 || err.status >= 500 ||
+    err.status === 408 || /结果.*(待核实|不确定|未知)|请勿重复|未确认/.test(err.message)
+}
+
 let onUnauthorized: (() => void) | null = null
 export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn
@@ -70,7 +80,24 @@ export function setUnauthorizedHandler(fn: () => void) {
 
 const enc = (segment: string) => encodeURIComponent(segment)
 
+// Transport replays of a single submission retain the same key. Never retry a write on a read timeout.
+const writes = new Set<string>()
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const method = options.method || 'GET'
+  if (method === 'GET' || path.endsWith('/check-availability')) return send<T>(path, options)
+  const key = method + ':' + path
+  if (writes.has(key)) throw new ApiError(409, '正在处理，请勿重复提交')
+  const operationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
+  writes.add(key)
+  try {
+    return await send<T>(path, { ...options, headers: { 'Idempotency-Key': operationId, ...options.headers } })
+  } finally {
+    writes.delete(key)
+  }
+}
+
+async function send<T>(path: string, options: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'XMLHttpRequest',
     ...(options.headers as Record<string, string> | undefined),
@@ -89,6 +116,9 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     })
   } catch (err: any) {
     if (err?.name === 'AbortError') throw err
+    if (options.method && !path.includes('/auth/') && !path.endsWith('/check-availability')) {
+      throw new ApiError(0, '连接中断，操作结果待核实。请先刷新查看，勿重复提交。')
+    }
     throw new ApiError(0, friendlyError(err?.message || 'NetworkError'))
   } finally {
     trackInflight(-1)
@@ -137,6 +167,9 @@ export async function requestText(path: string, options: RequestInit = {}): Prom
     })
   } catch (err: any) {
     if (err?.name === 'AbortError') throw err
+    if (options.method && !path.includes('/auth/') && !path.endsWith('/check-availability')) {
+      throw new ApiError(0, '连接中断，操作结果待核实。请先刷新查看，勿重复提交。')
+    }
     throw new ApiError(0, friendlyError(err?.message || 'NetworkError'))
   } finally {
     trackInflight(-1)
@@ -169,7 +202,7 @@ export async function downloadFile(
   path: string,
   fallbackName: string,
   extra: RequestInit = {},
-): Promise<{ totalCount?: number; exportedCount?: number }> {
+): Promise<Headers> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'XMLHttpRequest',
     ...(extra.headers as Record<string, string> | undefined),
@@ -221,11 +254,6 @@ export async function downloadFile(
     if (match && match[1]) filename = match[1]
   }
 
-  const totalRaw = resp.headers.get('X-Total-Count')
-  const exportedRaw = resp.headers.get('X-Exported-Count')
-  const totalCount = totalRaw ? Number(totalRaw) : undefined
-  const exportedCount = exportedRaw ? Number(exportedRaw) : undefined
-
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -234,7 +262,7 @@ export async function downloadFile(
   a.click()
   a.remove()
   URL.revokeObjectURL(url)
-  return { totalCount, exportedCount }
+  return resp.headers
 }
 
 export const api = {
@@ -364,11 +392,18 @@ export const api = {
     request<BatchPermissionCheckResult>('/api/orgs/check-permissions-all', {
       method: 'POST',
     }),
-  importOrgs: (file: File) => {
-    const fd = new FormData()
-    fd.append('file', file)
-    return request<{ added: number; errors: string[] }>('/api/orgs/import', { method: 'POST', body: fd })
-  },
+  overview: (ids: string[], signal?: AbortSignal) =>
+    request<OverviewResponse>(`/api/orgs/overview?ids=${ids.map(enc).join(',')}`, { signal }),
+  impact: (orgId: string, signal?: AbortSignal) =>
+    request<OrgImpact>(`/api/orgs/${enc(orgId)}/impact`, { signal }),
+  startScan: (kind: ScanKind) => request<Scan>(`/api/orgs/scans/${kind}`, { method: 'POST' }),
+  scanStatus: (kind: ScanKind, signal?: AbortSignal) => request<Scan>(`/api/orgs/scans/${kind}`, { signal }),
+  cancelScan: (scan: Scan) => request<Scan>(`/api/orgs/scans/${scan.kind}?run_id=${enc(scan.id)}`, { method: 'DELETE' }),
+  backupOrgs: (body: { password: string; fmt: 'csv' | 'json'; count: number; totp_code?: string }) =>
+    downloadFile('/api/orgs/backup', `organizations_backup.${body.fmt}`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   exportOrgs: (body: {
     fmt: 'csv' | 'json'
     include_secrets: boolean
@@ -383,10 +418,25 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
+  importOrgs: (file: File, preview = false) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<{ added: number; errors: string[]; names?: string[] }>(
+      preview ? '/api/orgs/import?preview=true' : '/api/orgs/import',
+      { method: 'POST', body: fd },
+    )
+  },
   globalSearchUsers: (q: string, signal?: AbortSignal) =>
     request<GlobalUserSearchHit[]>(`/api/orgs/search-users?q=${encodeURIComponent(q)}`, { signal }),
-  getOrgSummary: (orgId: string, refresh = false) =>
-    request<TenantSummary>(`/api/orgs/${enc(orgId)}/summary${refresh ? '?refresh=true' : ''}`),
+  searchUsersAcrossOrgs: (q: string, signal?: AbortSignal) =>
+    request<GlobalUserSearchHit[]>(`/api/orgs/search-users?q=${encodeURIComponent(q)}`, { signal }),
+  getOrgSummary: (orgId: string, refresh = false, signal?: AbortSignal, background = false) => {
+    const qs = new URLSearchParams()
+    if (refresh) qs.set('refresh', 'true')
+    if (background) qs.set('background', 'true')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<TenantSummary>(`/api/orgs/${enc(orgId)}/summary${suffix}`, { signal })
+  },
   getOrgDomains: (orgId: string, refresh = false) =>
     request<{ domains: DomainInfo[]; default_domain: string | null }>(
       `/api/orgs/${enc(orgId)}/domains${refresh ? '?refresh=true' : ''}`,
@@ -398,32 +448,8 @@ export const api = {
     if (refresh) qs.set('refresh', 'true')
     return request<RoleSummary[]>(`/api/orgs/${enc(orgId)}/roles?${qs.toString()}`)
   },
-  getOrgMeta: async (orgId: string, refresh = false): Promise<OrgMeta> => {
-    try {
-      return await request<OrgMeta>(`/api/orgs/${enc(orgId)}/meta${refresh ? '?refresh=true' : ''}`)
-    } catch (err: any) {
-      if (err instanceof ApiError && err.status === 404) {
-        // Fallback for older backends during local proxy debugging
-        const [dom, sku, role] = await Promise.allSettled([
-          api.getOrgDomains(orgId, refresh),
-          api.getOrgSkus(orgId, refresh),
-          api.getOrgRoles(orgId, true, refresh),
-        ])
-        const errors: OrgMeta['errors'] = {}
-        if (dom.status === 'rejected') errors.domains = dom.reason?.message || '域名读取失败'
-        if (sku.status === 'rejected') errors.skus = sku.reason?.message || '许可读取失败'
-        if (role.status === 'rejected') errors.roles = role.reason?.message || '角色读取失败'
-        return {
-          domains: dom.status === 'fulfilled' ? dom.value.domains : [],
-          default_domain: dom.status === 'fulfilled' ? dom.value.default_domain : null,
-          skus: sku.status === 'fulfilled' ? sku.value : [],
-          roles: role.status === 'fulfilled' ? role.value : [],
-          errors,
-        }
-      }
-      throw err
-    }
-  },
+  getOrgMeta: (orgId: string, refresh = false, signal?: AbortSignal) =>
+    request<OrgMeta>(`/api/orgs/${enc(orgId)}/meta${refresh ? '?refresh=true' : ''}`, { signal }),
   testCredentials: (body: {
     cloud_env: 'global' | 'china'
     tenant_id: string
@@ -450,10 +476,12 @@ export const api = {
       page?: number
       page_size?: number
       refresh?: boolean
+      expanded?: boolean
     },
     signal?: AbortSignal,
   ) => {
     const qs = new URLSearchParams()
+    qs.set('expanded', String(!!params.expanded))
     if (params.search) qs.set('search', params.search)
     if (params.role_id) qs.set('role_id', params.role_id)
     if (params.domain) qs.set('domain', params.domain)
@@ -465,11 +493,19 @@ export const api = {
     qs.set('page_size', String(params.page_size || 50))
     return request<PaginatedResponse<UserRow>>(`/api/orgs/${enc(orgId)}/users?${qs.toString()}`, { signal })
   },
+  verifyUsers: (orgId: string, ids: string[], signal?: AbortSignal) =>
+    request<UserRow[]>(`/api/orgs/${enc(orgId)}/users/verify?ids=${encodeURIComponent(ids.join(','))}`, { signal }),
   createUser: (orgId: string, body: Record<string, any>) =>
-    request<{ id: string; user_principal_name: string; password: string; warnings: string[] }>(
-      `/api/orgs/${enc(orgId)}/users`,
-      { method: 'POST', body: JSON.stringify(body) },
-    ),
+    request<{
+      id: string
+      user_principal_name: string
+      password: string
+      usage_location: string
+      warnings: string[]
+      license_status: string
+      role_status: string
+      status: string
+    }>(`/api/orgs/${enc(orgId)}/users`, { method: 'POST', body: JSON.stringify(body) }),
   getUserDetail: (orgId: string, userId: string) =>
     request<UserDetail>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}`),
   updateUser: (
@@ -486,6 +522,7 @@ export const api = {
       revoke_sessions?: boolean
       allow_privileged?: boolean
       target_upn?: string
+      original?: Record<string, string | boolean>
     },
   ) =>
     request<{ updated: boolean; fields?: string[]; sessions_revoked?: boolean; revoke_warning?: string }>(
@@ -495,15 +532,15 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
-  updateUserLicenses: (orgId: string, userId: string, target_sku_ids: string[]) =>
+  updateUserLicenses: (orgId: string, userId: string, target_sku_ids: string[], original_sku_ids?: string[]) =>
     request<{ added: string[]; removed: string[] }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/licenses`, {
       method: 'PUT',
-      body: JSON.stringify({ target_sku_ids }),
+      body: JSON.stringify({ target_sku_ids, original_sku_ids }),
     }),
-  updateUserRoles: (orgId: string, userId: string, role_definition_ids: string[]) =>
+  updateUserRoles: (orgId: string, userId: string, role_definition_ids: string[], original_role_ids?: string[]) =>
     request<{ added: string[]; removed: string[] }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/roles`, {
       method: 'PUT',
-      body: JSON.stringify({ role_definition_ids }),
+      body: JSON.stringify({ role_definition_ids, original_role_ids }),
     }),
   revokeUserSessions: (orgId: string, userId: string) =>
     request<{ revoked: boolean }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/revoke-sessions`, { method: 'POST' }),
@@ -519,7 +556,7 @@ export const api = {
       allow_privileged?: boolean
     },
   ) =>
-    request<{ total: number; success: number; fail: number; results: any[] }>(
+    request<{ total: number; success: number; fail: number; pending: number; results: any[] }>(
       `/api/orgs/${enc(orgId)}/users/quick-batch`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
@@ -532,13 +569,16 @@ export const api = {
   permanentDeleteUser: (orgId: string, userId: string) =>
     request<{ deleted: boolean }>(`/api/orgs/${enc(orgId)}/deleted-users/${enc(userId)}`, { method: 'DELETE' }),
   batchDeletedUsers: (orgId: string, user_ids: string[], action: 'restore' | 'permanent_delete') =>
-    request<{ total: number; success: number; fail: number; results?: { id: string; success: boolean; message?: string }[] }>(
-      `/api/orgs/${enc(orgId)}/deleted-users/batch`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ user_ids, action }),
-      },
-    ),
+    request<{
+      total: number
+      success: number
+      fail: number
+      pending: number
+      results?: { id: string; success: boolean; message?: string; pending?: boolean }[]
+    }>(`/api/orgs/${enc(orgId)}/deleted-users/batch`, {
+      method: 'POST',
+      body: JSON.stringify({ user_ids, action }),
+    }),
 
   // Tasks
   listTasks: (
@@ -556,15 +596,17 @@ export const api = {
     return request<PaginatedResponse<BatchTask>>(`/api/tasks${suffix}`, { signal })
   },
   getDeletionTargets: (id: number, retry: boolean, signal: AbortSignal) =>
-    request<string[]>('/api/tasks/' + id + '/deletion-targets?retry=' + retry, { signal }),
+    request<string[]>(`/api/tasks/${id}/deletion-targets?retry=${retry}`, { signal }),
   getTaskDetail: (
     taskId: number,
     signal?: AbortSignal,
-    filter: boolean | 'all' | 'success' | 'failed' = false,
+    filter: boolean | 'all' | 'success' | 'failed' | 'review' = false,
     extra?: { item_page?: number; item_search?: string; item_limit?: number },
   ) => {
     const qs = new URLSearchParams()
-    if (filter === true || filter === 'failed') {
+    if (filter === 'review' || filter === 'failed') {
+      qs.set('item_status', filter === 'review' ? 'review' : 'retryable')
+    } else if (filter === true) {
       qs.set('failed_only', 'true')
       qs.set('item_status', 'failed')
     } else if (filter === 'success') {
@@ -629,6 +671,11 @@ export const api = {
   getTurnstileSettings: () => request<TurnstileSettings>('/api/settings/turnstile'),
   updateTurnstileSettings: (body: { site_key: string; secret_key?: string; clear_secret?: boolean }) =>
     request<TurnstileSettings>('/api/settings/turnstile', { method: 'PUT', body: JSON.stringify(body) }),
+  reviewRegistration: (id: number, action: 'check' | 'repair' | 'release' | 'confirm', confirmation = '', object_id = '') =>
+    request<RegistrationReviewResult>(`/api/self-register/records/${id}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ action, confirmation, object_id }),
+    }),
   selfRegister: {
     listCampaigns: (signal?: AbortSignal) =>
       request<RegistrationCampaign[]>('/api/self-register/campaigns', { signal }),
@@ -682,15 +729,20 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    revokeCodes: (campaignId: string, code_ids: number[], revoked = true) =>
+    revokeCodes: (campaignId: string, code_ids: number[], versions: Record<number, string>, revoked = true) =>
       request<{ ok: boolean; updated: number }>(`/api/self-register/campaigns/${enc(campaignId)}/codes/revoke`, {
         method: 'POST',
-        body: JSON.stringify({ code_ids, revoked }),
+        body: JSON.stringify({ code_ids, versions, revoked }),
       }),
-    deleteCodes: (campaignId: string, code_ids: number[]) =>
+    deleteCodes: (campaignId: string, code_ids: number[], versions: Record<number, string>) =>
       request<{ ok: boolean; deleted: number }>(`/api/self-register/campaigns/${enc(campaignId)}/codes/delete`, {
         method: 'POST',
-        body: JSON.stringify({ code_ids }),
+        body: JSON.stringify({ code_ids, versions }),
+      }),
+    review: (id: number, action: 'check' | 'repair' | 'release' | 'confirm', confirmation = '', object_id = '') =>
+      request<RegistrationReviewResult>(`/api/self-register/records/${id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ action, confirmation, object_id }),
       }),
     listRecords: (
       params: { campaign_id?: string; status?: string; search?: string; page?: number; page_size?: number },

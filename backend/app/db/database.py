@@ -64,6 +64,13 @@ def db_session() -> Generator[Session, None, None]:
         session.close()
 
 
+def begin_sqlite_tx(db: Session, immediate: bool = False) -> None:
+    """Start an explicit SQLite snapshot/write transaction if the underlying driver connection is not already in one."""
+    conn = db.connection()
+    if not conn.connection.driver_connection.in_transaction:
+        conn.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
+
+
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency yielding a short-lived DB session."""
     session = get_session()

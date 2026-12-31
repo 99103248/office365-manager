@@ -1,22 +1,21 @@
 # Office365 Manager
 
-现代化的 Microsoft 365 / Office 365 多租户管理与批量运维平台（`v2.8.0`），基于 **FastAPI + React 18 + TypeScript + Tailwind CSS** 构建，前后端打包为单容器多架构镜像（`linux/amd64` / `linux/arm64`）。
+现代化的 Microsoft 365 / Office 365 多租户管理与批量运维平台（`v2.8.1`），基于 **FastAPI + React 18 + TypeScript + Tailwind CSS + SQLite** 构建，同时支持国际版与世纪互联，提供 Linux `amd64` 与 `arm64` 单容器多架构镜像。
 
-> 兼容原版 `office365-manager` 的 `config.json` 与 4 列 CSV 凭证一键导入，自动忽略旧密码哈希并使用 Fernet 加密存储租户密钥。
+[版本变更与升级检查](docs/v2.8.0.md) · [GitHub 仓库](https://github.com/99103248/office365-manager)
 
-## 核心功能
+## 核心功能与日常操作
 
-- **双云多租户托管与 2099 长效凭证在线轮换**：同时支持 **国际版 (Global)** 与 **世纪互联 (21Vianet)**；支持 **X.509 证书 (`client_assertion`)** 与 **客户端密钥** 双认证，敏感密钥/私钥采用 MultiFernet 加密落盘，常规页面永不回显明文；内置 **「长效凭证与轮换」** 模块，突破 Entra 网页端 24 个月限制，通过 Graph API `POST /v1.0/applications/{objectId}/addPassword` 或 `keyCredentials` 一键在线签发至 `2099-12-31` / `2299-12-31`（遇租户 `appManagementPolicy` 策略限制自动降级至最长允许期限并零停机热切换）；支持 CSV / JSON 批量导入与完整迁移备份导出（含管理员密码 + TOTP 二次核验与审计记录）。
-- **精细化用户与目录管理**：全局组织切换器、跨组织搜人（`⌘K` / `Ctrl+K`）、按显示名/UPN/邮箱/域名/目录角色/启用状态筛选、列表多选快捷批量操作（启用/禁用并踢下线/撤销会话/分配或回收许可/删除/Excel & CSV 导出）、单用户详情抽屉与 **30 天回收站**（支持批量恢复与彻底清除）。
-- **多入口自助注册（`/self-register` & `/r/{slug}`）**：支持创建多个公开注册入口并分别绑定目标租户、允许域名、默认许可、密码策略、通用口令/批量独立邀请码、邮箱前缀强查重（覆盖活跃用户/别名/邮件组/回收站）、许可余量预检与失败自动回滚、Cloudflare Turnstile 人机验证及 IP 限流防护。
-- **异步批量任务引擎（6 类）**：规则批量创建、CSV 导入创建（在线校验预览）、批量删除用户（全分页扫描目录角色与 PIM 资格防误删管理员、白名单与二次核对）、批量重置密码、批量分配/回收许可、批量启用/禁用。支持单步随机抖动错峰间隔、暂停、继续、终止、服务重启断点续跑与失败原因归类统计。
-- **敏感凭据保护与管理员 2FA**：常规导出不含密码，需要导出账号密码时需进入任务详情验证管理员密码（及 TOTP 动态口令）后领取，支持**阅后即焚**与定时自动擦除，全程记录审计日志。
-- **SKU 映射与审计**：内置 600+ 条 SKU 中文产品名映射，支持编辑、新增、导入 JSON/微软官方 Licensing CSV 与导出备份；可配置余量阈值、百分比阈值与密钥/证书到期预警天数；全量操作审计日志支持筛选与防公式注入 CSV 导出。
-- **深浅色主题**：支持跟随系统 / 浅色 / 深色模式，自适应桌面与移动端布局。
+- **双云多租户托管与 2099 长效凭证在线轮换**：同时支持 **国际版 (Global)** 与 **世纪互联 (21Vianet)**；支持 **X.509 证书 (`client_assertion`)** 与 **客户端密钥** 双认证，敏感密钥/私钥采用 MultiFernet 加密落盘，常规页面永不回显明文；内置 **「长效凭证与轮换」** 模块，突破 Entra 网页端 24 个月限制，通过 Graph API `POST /v1.0/applications/{objectId}/addPassword` 或 `keyCredentials` 一键在线签发至 `2099-12-31` / `2299-12-31`（遇租户 `appManagementPolicy` 策略限制自动降级至最长允许期限并零停机热切换）。
+- **持久化概况快照与共享请求预算**：默认每页 25 条，优先读取本地持久化概况快照（`OrganizationSnapshot`），按需补充可见组织；全进程共享 Graph 请求预算（`GraphGate`），支持可取消的后台巡检，保护开发版与教育版租户免受突发限流。
+- **精细化用户、直接许可校验与并发防冲突**：全局组织切换器（支持置顶与最近访问）、跨组织搜人（`⌘K` / `Ctrl+K`）、按角色/域名/启用状态筛选；编辑前后校验基准集合防并发覆盖冲突（HTTP 409），回收许可前自动区分直接分配与组继承许可；内置 **30 天回收站** 与管理员防误删保护。
+- **多入口自助注册与名额保留核实（`/self-register` & `/r/{slug}`）**：支持多公开入口、Turnstile 预检、通用口令与批量独立邀请码；当目录创建后许可结果待确认时，持久化保留名额（`RegistrationHold`）并后台轮询核实，绝不误退席位或误删账号。
+- **异步批量任务引擎（6 类）与待核实隔离**：支持规则创建、CSV 创建、批量删除、重置密码、分配/回收许可、批量启用/禁用；支持温和错峰间隔、暂停/继续/终止、服务重启断点恢复，并将结果未明项（`WriteUncertain`）独立隔离为「待核实」，防止盲目重放写入。
+- **敏感凭据保护与管理员 2FA**：常规组织清单导出不含密钥；导出含密钥/私钥的迁移备份或领取批量任务初始密码时，均需验证当前管理员密码及 **2FA TOTP 动态口令**（支持**阅后即焚**与定时自动擦除），审计日志全程脱敏留痕并支持流式完整导出校验。
 
 ## 界面预览
 
-以下截图取自生产环境真实运行界面（敏感租户名称、域名与用户账号信息已脱敏打码）：
+以下截图均来自隔离环境，组织、账号和任务为虚构示例。
 
 | 工作台（深色） | 工作台（浅色） |
 | :---: | :---: |
@@ -30,23 +29,32 @@
 | :---: | :---: |
 | ![批量任务中心](docs/screenshots/batch-tasks.png) | ![组织管理](docs/screenshots/organizations.png) |
 
-| 系统设置 · SKU 映射 |
-| :---: |
-| ![系统设置 SKU 映射](docs/screenshots/settings-sku.png) |
+| 自助注册 | 注册记录 |
+| :---: | :---: |
+| ![自助注册](docs/screenshots/registration.png) | ![注册记录](docs/screenshots/registration-records.png) |
 
-## 快速部署（推荐：Docker Compose + 镜像）
+| 手机组织页 | 手机用户页 | 手机注册记录 |
+| :---: | :---: | :---: |
+| ![手机组织页](docs/screenshots/organizations-mobile.png) | ![手机用户页](docs/screenshots/users-mobile.png) | ![手机注册记录](docs/screenshots/registration-mobile.png) |
+
+[查看系统设置与 SKU 映射](docs/screenshots/settings-sku.png)
+
+## Docker Compose 部署
+
+首次部署前建议通过交互输入设置管理员初始密码：
 
 ```bash
 mkdir -p office365 && cd office365
 curl -fsSL https://raw.githubusercontent.com/99103248/office365-manager/main/docker-compose.yml -o docker-compose.yml
-docker compose up -d
+read -rsp '管理员初始密码 ' ADMIN_PASSWORD && echo
+ADMIN_PASSWORD="${ADMIN_PASSWORD:?初始密码不能为空}" docker compose up -d
+unset ADMIN_PASSWORD
 ```
 
 默认镜像地址：
-- GHCR：`ghcr.io/99103248/office365-manager:latest`（同时提供 `:2.8.0`、`:2.8` 标签）
-- Docker Hub：配置 GitHub Secrets `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN` 后可由 GitHub Actions 自动同步多架构镜像
+- GHCR：`ghcr.io/99103248/office365-manager:latest`（同时提供 `:2.8.1`、`:2.8` 标签，支持通过 `O365_IMAGE` 固定版本或 `@sha256` 摘要）
 
-默认端口绑定为 `127.0.0.1:5000`，仅本机可访问，推荐配合 Caddy / Nginx 配置 HTTPS 反向代理：
+默认仅绑定 `127.0.0.1:5000`。通过 HTTPS 反向代理对外服务时，在 Compose 的环境配置中启用 `COOKIE_SECURE=true`，并按实际代理地址设置 `FORWARDED_ALLOW_IPS`：
 
 ```caddyfile
 m365.example.com {
@@ -55,7 +63,7 @@ m365.example.com {
 }
 ```
 
-> Caddy 默认自动注入 `X-Forwarded-For` 与 `X-Forwarded-Proto`，`docker-compose.yml` 已默认配置 `FORWARDED_ALLOW_IPS=127.0.0.1,172.16.0.0/12` 识别真实访客 IP。如需直接通过局域网或公网端口直连访问（无反向代理），请设置 `PORT_BIND=0.0.0.0:5000`、`FORWARDED_ALLOW_IPS=127.0.0.1` 并关闭 `COOKIE_SECURE`。新数据库默认账号和密码均为 `admin`，接入真实租户前请务必在「系统设置 → 安全」中修改密码。
+> Caddy 默认自动注入 `X-Forwarded-For` 与 `X-Forwarded-Proto`，`docker-compose.yml` 已默认配置 `FORWARDED_ALLOW_IPS=127.0.0.1,172.16.0.0/12` 识别真实访客 IP。首次初始化若使用默认账号，请在接入租户前进入「系统设置 → 安全」修改密码并开启两步验证。
 
 ## 环境变量
 
@@ -104,7 +112,7 @@ m365.example.com {
 
 - **突破 Entra 网页端 24 个月限制**：Microsoft Entra 管理中心网页端创建密钥最长仅支持 24 个月。在面板 **「组织管理 → 更多操作 → 长效凭证与轮换」** 中，可一键通过 Graph API `POST /v1.0/applications/{objectId}/addPassword` 或公钥证书 `keyCredentials` 签发自定义 `endDateTime`（支持 `2099-12-31T23:59:59Z`、`2299-12-31T23:59:59Z`、`10 年`、`5 年`、`2 年` 等）；若目标租户受 `appManagementPolicy` 寿命上限约束，系统会自动阶梯降级至该租户允许的最长有效期并执行 OAuth2 STS 实测与零停机热切换。
 - **X.509 证书认证（推荐）**：换取 Token 时采用 RFC 7523 `RS256` 签名 JWT `client_assertion`，网络全程零共享密钥传输，私钥与客户端密钥均在本地 SQLite 中经 MultiFernet 加密存储，常规界面永不回显明文。
-- **温和速率模式（防风控节流）**：面向开发版/教育版多全局场景，系统默认批量并发已调优为 `2`、单条操作间隔 `600 ms`（附带 `±30%` 随机抖动），跨租户连通性/权限巡检与全局搜人默认双路错峰执行，避免触发 Entra / Graph 反滥用限流。
+- **温和速率模式（防风控节流）**：面向开发版/教育版多全局场景，系统默认批量并发已调优为 `2`、单条操作间隔 `600 ms`（附带 `±30%` 随机抖动），配合 `GraphGate` 进程级请求预算与后台双路错峰巡检，避免触发 Entra / Graph 反滥用限流。
 
 ### 4. 多全局本地一键批量初始化脚本（免手点网页、防串号关联）
 
@@ -123,21 +131,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-multi-or
 ./scripts/bootstrap-multi-orgs.sh --end-date 2099-12-31
 ```
 
-全部全局循环跑完后，将生成的 `o365_orgs_import.json` 拖入面板 **「组织管理 → 导入 / 导出 → 导入配置」** 即可一次性加密入库（导入后请及时删除或加密归档本地 JSON 文件）。
+全部全局循环跑完后，将生成的 `o365_orgs_import.json` 拖入面板 **「组织管理 → 更多操作 → 导入 CSV / config.json」** 预览确认即可一次性加密入库（导入后请及时删除或加密归档本地 JSON 文件）。
 
 ## 本地开发
 
 ```bash
-# 后端
-cd backend && python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt
-ENABLE_API_DOCS=true DATA_DIR=$(pwd)/../data uvicorn app.main:app --reload --port 5000
+# 在仓库根目录运行后端与测试
+python3 -m venv backend/.venv
+source backend/.venv/bin/activate
+pip install -r backend/requirements-dev.txt
+pytest -q backend/tests
+ENABLE_API_DOCS=true DATA_DIR="$PWD/data" uvicorn app.main:app --app-dir backend --reload --port 5000
 
-# 测试
-pytest -v backend/tests
-
-# 前端
-cd frontend && npm install && npm run dev
+# 另开终端运行前端
+cd frontend
+npm ci
+npm run dev
 ```
 
 设置 `ENABLE_API_DOCS=true` 时，交互式 API 文档位于 `/docs`（生产环境默认关闭）。

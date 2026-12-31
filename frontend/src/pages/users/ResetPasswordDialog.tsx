@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react'
 import { Copy, Eye, EyeOff, KeyRound } from 'lucide-react'
-import { api } from '../../api/client'
+import { api, uncertainWrite } from '../../api/client'
 import { PasswordGeneratorInput } from '../../components/PasswordGeneratorInput'
 import { useToast } from '../../components/Toast'
+import { useOrg } from '../../context/OrgContext'
+import { usePasswordPolicy } from '../../lib/passwordPolicy'
 import { Button, Checkbox, CopyButton, Modal, Notice } from '../../ui'
 import { copyToClipboard, generateRandomPassword } from '../../utils/format'
 
@@ -25,11 +27,13 @@ export function ResetPasswordDialog({
   onDone?: () => void
 }) {
   const { showToast } = useToast()
+  const { activeOrg } = useOrg()
   const [password, setPassword] = useState('')
-  const [forceChange, setForceChange] = useState(true)
+  const { required: forceChange, setChoice: setForceChange, loading, error: policyError } = usePasswordPolicy(open)
   const [revokeSessions, setRevokeSessions] = useState(true)
   const [allowPrivileged, setAllowPrivileged] = useState(false)
   const [needsPrivilegedConfirm, setNeedsPrivilegedConfirm] = useState(false)
+  const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [result, setResult] = useState<{
@@ -46,14 +50,16 @@ export function ResetPasswordDialog({
   useEffect(() => {
     if (open) {
       setPassword(generateRandomPassword(14))
-      setForceChange(true)
+      setForceChange(undefined)
       setRevokeSessions(true)
       setAllowPrivileged(false)
       setNeedsPrivilegedConfirm(false)
+      setPending(false)
       setError('')
       setResult(null)
       setReveal(false)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, user?.id])
 
   useEffect(() => {
@@ -64,7 +70,7 @@ export function ResetPasswordDialog({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!user || saving) return
+    if (!user || saving || pending || loading) return
     const cleanPassword = password.trim()
     if (!cleanPassword) {
       setError('请输入新密码')
@@ -87,7 +93,7 @@ export function ResetPasswordDialog({
         allow_privileged: allowPrivileged,
         target_upn: user.user_principal_name,
       })
-      const revokedOk = Boolean(res.sessions_revoked)
+      const revokedOk = res.sessions_revoked !== false && Boolean(revokeSessions ? res.sessions_revoked ?? true : false)
       setResult({
         upn: user.user_principal_name,
         password: cleanPassword,
@@ -101,6 +107,7 @@ export function ResetPasswordDialog({
       }
       onDone?.()
     } catch (err: any) {
+      if (uncertainWrite(err)) setPending(true)
       const msg = err.message || '重置失败'
       if (msg.includes('特权角色') || msg.includes('管理员')) {
         setNeedsPrivilegedConfirm(true)
@@ -115,13 +122,13 @@ export function ResetPasswordDialog({
     <Modal
       open={open && Boolean(user)}
       title="重置密码"
-      subtitle={user ? `${user.display_name} · ${user.user_principal_name}` : undefined}
+      subtitle={user ? `${activeOrg?.name} · ${user.display_name} · ${user.user_principal_name}` : undefined}
       busy={saving}
       closeOnBackdrop={false}
       onClose={onClose}
       size="sm"
       footer={
-        result ? (
+        result || pending ? (
           <Button variant="primary" onClick={onClose}>
             完成
           </Button>
@@ -133,7 +140,7 @@ export function ResetPasswordDialog({
             <Button
               variant="primary"
               loading={saving}
-              disabled={showPrivilegedConfirm && !allowPrivileged}
+              disabled={loading || (showPrivilegedConfirm && !allowPrivileged)}
               type="submit"
               form="reset-pw-form"
             >
@@ -216,8 +223,10 @@ export function ResetPasswordDialog({
           </p>
         </div>
       ) : (
-        <form id="reset-pw-form" onSubmit={handleSubmit}>
-          <fieldset disabled={saving} className="space-y-3.5 min-w-0">
+        <form id="reset-pw-form" onSubmit={handleSubmit} className="space-y-3.5">
+          {pending && <Notice tone="warning">密码重置结果待核实。请勿重复提交或在确认前发放密码。</Notice>}
+          {policyError && <Notice tone="warning">默认策略未读取，请核对下方选项。</Notice>}
+          <fieldset disabled={saving || pending} className="space-y-3.5 min-w-0">
             {showPrivilegedConfirm && (
               <Notice tone="warning">
                 该用户拥有管理员角色

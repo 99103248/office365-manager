@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.db.database import db_session
@@ -59,6 +59,18 @@ def record_audit(
             s.add(entry)
 
 
+def masked_target(entry: AuditLog):
+    if entry.category == "self_register" and entry.action == "创建通用注册口令":
+        return "口令已隐藏"
+    return entry.target
+
+
+def masked_detail(entry: AuditLog):
+    if entry.category == "self_register" and entry.actor == "public":
+        return "历史记录已脱敏" if "注册码:" in (entry.detail or "") or "注册码：" in (entry.detail or "") else entry.detail
+    return entry.detail
+
+
 def list_audit_logs(
     db: Session,
     category: Optional[str] = None,
@@ -68,8 +80,9 @@ def list_audit_logs(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     page: int = 1,
-    page_size: int = 50,
-) -> Tuple[List[AuditLog], int]:
+    page_size: Optional[int] = 50,
+    expected_count: Optional[int] = None,
+) -> Tuple[Iterable[AuditLog], int]:
     stmt = select(AuditLog)
     count_stmt = select(func.count(AuditLog.id))
 
@@ -94,8 +107,11 @@ def list_audit_logs(
         pattern = f"%{search.strip()}%"
         cond = (
             AuditLog.action.ilike(pattern)
-            | AuditLog.target.ilike(pattern)
-            | AuditLog.detail.ilike(pattern)
+            | and_(or_(AuditLog.category != "self_register", AuditLog.action != "创建通用注册口令"),
+                   AuditLog.target.ilike(pattern))
+            | and_(or_(AuditLog.category != "self_register", AuditLog.actor != "public",
+                       and_(~AuditLog.detail.contains("注册码:"), ~AuditLog.detail.contains("注册码："))),
+                   AuditLog.detail.ilike(pattern))
             | AuditLog.org_name.ilike(pattern)
             | AuditLog.actor.ilike(pattern)
             | AuditLog.ip_address.ilike(pattern)
@@ -104,6 +120,11 @@ def list_audit_logs(
         count_stmt = count_stmt.where(cond)
 
     total = db.scalar(count_stmt) or 0
+    stmt = stmt.order_by(desc(AuditLog.timestamp), desc(AuditLog.id))
+    if page_size is None:
+        if expected_count is not None and expected_count != total:
+            return [], total
+        return db.scalars(stmt.execution_options(yield_per=500)), total
     offset = max(page - 1, 0) * page_size
-    items = list(db.scalars(stmt.order_by(desc(AuditLog.timestamp)).offset(offset).limit(page_size)).all())
+    items = list(db.scalars(stmt.offset(offset).limit(page_size)).all())
     return items, total

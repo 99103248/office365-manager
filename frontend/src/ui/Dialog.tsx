@@ -216,6 +216,7 @@ export function ConfirmDialog({
   danger = false,
   loading = false,
   loadingMessage,
+  disabled = false,
   requireText,
   requireCheckLabel,
   extra,
@@ -229,6 +230,7 @@ export function ConfirmDialog({
   cancelText?: string
   danger?: boolean
   loading?: boolean
+  disabled?: boolean
   loadingMessage?: string
   requireText?: string
   requireCheckLabel?: string
@@ -261,7 +263,7 @@ export function ConfirmDialog({
 
   const textOk = !requireText || typed.trim() === requireText
   const checkOk = !requireCheckLabel || checked
-  const canConfirm = !loading && textOk && checkOk
+  const canConfirm = !disabled && !loading && textOk && checkOk
 
   return (
     <Modal
@@ -296,7 +298,7 @@ export function ConfirmDialog({
           ) : (
             <Info className="w-5 h-5 text-blue-600 shrink-0 mt-0.5" />
           )}
-          <div className="min-w-0 flex-1">{message}</div>
+          <div className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{message}</div>
         </div>
 
         {extra}
@@ -342,6 +344,8 @@ export interface ResultItem {
   id: string
   label: string
   ok: boolean
+  pending?: boolean
+  completedStep?: boolean
   message?: string
 }
 
@@ -362,10 +366,13 @@ export function ResultDialog({
 }) {
   const [copied, setCopied] = useState(false)
   const okCount = items.filter((i) => i.ok).length
-  const failed = items.filter((i) => !i.ok)
+  const failed = items.filter(i => !i.ok && !i.pending)
+  const retryable = failed.filter(i => !i.completedStep)
+  const pending = items.filter(i => i.pending)
+  const unresolved = [...pending, ...failed]
 
   const handleCopyFailed = async () => {
-    const ok = await copyToClipboard(failed.map((f) => f.label).join('\n'))
+    const ok = await copyToClipboard(unresolved.map((f) => f.label).join('\n'))
     if (ok) {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1500)
@@ -380,19 +387,19 @@ export function ResultDialog({
       size="md"
       footer={
         <>
-          {failed.length > 0 && (
+          {unresolved.length > 0 && (
             <Button variant="secondary" icon={<Copy className="w-3.5 h-3.5" />} onClick={handleCopyFailed}>
-              {copied ? '已复制' : '复制失败账号'}
+              {copied ? '已复制' : '复制待处理账号'}
             </Button>
           )}
-          {failed.length > 0 && onRetryFailed && (
+          {retryable.length > 0 && onRetryFailed && (
             <Button
               variant="secondary"
               loading={retrying}
               icon={<RotateCcw className="w-3.5 h-3.5" />}
-              onClick={() => onRetryFailed(failed.map((f) => f.id))}
+              onClick={() => onRetryFailed(retryable.map((f) => f.id))}
             >
-              重试失败项 ({failed.length})
+              重试失败项 ({retryable.length})
             </Button>
           )}
           <Button variant="primary" onClick={onClose}>
@@ -411,14 +418,18 @@ export function ResultDialog({
               <AlertCircle className="w-3 h-3" /> 失败 {failed.length}
             </Badge>
           )}
+          {pending.length > 0 && <Badge tone="warning">待核实 {pending.length}</Badge>}
         </div>
-        {failed.length > 0 && (
+        {!!pending.length && <p className="text-sm text-amber-800">结果未返回，请先核对目录。重试会跳过待核实项和已部分完成项。</p>}
+        {unresolved.length > 0 && (
           <div className="border border-rose-200 rounded-xl overflow-hidden">
             <div className="max-h-64 overflow-y-auto divide-y divide-rose-100 scrollbar-thin">
-              {failed.map((item) => (
+              {unresolved.map((item) => (
                 <div key={item.id} className="px-3.5 py-2.5 bg-rose-50/40 text-xs space-y-0.5">
                   <div className="font-mono font-medium text-slate-900 break-all">{item.label}</div>
-                  <div className="text-rose-700 break-all">{item.message || '执行失败'}</div>
+                  <div className={item.pending ? 'text-amber-800 break-all' : 'text-rose-700 break-all'}>
+                    {item.pending ? '待核实 · ' : item.completedStep ? '部分完成 · ' : ''}{item.message || '执行失败'}
+                  </div>
                 </div>
               ))}
             </div>

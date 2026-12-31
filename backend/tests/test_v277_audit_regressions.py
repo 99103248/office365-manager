@@ -24,8 +24,6 @@ def test_h1_self_register_cleanup_404_replication_lag_never_falsely_refunds_code
     auth_client: TestClient, create_sample_org, monkeypatch
 ):
     org = create_sample_org("Audit H1 Org")
-    monkeypatch.setattr(self_register_service, "_CLEANUP_DELETE_DELAYS", (0.0, 0.0, 0.0))
-    monkeypatch.setattr(self_register_service, "_PURGE_RETRY_DELAYS", (0.0, 0.0))
 
     async def fake_get_all_pages(creds, path, params=None):
         if path == "/domains":
@@ -65,67 +63,74 @@ def test_h1_self_register_cleanup_404_replication_lag_never_falsely_refunds_code
         json={"count": 2, "prefix": "H1", "code_length": 8, "max_uses": 1},
     )
     assert batch_res.status_code == 200
-    code_transient_lag, code_unconfirmed = batch_res.json()["codes"]
+    code_confirmed_deleted, code_unconfirmed = batch_res.json()["codes"]
 
-    # Case A: First DELETE /users/{id} hits 404 due to replication lag (not in recycle bin),
-    # second DELETE /users/{id} succeeds -> soft_deleted=True, code IS safely refunded.
-    delete_attempts_a = {"count": 0}
+    # In v2.8.1 RegistrationHold architecture, failed license assignment holds the seat (409, status=partial)
+    # without issuing auto-DELETE, and admin release ONLY refunds once recycle-bin tombstone is confirmed.
+    tombstones: Dict[str, Any] = {}
+    seen_deletes: List[str] = []
 
-    async def fake_request_transient_lag(creds, method, path, params=None, json_body=None, extra_headers=None, allow_404=False):
+    async def fake_request_hold(creds, method, path, params=None, json_body=None, extra_headers=None, allow_404=False):
+        if method == "DELETE":
+            seen_deletes.append(path)
         if method == "GET" and path == "/organization":
             return {"value": [{"countryLetterCode": "US"}]}
         if method == "GET" and path in ("/users", "/groups"):
             return {"value": []}
         if method == "POST" and path == "/users":
-            return {"id": "uid-lag-ok"}
+            upn = (json_body or {}).get("userPrincipalName", "")
+            return {"id": "uid-lag-ok" if upn.startswith("alice.lag@") else "uid-lag-orphan"}
         if method == "POST" and path.endswith("/assignLicense"):
             raise GraphAPIError("License assignment failed permanently", status_code=400)
-        if method == "DELETE" and path == "/users/uid-lag-ok":
-            delete_attempts_a["count"] += 1
-            if delete_attempts_a["count"] == 1:
-                raise GraphAPIError("Resource not found due to replication lag", status_code=404)
+        if method == "GET" and path.startswith("/users/uid-lag-"):
             return None
-        if method == "GET" and path == "/directory/deletedItems/uid-lag-ok":
-            return None
-        if method == "DELETE" and path == "/directory/deletedItems/uid-lag-ok":
-            return None
+        if method == "GET" and path.startswith("/directory/deletedItems/"):
+            uid = path.rsplit("/", 1)[-1]
+            return tombstones.get(uid)
         return {"value": []}
 
-    monkeypatch.setattr(graph_client, "request", fake_request_transient_lag)
+    monkeypatch.setattr(graph_client, "request", fake_request_hold)
+
+    # Case A: Confirmed recycle-bin tombstone allows admin release to refund single-use code safely.
     res_a = auth_client.post(
         "/api/public/register/h1-rollback/submit",
-        json={"code": code_transient_lag, "prefix": "alice.lag", "domain": "contoso.com"},
+        json={"code": code_confirmed_deleted, "prefix": "alice.lag", "domain": "contoso.com"},
     )
-    assert res_a.status_code == 503
-    assert delete_attempts_a["count"] == 2
+    assert res_a.status_code == 409
+    assert seen_deletes == []
+    rec_a = next(
+        r
+        for r in auth_client.get("/api/self-register/records?status=partial").json()["items"]
+        if r["user_principal_name"] == "alice.lag@contoso.com"
+    )
+    tombstones["uid-lag-ok"] = {"id": "uid-lag-ok"}
+    rel_a = auth_client.post(
+        f"/api/self-register/records/{rec_a['id']}/review",
+        json={"action": "release", "confirmation": "alice.lag@contoso.com"},
+    )
+    assert rel_a.status_code == 200
     with db_session() as db:
-        c_row_a = db.scalar(select(RegistrationCode).where(RegistrationCode.code == code_transient_lag))
+        c_row_a = db.scalar(select(RegistrationCode).where(RegistrationCode.code == code_confirmed_deleted))
         assert c_row_a is not None and c_row_a.used_count == 0
 
-    # Case B: DELETE /users/{id} returns 404 on every retry AND /directory/deletedItems/{id} is 404
-    # -> deletion is NEVER confirmed, so soft_deleted=False and single-use code MUST NOT be refunded!
-    async def fake_request_persistent_lag(creds, method, path, params=None, json_body=None, extra_headers=None, allow_404=False):
-        if method == "GET" and path == "/organization":
-            return {"value": [{"countryLetterCode": "US"}]}
-        if method == "GET" and path in ("/users", "/groups"):
-            return {"value": []}
-        if method == "POST" and path == "/users":
-            return {"id": "uid-lag-orphan"}
-        if method == "POST" and path.endswith("/assignLicense"):
-            raise GraphAPIError("License assignment failed permanently", status_code=400)
-        if method == "DELETE" and path == "/users/uid-lag-orphan":
-            raise GraphAPIError("Resource not found on replica", status_code=404)
-        if method == "GET" and path == "/directory/deletedItems/uid-lag-orphan":
-            return None
-        return {"value": []}
-
-    monkeypatch.setattr(graph_client, "request", fake_request_persistent_lag)
+    # Case B: Active user 404 due to replication lag AND /directory/deletedItems/{id} is 404 (None)
+    # -> deletion is NEVER confirmed, so single-use code MUST NOT be refunded!
     res_b = auth_client.post(
         "/api/public/register/h1-rollback/submit",
         json={"code": code_unconfirmed, "prefix": "bob.orphan", "domain": "contoso.com"},
     )
-    assert res_b.status_code == 503
-    assert "未能自动撤销" in res_b.json()["detail"]
+    assert res_b.status_code == 409
+    rec_b = next(
+        r
+        for r in auth_client.get("/api/self-register/records?status=partial").json()["items"]
+        if r["user_principal_name"] == "bob.orphan@contoso.com"
+    )
+    rel_b = auth_client.post(
+        f"/api/self-register/records/{rec_b['id']}/review",
+        json={"action": "release", "confirmation": "bob.orphan@contoso.com"},
+    )
+    assert rel_b.status_code == 409
+    assert "无法确认原账号已移入回收站" in rel_b.json()["detail"]
     with db_session() as db:
         c_row_b = db.scalar(select(RegistrationCode).where(RegistrationCode.code == code_unconfirmed))
         assert c_row_b is not None and c_row_b.used_count == 1

@@ -11,6 +11,9 @@ class TTLCache:
         self._data: Dict[str, Tuple[float, Any]] = {}
         self._lock = threading.RLock()
         self._max_entries = max_entries
+        self.hits = 0
+        self.misses = 0
+        self._forced = set()
         self._inflight: Dict[Tuple[asyncio.AbstractEventLoop, str], asyncio.Future] = {}
 
     def _prune_expired_locked(self, now: float) -> None:
@@ -23,11 +26,14 @@ class TTLCache:
         with self._lock:
             entry = self._data.get(key)
             if entry is None:
+                self.misses += 1
                 return None
             exp, value = entry
             if exp <= now:
                 self._data.pop(key, None)
+                self.misses += 1
                 return None
+            self.hits += 1
             return value
 
     def set(self, key: str, value: Any, ttl_seconds: float = 60.0) -> None:
@@ -73,6 +79,7 @@ async def get_or_load_async(
     loader: Callable[[], Awaitable[Any]],
     force_refresh: bool = False,
     on_store: Optional[Callable[[], None]] = None,
+    on_failure: Optional[Callable[[Exception], None]] = None,
 ) -> Any:
     """Return cached value or coalesce concurrent async loads without propagating caller cancellation."""
     loop = asyncio.get_running_loop()
@@ -84,8 +91,10 @@ async def get_or_load_async(
             if cached is not None:
                 return cached
         existing = cache._inflight.get(flight_key)
-        if existing is None or force_refresh:
+        if existing is None or (force_refresh and existing not in cache._forced):
             fut = loop.create_future()
+            if force_refresh:
+                cache._forced.add(fut)
             cache._inflight[flight_key] = fut
             is_owner = True
         else:
@@ -94,9 +103,17 @@ async def get_or_load_async(
     if is_owner:
         async def _execute() -> None:
             try:
-                result = await loader()
+                try:
+                    result = await loader()
+                except Exception as exc:
+                    with cache._lock:
+                        if on_failure is not None and cache._inflight.get(flight_key) is fut:
+                            on_failure(exc)
+                    raise
+                # A write or explicit refresh may have superseded this load while awaiting Graph.
                 with cache._lock:
                     if cache._inflight.get(flight_key) is fut:
+                        # Publish dependent entries only while this load still owns the key.
                         if on_store is not None:
                             on_store()
                         cache.set(key, result, ttl_seconds=ttl_seconds)
@@ -108,6 +125,7 @@ async def get_or_load_async(
                     fut.exception()
             finally:
                 with cache._lock:
+                    cache._forced.discard(fut)
                     if cache._inflight.get(flight_key) is fut:
                         cache._inflight.pop(flight_key, None)
 
@@ -116,19 +134,41 @@ async def get_or_load_async(
     return await asyncio.shield(fut)
 
 
-org_cache = TTLCache()
+org_cache = TTLCache(max_entries=6000)
+user_cache = TTLCache(max_entries=800)
+
+
+def expire_inventory(*, mappings=True):
+    """Only derived labels, thresholds and display rows depend on these settings."""
+    if mappings:
+        user_cache.clear()
+    with org_cache._lock:
+        keys = list(org_cache._data) + [flight[1] for flight in org_cache._inflight]
+        for key in keys:
+            if key.endswith((":skus", ":summary")) or (mappings and key.endswith(":sku_names")):
+                org_cache.delete(key)
 
 
 def invalidate_org_cache(org_id: Optional[str]) -> None:
     if not org_id:
         return
     org_cache.invalidate_prefix(f"{org_id}:")
+    user_cache.invalidate_prefix(f"{org_id}:")
 
 
 def invalidate_org_user_cache(org_id: Optional[str], include_roles: bool = False) -> None:
     """Invalidate volatile user/license/recycle/summary caches while preserving static org metadata."""
     if not org_id:
         return
+    from sqlalchemy import update
+    from app.db import database
+    from app.db.models import OrganizationSnapshot
+
+    user_cache.invalidate_prefix(f"{org_id}:")
+    if database.engine is not None:
+        with database.db_session() as db:
+            db.execute(update(OrganizationSnapshot).where(OrganizationSnapshot.org_id == org_id)
+                       .values(stale=True))
     prefixes = [
         f"{org_id}:users_page:",
         f"{org_id}:users_cursor:",
@@ -136,6 +176,7 @@ def invalidate_org_user_cache(org_id: Optional[str], include_roles: bool = False
         f"{org_id}:deleted_users",
         f"{org_id}:summary",
         f"{org_id}:skus",
+        f"{org_id}:subscribed",
     ]
     if include_roles:
         prefixes.extend([

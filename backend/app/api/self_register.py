@@ -8,6 +8,8 @@ from sqlalchemy.orm import Session
 from app.core.security import build_content_disposition, get_client_ip, get_current_admin
 from app.db.database import get_db
 from app.services.audit_service import record_audit
+from app.services.graph_client import GraphAPIError
+from app.services.registration_review import review
 from app.services.self_register_service import (
     batch_generate_codes,
     check_prefix_availability,
@@ -26,6 +28,7 @@ from app.services.self_register_service import (
     revoke_codes,
     submit_public_registration,
     update_campaign,
+    validate_publication,
 )
 
 router = APIRouter(prefix="/api", tags=["自助注册"])
@@ -74,6 +77,7 @@ class BatchGenerateCodesRequest(BaseModel):
 
 class CodeIdsRequest(BaseModel):
     code_ids: List[int]
+    versions: Optional[Dict[int, str]] = None
     revoked: bool = True
 
 
@@ -105,7 +109,7 @@ def api_list_campaigns(
 
 
 @router.post("/self-register/campaigns")
-def api_create_campaign(
+async def api_create_campaign(
     payload: CampaignPayload,
     request: Request,
     admin: str = Depends(get_current_admin),
@@ -113,6 +117,7 @@ def api_create_campaign(
 ) -> Dict[str, Any]:
     try:
         data = payload.model_dump(exclude_unset=True)
+        await validate_publication(db, data)
         created = create_campaign(db, data)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -143,7 +148,7 @@ def api_get_campaign(
 
 
 @router.put("/self-register/campaigns/{campaign_id}")
-def api_update_campaign(
+async def api_update_campaign(
     campaign_id: str,
     payload: CampaignPayload,
     request: Request,
@@ -152,6 +157,7 @@ def api_update_campaign(
 ) -> Dict[str, Any]:
     try:
         data = payload.model_dump(exclude_unset=True)
+        await validate_publication(db, data, campaign_id)
         updated = update_campaign(db, campaign_id, data)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -256,7 +262,7 @@ def api_create_shared_code(
         "self_register",
         "创建通用注册口令",
         actor=admin,
-        target=created["code"],
+        target=f"口令 #{created['id']}",
         detail=f"入口 ID: {campaign_id} | 上限: {payload.max_uses or '不限'}",
         ip_address=get_client_ip(request),
         db=db,
@@ -308,7 +314,7 @@ def api_revoke_codes(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     try:
-        count = revoke_codes(db, campaign_id, payload.code_ids, revoked=payload.revoked)
+        count = revoke_codes(db, campaign_id, payload.code_ids, revoked=payload.revoked, versions=payload.versions)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     record_audit(
@@ -332,7 +338,7 @@ def api_delete_codes(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     try:
-        count = delete_codes(db, campaign_id, payload.code_ids)
+        count = delete_codes(db, campaign_id, payload.code_ids, versions=payload.versions)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     record_audit(
@@ -392,6 +398,22 @@ def api_list_records(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     return list_records(db, campaign_id, status_filter, search, page, page_size)
+
+
+class ReviewRequest(BaseModel):
+    action: str = "check"
+    confirmation: str = ""
+    object_id: str = ""
+
+
+@router.post("/self-register/records/{record_id}/review")
+async def review_registration(record_id: int, payload: ReviewRequest, admin: str = Depends(get_current_admin)):
+    try:
+        return await review(record_id, actor=admin, **payload.model_dump())
+    except GraphAPIError as exc:
+        raise HTTPException(409, exc.message) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/self-register/records/export")
@@ -462,5 +484,6 @@ async def api_public_submit_registration(
         display_name_raw=payload.display_name,
         password_raw=payload.password,
         turnstile_token=payload.turnstile_token,
+        operation_id=request.headers.get("idempotency-key"),
         client_ip=get_client_ip(request),
     )

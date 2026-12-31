@@ -36,6 +36,7 @@ def test_users_crud_roles_sessions_and_recycle_bin(auth_client, create_sample_or
                 "accountEnabled": True,
                 "usageLocation": "",
                 "assignedLicenses": [{"skuId":"sku-e3"}],
+                "licenseAssignmentStates": [{"skuId": "sku-e3", "assignedByGroup": None}],
             }
         if method == "POST" and endpoint == "/users":
             return {"id": "u-new", "userPrincipalName": json_body["userPrincipalName"]}
@@ -116,7 +117,7 @@ def test_users_crud_roles_sessions_and_recycle_bin(auth_client, create_sample_or
     # Update licenses (removes sku-e3, adds sku-e5; ensures usageLocation patched)
     lic_upd = auth_client.put(
         f"/api/orgs/{org['id']}/users/u1/licenses",
-        json={"target_sku_ids": ["sku-e5"]},
+        json={"target_sku_ids": ["sku-e5"], "original_sku_ids": ["sku-e3"]},
     )
     assert lic_upd.status_code == 200
     assert lic_upd.json()["added"] == ["sku-e5"]
@@ -313,6 +314,11 @@ def test_quick_batch_licenses_use_graph_batch_and_handle_missing_location(auth_c
         req_calls.append((method, endpoint))
         if method == "GET" and endpoint == "/organization":
             return {"value": [{"countryLetterCode": "CN"}]}
+        if method == "GET" and endpoint == "/users":
+            assert "licenseAssignmentStates" in params["$select"]
+            return {"value": [{"id": uid, "assignedLicenses": [{"skuId": "sku-e3"}],
+                               "licenseAssignmentStates": [{"skuId": "sku-e3", "assignedByGroup": None}]}
+                              for uid in ("u1", "u2")]}
         if method == "POST" and endpoint == "/users/u-noloc/assignLicense":
             return {}
         return {}
@@ -513,3 +519,32 @@ def test_admin_group_upn_protection_encoding_and_clear_names(auth_client, create
     )
     assert clr.status_code == 200
     assert seen_patches[-1] == {"givenName": None, "surname": None}
+
+
+def test_verify_changed_users_is_bounded_and_does_not_read_metadata(auth_client, create_sample_org, monkeypatch):
+    from app.services.graph_client import graph_client
+    org = create_sample_org()
+    url = f"/api/orgs/{org['id']}/users/verify"
+    calls = []
+
+    async def directory(creds, method, path, params):
+        assert method == "GET" and path == "/users"
+        calls.append(params["$filter"])
+        assert params["$top"] <= 15
+        return {"value": [{"id": "u1", "userPrincipalName": "u1@demo.test",
+                           "accountEnabled": False, "assignedLicenses": []}]} if len(calls) == 1 else {"value": []}
+
+    monkeypatch.setattr(graph_client, "request", directory)
+    ids = ",".join(f"u{i}" for i in range(20))
+    assert auth_client.get(url, params={"ids": ids + ",u20"}).status_code == 400
+    assert auth_client.get(url, params={"ids": "u1,bad/id"}).status_code == 400
+    rows = auth_client.get(url, params={"ids": ids}).json()
+    assert len(calls) == 2 and len(rows) == 1 and rows[0]["account_enabled"] is False
+    assert rows[0]["roles_unknown"]
+
+    async def incomplete(*args, **kwargs):
+        return {"value": [{"id": "u1"}]}
+
+    monkeypatch.setattr(graph_client, "request", incomplete)
+    assert auth_client.get(url, params={"ids": "u1"}).status_code == 502
+

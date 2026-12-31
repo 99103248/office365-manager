@@ -42,7 +42,6 @@ function TenantUsers() {
   const [drawerUserId, setDrawerUserId] = useState<string | null>(null)
   const [drawerSeed, setDrawerSeed] = useState<UserRow | null>(null)
   const [drawerRefreshNonce, setDrawerRefreshNonce] = useState(0)
-  const [recycleEnabled, setRecycleEnabled] = useState(false)
   const [resetTarget, setResetTarget] = useState<{
     id: string
     display_name: string
@@ -51,8 +50,8 @@ function TenantUsers() {
   } | null>(null)
 
   const { data: meta, error: metaError, loading: metaLoading, refetch: refetchMeta } = useQuery<OrgMeta>(
-    activeOrgId ? `meta:${activeOrgId}` : null,
-    (_, refresh) => api.getOrgMeta(activeOrgId, refresh),
+    activeOrgId && activeTab === 'active' ? `meta:${activeOrgId}` : null,
+    (signal, refresh) => api.getOrgMeta(activeOrgId, refresh, signal),
     { staleTime: 300_000, keepPrevious: false },
   )
 
@@ -66,21 +65,8 @@ function TenantUsers() {
     setDrawerUserId(deepUser)
     setSearchParams({}, { replace: true })
   }, [searchParams, activeOrgId, setSearchParams])
-
-  // Delay recycle bin count fetch so active users & meta load without Graph contention
-  useEffect(() => {
-    if (activeTab === 'deleted') {
-      setRecycleEnabled(true)
-      return
-    }
-    setRecycleEnabled(false)
-    if (!activeOrgId) return
-    const timer = window.setTimeout(() => setRecycleEnabled(true), 2500)
-    return () => window.clearTimeout(timer)
-  }, [activeOrgId, activeTab])
-
   const { data: deletedList } = useQuery<DeletedUser[]>(
-    activeOrgId && (activeTab === 'deleted' || recycleEnabled) ? `recycle:${activeOrgId}` : null,
+    activeOrgId && activeTab === 'deleted' ? `recycle:${activeOrgId}` : null,
     (signal, refresh) => api.listDeletedUsers(activeOrgId, signal, refresh),
     { staleTime: 300_000, keepPrevious: false },
   )
@@ -170,7 +156,7 @@ function TenantUsers() {
       />
 
 
-      {(metaError || metaErrNames.length > 0 || (!metaLoading && !defaultDomain)) && (
+      {activeTab === 'active' && (metaError || metaErrNames.length > 0 || (!metaLoading && !defaultDomain)) && (
         <Notice
           tone="warning"
           action={
@@ -237,16 +223,20 @@ function TenantUsers() {
               account_enabled: true,
               usage_location: created.usage_location || '',
               created_at: new Date().toISOString(),
-              roles: [],
+              roles: created.roles,
+              roles_unknown: created.rolePending,
+              licenses_unknown: created.licensePending,
               licenses: created.sku_ids.map((sid) => ({
                 sku_id: sid,
                 product_name: (meta?.skus || []).find((s) => s.sku_id === sid)?.product_name || sid,
               })),
             })
           }
-          invalidate(`users:${activeOrgId}`)
-          invalidate(`meta:${activeOrgId}`)
+          invalidate(`users:${activeOrgId}:`, false, !!created?.id)
+          if (created?.sku_ids.length || created?.licensePending) invalidate(`meta:${activeOrgId}`)
           invalidate(`summary:${activeOrgId}`)
+          invalidate('overview:', false, true)
+          invalidate('dashboard:', false, true)
         }}
       />}
 
@@ -264,11 +254,13 @@ function TenantUsers() {
           setDrawerUserId(null)
           setDrawerSeed(null)
         }}
-        onChanged={() => {
-          invalidate(`users:${activeOrgId}`)
-          invalidate(`recycle:${activeOrgId}`)
-          invalidate(`meta:${activeOrgId}`)
+        onChanged={(kind) => {
+          invalidate(`users:${activeOrgId}:`, false, kind !== 'roles')
+          if (kind === 'delete') invalidate(`recycle:${activeOrgId}`)
+          if (kind === 'licenses' || kind === 'delete' || kind === 'roles') invalidate(`meta:${activeOrgId}`)
           invalidate(`summary:${activeOrgId}`)
+          invalidate('overview:', false, true)
+          invalidate('dashboard:', false, true)
         }}
         onResetPassword={(u) => setResetTarget(u)}
         refreshNonce={drawerRefreshNonce}

@@ -66,6 +66,8 @@ class Organization(Base):
     api_last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     api_latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     api_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    permission_status: Mapped[Optional[str]] = mapped_column(String(16))
+    permission_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
     # Decoupled permission health, privilege mode, credential expiry & lightweight dashboard KPI snapshots
     perm_status: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)  # full | partial | error
@@ -259,3 +261,36 @@ class RegistrationRecord(Base):
     message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class RegistrationHold(Base):
+    """A quota reservation. Survives process death, never contains passwords."""
+
+    __tablename__ = "registration_holds"
+    record_id: Mapped[int] = mapped_column(ForeignKey("registration_records.id"), primary_key=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), index=True)
+    campaign_id: Mapped[str] = mapped_column(ForeignKey("registration_campaigns.id"), index=True)
+    code_id: Mapped[int] = mapped_column(ForeignKey("registration_codes.id"), index=True)
+    tenant_key: Mapped[str] = mapped_column(String(256))
+    target: Mapped[str] = mapped_column(String(512), unique=True)
+    object_id: Mapped[Optional[str]] = mapped_column(String(128))
+    step: Mapped[str] = mapped_column(String(32), default="creating")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    check_after: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class SubmittedOperation(Base):
+    __tablename__ = "submitted_operations"
+    key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class OrganizationSnapshot(Base):
+    """Last confirmed inventory totals only. Never used to authorize a mutation."""
+    __tablename__ = "organization_snapshots"
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), primary_key=True)
+    config_version: Mapped[str] = mapped_column(String(64))
+    default_domain: Mapped[Optional[str]] = mapped_column(String(255))
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    stale: Mapped[bool] = mapped_column(Boolean, default=False)
+    totals_json: Mapped[str] = mapped_column(Text)
