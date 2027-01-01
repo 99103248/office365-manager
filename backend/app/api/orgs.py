@@ -52,8 +52,10 @@ from app.services.org_service import (
     list_org_app_credentials,
     list_org_groups,
     org_csv_template,
+    poll_org_device_code_auth,
     resolve_credential_target_end_dt,
     serialize_org,
+    start_org_device_code_auth,
     test_all_organizations,
     test_credentials,
     test_organization,
@@ -111,6 +113,10 @@ class IssueAppCredentialRequest(BaseModel):
     reveal_secret_once: bool = False
     password: Optional[str] = Field(default=None, max_length=256)
     totp_code: Optional[str] = Field(default=None, max_length=16)
+
+
+class DeviceCodePollRequest(BaseModel):
+    session_id: str = Field(..., min_length=8, max_length=128)
 
 
 class OrgExportRequest(BaseModel):
@@ -871,17 +877,110 @@ async def org_roles(
 async def get_org_app_credentials(
     org_id: str,
     response: Response,
+    refresh: bool = False,
     admin: str = Depends(get_current_admin),
 ) -> Dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     try:
-        return await list_org_app_credentials(org_id)
+        return await list_org_app_credentials(org_id, force_refresh=refresh)
     except ValueError as exc:
         code = 404 if "未找到指定组织" in str(exc) else 400
         raise HTTPException(status_code=code, detail=str(exc))
     except GraphAPIError as exc:
         code = 403 if exc.status_code == 403 else 502
         raise HTTPException(status_code=code, detail=exc.message)
+
+
+@router.post("/{org_id}/app-credentials/device-auth/start")
+async def start_org_credential_device_auth(
+    org_id: str,
+    request: Request,
+    response: Response,
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    ip = get_client_ip(request)
+    try:
+        res = await start_org_device_code_auth(org_id=org_id, admin=admin)
+    except ValueError as exc:
+        code = 404 if "未找到指定组织" in str(exc) else 400
+        raise HTTPException(status_code=code, detail=str(exc))
+    except GraphAPIError as exc:
+        raise HTTPException(status_code=502, detail=exc.message)
+
+    record_audit(
+        "organization",
+        "发起在线设备码权限补齐会话",
+        actor=admin,
+        org_id=org_id,
+        org_name=res.get("org_name") or org_id,
+        detail=f"cloud_env={res.get('cloud_env')}, user_code={res.get('user_code')}",
+        ip_address=ip,
+        db=db,
+    )
+    return res
+
+
+@router.post("/{org_id}/app-credentials/device-auth/poll")
+async def poll_org_credential_device_auth(
+    org_id: str,
+    payload: DeviceCodePollRequest,
+    request: Request,
+    response: Response,
+    admin: str = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    ip = get_client_ip(request)
+    try:
+        res = await poll_org_device_code_auth(
+            org_id=org_id,
+            session_id=payload.session_id,
+            admin=admin,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        record_audit(
+            "organization",
+            "在线设备码补齐权限缺权拒绝",
+            status="failed",
+            actor=admin,
+            org_id=org_id,
+            detail=str(exc),
+            ip_address=ip,
+            db=db,
+        )
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        code = 404 if "未找到指定组织" in str(exc) else 400
+        raise HTTPException(status_code=code, detail=str(exc))
+    except GraphAPIError as exc:
+        raise HTTPException(status_code=502, detail=exc.message)
+
+    if res.get("status") == "completed":
+        granted = res.get("newly_granted_permissions") or []
+        detail_parts = [
+            f"admin_upn={res.get('admin_upn') or 'unknown'}",
+            f"new_perms={','.join(granted) if granted else 'none'}",
+            f"owner_bound={res.get('owner_bound')}",
+            f"user_admin={res.get('user_admin_assigned')}",
+        ]
+        if res.get("user_admin_warning"):
+            detail_parts.append("ua_warning=true")
+        record_audit(
+            "organization",
+            "在线设备码一键补齐应用权限与 OwnedBy 自管授权",
+            status="warning" if res.get("user_admin_warning") else "success",
+            actor=admin,
+            org_id=org_id,
+            org_name=res.get("org_name") or org_id,
+            detail=", ".join(detail_parts),
+            ip_address=ip,
+            db=db,
+        )
+    return res
 
 
 @router.post("/{org_id}/app-credentials/issue")

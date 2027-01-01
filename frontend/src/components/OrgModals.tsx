@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   Eye,
   EyeOff,
   FileDown,
@@ -29,6 +30,8 @@ import type {
   IssuedAppCredentialResult,
   OrgAppCredentialsInventory,
   OrgAuthType,
+  OrgDeviceCodeAuthPollResult,
+  OrgDeviceCodeAuthStartResult,
   OrgDomainsDiagnosticsResult,
   OrgGroupsResult,
   Organization,
@@ -65,6 +68,7 @@ import {
 } from '../ui'
 import {
   classifyLicenseAlerts,
+  copyToClipboard,
   formatDateOnly,
   formatDateTime,
   formatSeatSummary,
@@ -1871,15 +1875,19 @@ export function OrgSummaryModal({
   )
 }
 
+export type CompletedDeviceCodeAuth = Extract<OrgDeviceCodeAuthPollResult, { status: 'completed' }>
+
 export function OrgPermissionModal({
   open,
   title,
   results,
+  onOpenDeviceAuth,
   onClose,
 }: {
   open: boolean
   title: string
   results: OrgPermissionCheckResult[]
+  onOpenDeviceAuth?: (orgId: string) => void
   onClose: () => void
 }) {
   const [expandedPermIds, setExpandedPermIds] = useState<Record<string, boolean>>({})
@@ -1938,6 +1946,7 @@ export function OrgPermissionModal({
           const isExpanded = Boolean(expandedPermIds[res.org_id])
           const coreLics = res.active_core_licenses || []
           const hasActiveCore = Boolean(res.has_active_core_licenses ?? coreLics.length > 0)
+          const needsOneStopAuth = !res.fully_authorized || !res.can_manage_own_credentials
           const toggleExpand = () => {
             if (!res.ok) return
             setExpandedPermIds((prev) => ({ ...prev, [res.org_id]: !prev[res.org_id] }))
@@ -1971,7 +1980,20 @@ export function OrgPermissionModal({
                       <span className="text-xs text-slate-500 tabular-nums">{res.latency_ms} ms</span>
                     )}
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {onOpenDeviceAuth && res.ok && needsOneStopAuth && (
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        icon={<ShieldCheck className="w-3.5 h-3.5" />}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onOpenDeviceAuth(res.org_id)
+                        }}
+                      >
+                        {res.fully_authorized ? '在线开启自管' : '在线一键补齐'}
+                      </Button>
+                    )}
                     {res.ok && (
                       <Badge tone={hasActiveCore ? 'primary' : 'warning'}>
                         {hasActiveCore ? `活跃订阅 ${coreLics.length}` : '无活跃订阅'}
@@ -2096,7 +2118,7 @@ export function OrgPermissionModal({
                       )}
                       {!res.directory_roles_unknown && res.missing_required.length > 0 && (
                         <div className="text-[11.5px] text-rose-700">
-                          请在 Entra「API 权限」授予上述 6 项最小权限并点击管理员同意，再在「角色和管理员」仅分配 User Administrator。
+                          可点击右上角「在线一键补齐」通过浏览器设备码一次性补全，或在 Entra「API 权限」授予上述 6 项最小权限并分配 User Administrator。
                         </div>
                       )}
                     </div>
@@ -2129,28 +2151,482 @@ function buildOwnedByBootstrapSnippet(inv: OrgAppCredentialsInventory): string {
     : `(Invoke-RestMethod -Headers $H -Uri ('${graphBase}/servicePrincipals?$filter=appId%20eq%20''' + $ClientId + '''&$select=id')).value[0].id`
 
   return [
-    `# 为组织「${cleanOrgName}」开启 Application.ReadWrite.OwnedBy 最小权限自管（仅允许应用轮换自身凭证）`,
+    `# 为组织「${cleanOrgName}」一站式补齐 6 项基础权限 + Application.ReadWrite.OwnedBy + 自身 Owner + User Administrator`,
     `$TenantId = '${psQuote(inv.tenant_id)}'; $AppObjId = '${psQuote(inv.app_object_id)}'; $ClientId = '${psQuote(inv.client_id)}'`,
-    `$Dc = Invoke-RestMethod -Method POST -Uri "${loginBase}/$TenantId/oauth2/v2.0/devicecode" -Body @{ client_id='14d82eec-204b-4c2f-b7e8-296a70dab67e'; scope='${graphHost}/Application.ReadWrite.All ${graphHost}/AppRoleAssignment.ReadWrite.All' }`,
+    `$Tok = $null`,
+    `$Dc = Invoke-RestMethod -Method POST -Uri "${loginBase}/$TenantId/oauth2/v2.0/devicecode" -Body @{ client_id='14d82eec-204b-4c2f-b7e8-296a70dab67e'; scope='${graphHost}/Application.ReadWrite.All ${graphHost}/AppRoleAssignment.ReadWrite.All ${graphHost}/RoleManagement.ReadWrite.Directory' }`,
     `Write-Host $Dc.message -ForegroundColor Yellow`,
     `do { Start-Sleep -Seconds 3; try { $Tok = Invoke-RestMethod -Method POST -Uri "${loginBase}/$TenantId/oauth2/v2.0/token" -Body @{ grant_type='urn:ietf:params:oauth:grant-type:device_code'; client_id='14d82eec-204b-4c2f-b7e8-296a70dab67e'; device_code=$Dc.device_code } } catch {} } until ($Tok)`,
     `$H = @{ Authorization = "Bearer $($Tok.access_token)"; 'Content-Type' = 'application/json' }`,
     `$AppSpId = ${spExpr}`,
     `$GraphSp = (Invoke-RestMethod -Headers $H -Uri '${graphBase}/servicePrincipals?$filter=appId%20eq%20''00000003-0000-0000-c000-000000000000''&$select=id,appRoles').value[0]`,
-    `$OwnedByRole = ($GraphSp.appRoles | Where-Object { $_.value -eq 'Application.ReadWrite.OwnedBy' })[0].id`,
-    `try { Invoke-RestMethod -Method POST -Headers $H -Uri "${graphBase}/servicePrincipals/$AppSpId/appRoleAssignments" -Body (@{ principalId=$AppSpId; resourceId=$GraphSp.id; appRoleId=$OwnedByRole } | ConvertTo-Json) | Out-Null } catch {}`,
-    `try { Invoke-RestMethod -Method POST -Headers $H -Uri ("${graphBase}/applications/$AppObjId/owners/" + '$ref') -Body (@{ '@odata.id'="${graphBase}/directoryObjects/$AppSpId" } | ConvertTo-Json) | Out-Null } catch {}`,
-    `Write-Host "✅ OwnedBy 自管授权已完成，请返回面板点击「刷新云端凭证」即可一键签发 2099 长效密钥/证书！" -ForegroundColor Green`,
+    `foreach ($Perm in @('User.ReadWrite.All','User.DeleteRestore.All','Directory.Read.All','RoleManagement.Read.Directory','Organization.Read.All','Domain.Read.All','Application.ReadWrite.OwnedBy')) {`,
+    `  $RoleObj = ($GraphSp.appRoles | Where-Object { $_.value -eq $Perm -and ($_.allowedMemberTypes -contains 'Application') }) | Select-Object -First 1`,
+    `  if ($RoleObj) { try { Invoke-RestMethod -Method POST -Headers $H -Uri "${graphBase}/servicePrincipals/$AppSpId/appRoleAssignments" -Body (@{ principalId=$AppSpId; resourceId=$GraphSp.id; appRoleId=$RoleObj.id } | ConvertTo-Json) | Out-Null } catch { if ($_.Exception.Message -notmatch '400|already exist') { throw } } }`,
+    `}`,
+    `try { Invoke-RestMethod -Method POST -Headers $H -Uri ("${graphBase}/applications/$AppObjId/owners/" + '$ref') -Body (@{ '@odata.id'="${graphBase}/directoryObjects/$AppSpId" } | ConvertTo-Json) | Out-Null } catch { if ($_.Exception.Message -notmatch '400|already exist') { throw } }`,
+    `try { Invoke-RestMethod -Method POST -Headers $H -Uri "${graphBase}/roleManagement/directory/roleAssignments" -Body (@{ principalId=$AppSpId; roleDefinitionId='fe930be7-5e62-47db-91af-98c3a49a38b1'; directoryScopeId='/' } | ConvertTo-Json) | Out-Null } catch {}`,
+    `Write-Host "✅ 最小权限与 OwnedBy 自管授权已完成，请返回面板点击「刷新云端凭证」即可一键签发 2099 长效密钥/证书！" -ForegroundColor Green`,
   ].join('\n')
+}
+
+function formatCountdownMmSs(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds))
+  const mm = String(Math.floor(safe / 60)).padStart(2, '0')
+  const ss = String(safe % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+}
+
+export function OrgDeviceAuthModal({
+  open,
+  initialOrg,
+  queueOrgs,
+  onAuthorized,
+  onClose,
+}: {
+  open: boolean
+  initialOrg: Organization | null
+  queueOrgs?: Organization[]
+  onAuthorized?: (res: CompletedDeviceCodeAuth) => void
+  onClose: () => void
+}) {
+  const { orgs, mergeOrgStatus, refreshOrgs } = useOrg()
+  const { showToast } = useToast()
+
+  const orgQueue = useMemo(() => {
+    const base = queueOrgs && queueOrgs.length > 0 ? queueOrgs : orgs
+    if (!initialOrg) return base
+    return [initialOrg, ...base.filter((o) => o.id !== initialOrg.id)]
+  }, [queueOrgs, orgs, initialOrg?.id])
+
+  const [activeOrgId, setActiveOrgId] = useState('')
+  const [session, setSession] = useState<OrgDeviceCodeAuthStartResult | null>(null)
+  const [starting, setStarting] = useState(false)
+  const [startError, setStartError] = useState<string | null>(null)
+  const [pollError, setPollError] = useState<string | null>(null)
+  const [secondsLeft, setSecondsLeft] = useState(0)
+  const [completedByOrg, setCompletedByOrg] = useState<Record<string, CompletedDeviceCodeAuth>>({})
+
+  const wasOpenRef = useRef(false)
+  const onAuthorizedRef = useRef(onAuthorized)
+  onAuthorizedRef.current = onAuthorized
+
+  const activeOrg = useMemo(
+    () => orgQueue.find((o) => o.id === activeOrgId) || initialOrg || orgQueue[0] || null,
+    [orgQueue, activeOrgId, initialOrg],
+  )
+  const activeCompleted = activeOrg ? completedByOrg[activeOrg.id] : undefined
+  const nextPendingOrg = useMemo(
+    () => orgQueue.find((o) => o.id !== activeOrg?.id && !completedByOrg[o.id]) || null,
+    [orgQueue, activeOrg?.id, completedByOrg],
+  )
+
+  const startDeviceSession = async (targetOrgId: string) => {
+    setStarting(true)
+    setStartError(null)
+    setPollError(null)
+    setSession(null)
+    try {
+      const res = await api.startOrgDeviceCodeAuth(targetOrgId)
+      setSession(res)
+      setSecondsLeft(res.expires_in)
+    } catch (err: any) {
+      setStartError(err.message || '生成微软设备验证码失败')
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false
+      setSession(null)
+      setStartError(null)
+      setPollError(null)
+      setSecondsLeft(0)
+      return
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true
+      setCompletedByOrg({})
+      const targetId = initialOrg?.id || orgQueue[0]?.id || ''
+      setActiveOrgId(targetId)
+      if (targetId) {
+        void startDeviceSession(targetId)
+      }
+    }
+  }, [open, initialOrg?.id, orgQueue])
+
+  const selectQueueOrg = (targetOrg: Organization) => {
+    setActiveOrgId(targetOrg.id)
+    setStartError(null)
+    setPollError(null)
+    setSession(null)
+    if (!completedByOrg[targetOrg.id]) {
+      void startDeviceSession(targetOrg.id)
+    }
+  }
+
+  useEffect(() => {
+    if (!open || !session || activeCompleted || pollError) return
+    const tick = window.setInterval(() => {
+      setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0))
+    }, 1000)
+    return () => window.clearInterval(tick)
+  }, [open, session?.session_id, Boolean(activeCompleted), pollError])
+
+  useEffect(() => {
+    if (!open || !activeOrg || !session || session.org_id !== activeOrg.id || activeCompleted || pollError) {
+      return
+    }
+    let cancelled = false
+    let timerId: number | undefined
+    const controller = new AbortController()
+
+    const scheduleNext = (delaySec: number) => {
+      if (cancelled) return
+      timerId = window.setTimeout(() => void runPoll(), Math.max(2, delaySec) * 1000)
+    }
+
+    const runPoll = async () => {
+      if (cancelled) return
+      try {
+        const res = await api.pollOrgDeviceCodeAuth(activeOrg.id, session.session_id, controller.signal)
+        if (cancelled) return
+        if (res.status === 'pending') {
+          setSecondsLeft(res.expires_in)
+          scheduleNext(res.interval || session.interval || 4)
+          return
+        }
+        setCompletedByOrg((prev) => ({ ...prev, [res.org_id]: res }))
+        setSession(null)
+        if (res.organization) {
+          mergeOrgStatus(res.organization)
+        }
+        invalidate(`summary:${res.org_id}`)
+        invalidate('overview:', true)
+        invalidate('dashboard:')
+        void refreshOrgs()
+        onAuthorizedRef.current?.(res)
+        showToast(`✅ ${res.org_name} 全部最小权限与 OwnedBy 自管已授权就绪`, 'success')
+      } catch (err: any) {
+        if (cancelled || err?.name === 'AbortError') return
+        if (err?.status === 0) {
+          scheduleNext(session.interval || 5)
+          return
+        }
+        setPollError(err.message || '设备码授权校验失败')
+      }
+    }
+
+    scheduleNext(session.interval || 4)
+    return () => {
+      cancelled = true
+      if (timerId !== undefined) window.clearTimeout(timerId)
+      controller.abort()
+    }
+  }, [open, activeOrg?.id, session?.session_id, Boolean(activeCompleted), pollError])
+
+  const handleCopyAndOpenMicrosoft = async () => {
+    if (!session) return
+    const copied = await copyToClipboard(session.user_code)
+    showToast(
+      copied
+        ? `已复制验证码 ${session.user_code}，请在打开的微软页面粘贴并登录该租户全局管理员`
+        : `请在打开的微软页面输入验证码 ${session.user_code}`,
+      'info',
+    )
+    window.open(session.verification_uri_complete || session.verification_uri, '_blank', 'noopener,noreferrer')
+  }
+
+  const completedCount = Object.keys(completedByOrg).length
+
+  return (
+    <Modal
+      open={open}
+      title="一站式云端权限与 OwnedBy 自管在线授权"
+      subtitle="无需本地打开 PowerShell 或 Azure CLI，通过微软官方设备码流一次性补齐 6 项基础权限、OwnedBy 自身 Owner 绑定与 User Administrator 目录角色（零管理员令牌落盘）。"
+      size="lg"
+      onClose={onClose}
+      footer={
+        <div className="w-full flex items-center justify-between gap-2">
+          <div className="text-xs text-slate-500">
+            {orgQueue.length > 1
+              ? `本次弹窗已授权 ${completedCount} / ${orgQueue.length} 个组织`
+              : activeCompleted
+                ? '当前组织权限与 OwnedBy 自管已就绪'
+                : '等待浏览器完成微软官方设备码确认'}
+          </div>
+          <div className="flex items-center gap-2">
+            {activeCompleted && nextPendingOrg && (
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<ChevronRight className="w-4 h-4" />}
+                onClick={() => selectQueueOrg(nextPendingOrg)}
+              >
+                继续授权下一个：{nextPendingOrg.name}
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant={activeCompleted && !nextPendingOrg ? 'primary' : 'secondary'}
+              onClick={onClose}
+            >
+              {activeCompleted && !nextPendingOrg ? '完成并返回' : '关闭'}
+            </Button>
+          </div>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        {orgQueue.length > 1 && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-800">
+                多组织连续授权队列（同一弹窗即可一次性授权全部分租户）
+              </span>
+              <span className="text-slate-500 tabular-nums">
+                已完成 {completedCount} / {orgQueue.length}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {orgQueue.map((item, idx) => {
+                const isDone = Boolean(completedByOrg[item.id])
+                const isCurrent = item.id === activeOrg?.id
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => selectQueueOrg(item)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-colors cursor-pointer ${
+                      isCurrent
+                        ? 'border-blue-500 bg-blue-50/80 text-blue-900 font-semibold'
+                        : isDone
+                          ? 'border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:border-emerald-300'
+                          : 'border-slate-200 bg-surface text-slate-700 hover:border-slate-300'
+                    }`}
+                  >
+                    {isDone ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    ) : (
+                      <span className="w-4 h-4 rounded-full bg-slate-200/80 text-slate-700 text-[10.5px] inline-flex items-center justify-center font-mono shrink-0">
+                        {idx + 1}
+                      </span>
+                    )}
+                    <span className="truncate max-w-[200px]">{item.name}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {activeOrg && (
+          <div className="rounded-xl border border-slate-200 bg-surface p-3.5 text-xs space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-sm font-semibold text-slate-900">{activeOrg.name}</span>
+                <Badge tone="neutral">{activeOrg.cloud_env === 'china' ? '世纪互联' : '国际版'}</Badge>
+                {(session?.default_domain || activeOrg.default_domain) && (
+                  <Badge tone="primary" className="font-mono">
+                    {session?.default_domain || activeOrg.default_domain}
+                  </Badge>
+                )}
+              </div>
+              <span className="font-mono text-[11px] text-slate-500">
+                AppId: {activeOrg.client_id}
+              </span>
+            </div>
+            <div className="text-slate-600 leading-relaxed">
+              本次授权将在 Microsoft Entra 云端自动核验并一次性补齐：
+              <span className="font-medium text-slate-800"> ① 6 项最小 Graph 应用权限</span>、
+              <span className="font-medium text-slate-800"> ② Application.ReadWrite.OwnedBy + 企业应用自身 Owner 绑定</span>
+              （支持在线签发 2099 长效密钥与证书）、
+              <span className="font-medium text-slate-800"> ③ User Administrator 目录角色</span>
+              （支持面板重置用户密码，严格隔离全局管理员高权）。
+            </div>
+          </div>
+        )}
+
+        {activeCompleted ? (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-emerald-900 flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                「{activeCompleted.org_name}」云端权限与 OwnedBy 自管已全部就绪！
+              </div>
+              <Button
+                size="xs"
+                variant="secondary"
+                icon={<RefreshCw className="w-3.5 h-3.5" />}
+                onClick={() => activeOrg && void startDeviceSession(activeOrg.id)}
+              >
+                重新生成设备码核验
+              </Button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="rounded-lg border border-emerald-200 bg-surface p-2.5 space-y-0.5">
+                <div className="text-[11px] text-slate-500">Graph 应用权限 (6+1 项)</div>
+                <div className="font-semibold text-emerald-800">
+                  {activeCompleted.newly_granted_permissions.length > 0
+                    ? `新补齐 ${activeCompleted.newly_granted_permissions.length} 项`
+                    : '全部已就绪'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-emerald-200 bg-surface p-2.5 space-y-0.5">
+                <div className="text-[11px] text-slate-500">OwnedBy + 自身 Owner</div>
+                <div className="font-semibold text-emerald-800">
+                  {activeCompleted.owner_newly_added ? '已自动完成绑定' : '已绑定就绪'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-emerald-200 bg-surface p-2.5 space-y-0.5">
+                <div className="text-[11px] text-slate-500">User Administrator 角色</div>
+                <div className="font-semibold text-emerald-800">
+                  {activeCompleted.user_admin_assigned
+                    ? activeCompleted.user_admin_newly_added
+                      ? '已自动分配'
+                      : '已分配就绪'
+                    : '待人工核实'}
+                </div>
+              </div>
+            </div>
+
+            {activeCompleted.newly_granted_permissions.length > 0 && (
+              <div className="text-emerald-900">
+                本次新增授予：
+                <span className="font-mono ml-1">
+                  {activeCompleted.newly_granted_permissions.join(', ')}
+                </span>
+              </div>
+            )}
+            {activeCompleted.admin_upn && (
+              <div className="text-slate-600">
+                授权确认管理员：<span className="font-mono text-slate-800">{activeCompleted.admin_upn}</span>
+                （临时委托令牌已在服务端内存即时销毁，面板已自动刷新应用长效令牌缓存）
+              </div>
+            )}
+            {activeCompleted.user_admin_warning && (
+              <Notice tone="warning">{activeCompleted.user_admin_warning}</Notice>
+            )}
+
+            {nextPendingOrg && (
+              <div className="pt-1 flex items-center justify-between gap-2 border-t border-emerald-200/80">
+                <span className="text-emerald-900 font-medium">
+                  队列中还有待授权组织「{nextPendingOrg.name}」，可直接在当前弹窗继续完成：
+                </span>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<ChevronRight className="w-4 h-4" />}
+                  onClick={() => selectQueueOrg(nextPendingOrg)}
+                >
+                  授权下一个：{nextPendingOrg.name}
+                </Button>
+              </div>
+            )}
+          </div>
+        ) : starting ? (
+          <DetailSkeleton />
+        ) : startError || pollError ? (
+          <Notice
+            tone="danger"
+            action={
+              activeOrg ? (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  icon={<RefreshCw className="w-3.5 h-3.5" />}
+                  onClick={() => void startDeviceSession(activeOrg.id)}
+                >
+                  重新生成验证码
+                </Button>
+              ) : undefined
+            }
+          >
+            {startError || pollError}
+          </Notice>
+        ) : session ? (
+          <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 space-y-3.5">
+            <div className="space-y-1 text-xs text-slate-700">
+              <div className="font-semibold text-slate-900">
+                请使用「{activeOrg?.name}」的【全局管理员 (Global Administrator)】账号在浏览器完成确认
+              </div>
+              <p className="text-slate-600 leading-relaxed">
+                若当前浏览器已登录其他微软租户账号，建议右键复制下方链接在<strong>无痕/隐私窗口</strong>中打开，输入验证码并点击「接受 / Accept」，本窗口将自动感应并完成全部配置：
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 rounded-xl border border-slate-200 bg-surface p-3.5">
+              <div className="space-y-1">
+                <div className="text-[11px] text-slate-500">微软官方一次性设备验证码（点击右侧按钮自动复制并跳转）</div>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-2xl font-bold tracking-[0.18em] text-slate-900 select-all">
+                    {session.user_code}
+                  </span>
+                  <CopyButton value={session.user_code} label="复制设备验证码" />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<ExternalLink className="w-4 h-4" />}
+                  onClick={() => void handleCopyAndOpenMicrosoft()}
+                >
+                  复制验证码并打开微软授权页
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<RefreshCw className="w-3.5 h-3.5" />}
+                  title="换一个新验证码"
+                  onClick={() => activeOrg && void startDeviceSession(activeOrg.id)}
+                >
+                  换码
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <div className="flex items-center gap-2">
+                <span className="inline-block w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
+                <span>
+                  正在等待微软浏览器页面确认授权…（授权页地址：
+                  <a
+                    href={session.verification_uri}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-mono text-blue-600 hover:underline ml-1"
+                  >
+                    {session.verification_uri}
+                  </a>
+                  ）
+                </span>
+              </div>
+              <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                有效倒计时 {formatCountdownMmSs(secondsLeft)}
+              </span>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </Modal>
+  )
 }
 
 export function OrgCredentialModal({
   open,
   org,
+  onOpenDeviceAuth,
+  latestAuthorized,
   onClose,
 }: {
   open: boolean
   org: Organization | null
+  onOpenDeviceAuth?: (org: Organization) => void
+  latestAuthorized?: CompletedDeviceCodeAuth | null
   onClose: () => void
 }) {
   const { user } = useAuth()
@@ -2161,6 +2637,7 @@ export function OrgCredentialModal({
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [showEnableGuide, setShowEnableGuide] = useState(false)
+  const [localDeviceAuthOpen, setLocalDeviceAuthOpen] = useState(false)
 
   const [credType, setCredType] = useState<OrgAuthType>('secret')
   const [lifetimePreset, setLifetimePreset] = useState<CredentialLifetimePreset>('2099')
@@ -2182,11 +2659,11 @@ export function OrgCredentialModal({
   } | null>(null)
   const [deleting, setDeleting] = useState(false)
 
-  const loadInventory = async (targetOrgId: string) => {
+  const loadInventory = async (targetOrgId: string, forceRefresh = false) => {
     setLoading(true)
     setLoadError(null)
     try {
-      const data = await api.listOrgAppCredentials(targetOrgId)
+      const data = await api.listOrgAppCredentials(targetOrgId, forceRefresh)
       setInventory(data)
     } catch (err: any) {
       setLoadError(err.message || '读取云端凭证列表失败')
@@ -2200,6 +2677,7 @@ export function OrgCredentialModal({
     setInventory(null)
     setLoadError(null)
     setShowEnableGuide(false)
+    setLocalDeviceAuthOpen(false)
     setCredType(org.auth_type === 'certificate' ? 'certificate' : 'secret')
     setLifetimePreset('2099')
     setCustomEndDate('')
@@ -2214,6 +2692,22 @@ export function OrgCredentialModal({
     setDeletingTarget(null)
     void loadInventory(org.id)
   }, [open, org?.id])
+
+  useEffect(() => {
+    if (open && org && latestAuthorized && latestAuthorized.org_id === org.id) {
+      setInventory(latestAuthorized.inventory)
+      setLoadError(null)
+    }
+  }, [open, org?.id, latestAuthorized])
+
+  const triggerDeviceAuth = () => {
+    if (!org) return
+    if (onOpenDeviceAuth) {
+      onOpenDeviceAuth(org)
+    } else {
+      setLocalDeviceAuthOpen(true)
+    }
+  }
 
   const handleIssue = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -2312,7 +2806,7 @@ export function OrgCredentialModal({
               loading={loading}
               disabled={!org || issuing || deleting}
               icon={<RefreshCw className="w-3.5 h-3.5" />}
-              onClick={() => org && void loadInventory(org.id)}
+              onClick={() => org && void loadInventory(org.id, true)}
             >
               刷新云端凭证
             </Button>
@@ -2362,7 +2856,7 @@ export function OrgCredentialModal({
               tone="danger"
               action={
                 org ? (
-                  <Button size="xs" variant="secondary" onClick={() => void loadInventory(org.id)}>
+                  <Button size="xs" variant="secondary" onClick={() => void loadInventory(org.id, true)}>
                     重试
                   </Button>
                 ) : undefined
@@ -2374,8 +2868,8 @@ export function OrgCredentialModal({
             <>
               {!inventory.can_manage_credentials && (
                 <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-xs space-y-2.5">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="space-y-1 text-amber-900">
+                  <div className="flex flex-wrap items-start justify-between gap-2.5">
+                    <div className="space-y-1 text-amber-900 flex-1 min-w-[240px]">
                       <div className="font-semibold flex items-center gap-1.5">
                         <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                         当前应用尚未开启云端凭证自管写权（仍可实时盘点下方现有密钥与证书）
@@ -2383,22 +2877,32 @@ export function OrgCredentialModal({
                       <p className="text-amber-800 leading-relaxed">
                         为保障多全局隔离安全，面板不要求全租户高权 <code className="font-mono">Application.ReadWrite.All</code>，
                         仅需授予最小自管权限 <code className="font-mono">Application.ReadWrite.OwnedBy</code> 并将该企业应用设为自身
-                        Owner。你可重新运行最新版 <code className="font-mono">bootstrap-multi-orgs</code> 脚本，或展开下方一键开启命令。
+                        Owner。点击右侧「在线设备码一键授权」即可在网页弹窗内一次性补齐全部组织权限与自管绑定。
                       </p>
                     </div>
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      icon={<Terminal className="w-3.5 h-3.5" />}
-                      onClick={() => setShowEnableGuide((v) => !v)}
-                    >
-                      {showEnableGuide ? '收起授权命令' : '一键开启自管命令'}
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        icon={<ShieldCheck className="w-3.5 h-3.5" />}
+                        onClick={triggerDeviceAuth}
+                      >
+                        在线设备码一键授权
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        icon={<Terminal className="w-3.5 h-3.5" />}
+                        onClick={() => setShowEnableGuide((v) => !v)}
+                      >
+                        {showEnableGuide ? '收起命令' : 'PowerShell 命令'}
+                      </Button>
+                    </div>
                   </div>
                   {showEnableGuide && (
                     <div className="code-terminal rounded-lg p-3 space-y-2">
                       <div className="flex items-center justify-between gap-2 text-[11px] code-terminal-muted">
-                        <span>Windows PowerShell（设备码浏览器登录，自动绑定当前应用 OwnedBy + Owner）</span>
+                        <span>Windows PowerShell（设备码浏览器登录，自动补齐最小权限与 OwnedBy + Owner）</span>
                         <CopyButton
                           value={buildOwnedByBootstrapSnippet(inventory)}
                           label="复制命令"
@@ -2753,6 +3257,19 @@ export function OrgCredentialModal({
         onConfirm={handleConfirmDelete}
         onCancel={() => setDeletingTarget(null)}
       />
+
+      {!onOpenDeviceAuth && (
+        <OrgDeviceAuthModal
+          open={localDeviceAuthOpen}
+          initialOrg={org}
+          onAuthorized={(res) => {
+            if (org && res.org_id === org.id) {
+              setInventory(res.inventory)
+            }
+          }}
+          onClose={() => setLocalDeviceAuthOpen(false)}
+        />
+      )}
     </>
   )
 }

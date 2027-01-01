@@ -217,6 +217,47 @@ export interface IssuedAppCredentialResult {
   inventory: OrgAppCredentialsInventory
 }
 
+export interface OrgDeviceCodeAuthStartResult {
+  session_id: string
+  org_id: string
+  org_name: string
+  cloud_env: 'global' | 'china'
+  tenant_id: string
+  default_domain?: string | null
+  client_id: string
+  user_code: string
+  verification_uri: string
+  verification_uri_complete?: string | null
+  expires_in: number
+  interval: number
+  message: string
+  target_permissions: string[]
+  target_directory_role: string
+}
+
+export type OrgDeviceCodeAuthPollResult =
+  | {
+      status: 'pending'
+      interval: number
+      expires_in: number
+    }
+  | {
+      status: 'completed'
+      org_id: string
+      org_name: string
+      admin_upn?: string | null
+      newly_granted_permissions: string[]
+      already_granted_permissions: string[]
+      owner_bound: boolean
+      owner_newly_added: boolean
+      user_admin_assigned: boolean
+      user_admin_newly_added: boolean
+      user_admin_warning?: string | null
+      organization?: Organization | null
+      permission_check: OrgPermissionCheckResult
+      inventory: OrgAppCredentialsInventory
+    }
+
 export interface OrgPermissionCheckResult {
   org_id: string
   org_name: string

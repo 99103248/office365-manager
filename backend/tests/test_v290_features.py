@@ -65,7 +65,7 @@ def _extract_domain_records(payload: Any) -> List[Dict[str, Any]]:
 def test_v290_health_security_headers_and_logout_clears_cookie(auth_client: TestClient):
     r = auth_client.get("/api/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "version": "2.9.0"}
+    assert r.json() == {"status": "ok", "version": "2.9.1"}
     assert r.headers.get("cross-origin-opener-policy") == "same-origin"
     assert "default-src 'self'" in r.headers.get("content-security-policy", "")
     assert r.headers.get("x-frame-options") == "SAMEORIGIN"

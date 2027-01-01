@@ -15,6 +15,8 @@ import type {
   IssuedAppCredentialResult,
   OrgAppCredentialsInventory,
   OrgAuthType,
+  OrgDeviceCodeAuthPollResult,
+  OrgDeviceCodeAuthStartResult,
   OrgDomainsDiagnosticsResult,
   OrgGroupsResult,
   OrgImpact,
@@ -87,7 +89,10 @@ const writes = new Set<string>()
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const method = options.method || 'GET'
-  if (method === 'GET' || path.endsWith('/check-availability')) return send<T>(path, options)
+  const isDevicePoll = path.endsWith('/device-auth/poll')
+  if (method === 'GET' || path.endsWith('/check-availability') || isDevicePoll) {
+    return send<T>(path, options, isDevicePoll)
+  }
   const key = method + ':' + path
   if (writes.has(key)) throw new ApiError(409, '正在处理，请勿重复提交')
   const operationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
@@ -99,7 +104,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   }
 }
 
-async function send<T>(path: string, options: RequestInit): Promise<T> {
+async function send<T>(path: string, options: RequestInit, silent = false): Promise<T> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'XMLHttpRequest',
     ...(options.headers as Record<string, string> | undefined),
@@ -109,7 +114,7 @@ async function send<T>(path: string, options: RequestInit): Promise<T> {
   }
 
   let resp: Response
-  trackInflight(1)
+  if (!silent) trackInflight(1)
   try {
     resp = await fetch(path, {
       credentials: 'include',
@@ -118,12 +123,12 @@ async function send<T>(path: string, options: RequestInit): Promise<T> {
     })
   } catch (err: any) {
     if (err?.name === 'AbortError') throw err
-    if (options.method && !path.includes('/auth/') && !path.endsWith('/check-availability')) {
+    if (options.method && !path.includes('/auth/') && !path.endsWith('/check-availability') && !silent) {
       throw new ApiError(0, '连接中断，操作结果待核实。请先刷新查看，勿重复提交。')
     }
     throw new ApiError(0, friendlyError(err?.message || 'NetworkError'))
   } finally {
-    trackInflight(-1)
+    if (!silent) trackInflight(-1)
   }
 
   if (resp.status === 401 && !path.includes('/api/auth/login') && !path.startsWith('/api/public/')) {
@@ -325,8 +330,24 @@ export const api = {
     }),
   downloadOrgCertificate: (orgId: string, fallbackName = 'organization.cer') =>
     downloadFile(`/api/orgs/${enc(orgId)}/certificate.cer`, fallbackName),
-  listOrgAppCredentials: (orgId: string) =>
-    request<OrgAppCredentialsInventory>(`/api/orgs/${enc(orgId)}/app-credentials`),
+  listOrgAppCredentials: (orgId: string, refresh = false) =>
+    request<OrgAppCredentialsInventory>(
+      `/api/orgs/${enc(orgId)}/app-credentials${refresh ? '?refresh=true' : ''}`,
+    ),
+  startOrgDeviceCodeAuth: (orgId: string) =>
+    request<OrgDeviceCodeAuthStartResult>(
+      `/api/orgs/${enc(orgId)}/app-credentials/device-auth/start`,
+      { method: 'POST' },
+    ),
+  pollOrgDeviceCodeAuth: (orgId: string, sessionId: string, signal?: AbortSignal) =>
+    request<OrgDeviceCodeAuthPollResult>(
+      `/api/orgs/${enc(orgId)}/app-credentials/device-auth/poll`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ session_id: sessionId }),
+        signal,
+      },
+    ),
   issueOrgAppCredential: (
     orgId: string,
     body: {

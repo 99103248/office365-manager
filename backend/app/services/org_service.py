@@ -5,8 +5,10 @@ import io
 import json
 import random
 import re
+import secrets
 import time
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1087,10 +1089,143 @@ def _build_policy_fallback_candidates(requested_end_dt: datetime, auto_fallback:
     return candidates
 
 
+_APP_CRED_WRITE_ROLES = {"Application.ReadWrite.OwnedBy", "Application.ReadWrite.All", "Directory.ReadWrite.All"}
+
+GRAPH_CLI_PUBLIC_CLIENT_ID = "14d82eec-204b-4c2f-b7e8-296a70dab67e"
+GRAPH_RESOURCE_APP_ID = "00000003-0000-0000-c000-000000000000"
+GLOBAL_ADMIN_TEMPLATE_ID = "62e90394-69f5-4237-9190-012177145e10"
+PRIV_ROLE_ADMIN_TEMPLATE_ID = "e8611ab8-c189-46e8-94e1-60213ab1f814"
+USER_ADMIN_TEMPLATE_ID = "fe930be7-5e62-47db-91af-98c3a49a38b1"
+ONE_STOP_APP_PERMISSIONS: Tuple[str, ...] = (
+    "User.ReadWrite.All",
+    "User.DeleteRestore.All",
+    "Directory.Read.All",
+    "RoleManagement.Read.Directory",
+    "Organization.Read.All",
+    "Domain.Read.All",
+    "Application.ReadWrite.OwnedBy",
+)
+_TRUSTED_DEVICE_AUTH_HOSTS = (
+    "microsoft.com",
+    "www.microsoft.com",
+    "aka.ms",
+    "login.microsoftonline.com",
+    "login.live.com",
+    "login.partner.microsoftonline.cn",
+    "login.chinacloudapi.cn",
+)
+
+
+@dataclass
+class _DeviceAuthSession:
+    session_id: str
+    org_id: str
+    admin: str
+    cloud_env: str
+    tenant_id: str
+    client_id: str
+    device_code: str
+    user_code: str
+    verification_uri: str
+    verification_uri_complete: Optional[str]
+    message: str
+    interval: int
+    expires_at: float
+    next_poll_at: float = 0.0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+_DEVICE_AUTH_SESSIONS: Dict[str, _DeviceAuthSession] = {}
+_MAX_DEVICE_AUTH_SESSIONS = 64
+
+
+def _purge_expired_device_auth_sessions() -> None:
+    now_mono = time.monotonic()
+    expired = [sid for sid, sess in list(_DEVICE_AUTH_SESSIONS.items()) if now_mono >= sess.expires_at]
+    for sid in expired:
+        old = _DEVICE_AUTH_SESSIONS.pop(sid, None)
+        if old is not None:
+            old.device_code = ""
+
+
+def _get_device_auth_endpoints(cloud_env: str) -> Tuple[str, str, str]:
+    is_china = (cloud_env or "global").strip().lower() == "china"
+    auth_host = "https://login.partner.microsoftonline.cn" if is_china else "https://login.microsoftonline.com"
+    graph_resource = "https://microsoftgraph.chinacloudapi.cn" if is_china else "https://graph.microsoft.com"
+    return auth_host, graph_resource, f"{graph_resource}/v1.0"
+
+
+def _sanitize_verification_uri(raw_uri: Optional[str], cloud_env: str, *, allow_none: bool = False) -> Optional[str]:
+    from urllib.parse import urlparse
+
+    fallback = (
+        "https://login.partner.microsoftonline.cn/common/oauth2/deviceauth"
+        if (cloud_env or "global").strip().lower() == "china"
+        else "https://microsoft.com/devicelogin"
+    )
+    candidate = str(raw_uri or "").strip()
+    if not candidate:
+        return None if allow_none else fallback
+    try:
+        parsed = urlparse(candidate)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme == "https" and (
+            host in _TRUSTED_DEVICE_AUTH_HOSTS
+            or host.endswith(".microsoftonline.com")
+            or host.endswith(".microsoftonline.cn")
+            or host.endswith(".microsoft.com")
+        ):
+            return candidate
+    except Exception:
+        pass
+    return None if allow_none else fallback
+
+
+async def _delegated_http_request(
+    method: str,
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    data: Optional[Dict[str, str]] = None,
+    json_body: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, Any, str]:
+    req_headers: Dict[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": "MicrosoftGraph-EnterpriseAdmin/2.9",
+    }
+    if headers:
+        req_headers.update(headers)
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.request(method, url, headers=req_headers, data=data, json=json_body)
+        raw_text = resp.text or ""
+        try:
+            parsed = resp.json() if raw_text.strip() else {}
+        except Exception:
+            parsed = {}
+        return resp.status_code, parsed, raw_text
+
+
+def _extract_graph_http_error(status_code: int, parsed: Any, raw_text: str) -> str:
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("error"), dict):
+            err_obj = parsed["error"]
+            msg = err_obj.get("message") or err_obj.get("code")
+            if msg:
+                return str(msg).strip()
+        if parsed.get("error_description"):
+            return str(parsed["error_description"]).strip()
+        if isinstance(parsed.get("error"), str) and parsed["error"].strip():
+            return str(parsed["error"]).strip()
+    clean = (raw_text or "").strip()
+    return clean[:280] if clean else f"HTTP {status_code}"
+
+
 async def _fetch_entra_application_for_org(
     creds: GraphCredentials,
+    *,
+    force_refresh_token: bool = False,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], set]:
-    token = await graph_client.get_access_token(creds)
+    token = await graph_client.get_access_token(creds, force_refresh=force_refresh_token)
     claims = _decode_jwt_claims(token)
     raw_roles = claims.get("roles")
     role_set = {str(r).strip() for r in raw_roles if str(r).strip()} if isinstance(raw_roles, list) else set()
@@ -1111,6 +1246,26 @@ async def _fetch_entra_application_for_org(
     return vals[0], claims, role_set
 
 
+async def _request_app_write_with_fresh_token(
+    creds: GraphCredentials,
+    method: str,
+    endpoint: str,
+    *,
+    json_body: Optional[Dict[str, Any]] = None,
+    already_refreshed: bool = False,
+) -> Tuple[Any, bool]:
+    """Execute an Entra Application credential write, refreshing a stale cached JWT once on HTTP 403."""
+    try:
+        resp = await graph_client.request(creds, method, endpoint, json_body=json_body)
+        return resp, already_refreshed
+    except GraphAPIError as exc:
+        if exc.status_code == 403 and not already_refreshed:
+            await graph_client.get_access_token(creds, force_refresh=True)
+            resp = await graph_client.request(creds, method, endpoint, json_body=json_body)
+            return resp, True
+        raise
+
+
 def _serialize_entra_credentials(
     app_obj: Dict[str, Any],
     current_auth_type: str,
@@ -1121,7 +1276,7 @@ def _serialize_entra_credentials(
     want_thumb = (current_thumbprint or "").strip().upper()
     cur_sec = current_client_secret or ""
 
-    secrets: List[Dict[str, Any]] = []
+    secrets_list: List[Dict[str, Any]] = []
     for pc in app_obj.get("passwordCredentials") or []:
         if not isinstance(pc, dict):
             continue
@@ -1133,7 +1288,7 @@ def _serialize_entra_credentials(
         is_active_sec = bool(
             current_auth_type == "secret" and not is_exp and hint and cur_sec.startswith(hint)
         )
-        secrets.append(
+        secrets_list.append(
             {
                 "key_id": str(pc.get("keyId") or ""),
                 "display_name": str(pc.get("displayName") or "未命名密钥"),
@@ -1145,7 +1300,7 @@ def _serialize_entra_credentials(
                 "is_active_in_panel": is_active_sec,
             }
         )
-    secrets.sort(key=lambda x: (x["is_active_in_panel"], not x["is_expired"], x["end_date_time"] or ""), reverse=True)
+    secrets_list.sort(key=lambda x: (x["is_active_in_panel"], not x["is_expired"], x["end_date_time"] or ""), reverse=True)
 
     certificates: List[Dict[str, Any]] = []
     for kc in app_obj.get("keyCredentials") or []:
@@ -1171,13 +1326,15 @@ def _serialize_entra_credentials(
             }
         )
     certificates.sort(key=lambda x: (x["is_active_in_panel"], not x["is_expired"], x["end_date_time"] or ""), reverse=True)
-    return secrets, certificates
+    return secrets_list, certificates
 
 
-async def list_org_app_credentials(org_id: str) -> Dict[str, Any]:
+async def list_org_app_credentials(org_id: str, *, force_refresh: bool = False) -> Dict[str, Any]:
     """Inspect live Microsoft Entra passwordCredentials & keyCredentials and self-rotation capability."""
     creds, org_name = get_org_credentials(org_id)
-    app_obj, claims, role_set = await _fetch_entra_application_for_org(creds)
+    if force_refresh:
+        invalidate_org_cache(org_id)
+    app_obj, claims, role_set = await _fetch_entra_application_for_org(creds, force_refresh_token=force_refresh)
     app_object_id = str(app_obj["id"]).strip()
     safe_app_obj_id = encode_graph_ref(app_object_id, "Application Object ID")
 
@@ -1216,7 +1373,7 @@ async def list_org_app_credentials(org_id: str) -> Dict[str, Any]:
         write_mode = "read_only"
         can_manage = False
 
-    secrets, certificates = _serialize_entra_credentials(
+    secrets_list, certificates = _serialize_entra_credentials(
         app_obj,
         creds.auth_type,
         creds.cert_thumbprint,
@@ -1236,9 +1393,547 @@ async def list_org_app_credentials(org_id: str) -> Dict[str, Any]:
         "can_manage_credentials": can_manage,
         "write_permission_mode": write_mode,
         "is_app_owner": is_owner,
-        "secrets": secrets,
+        "secrets": secrets_list,
         "certificates": certificates,
     }
+
+
+async def start_org_device_code_auth(org_id: str, admin: str) -> Dict[str, Any]:
+    """Initiate an official Microsoft OAuth2 Device Code session scoped to the target organization's tenant
+    to provision all missing least-privilege Graph permissions, OwnedBy + self-Owner, and User Administrator in one step.
+    """
+    _purge_expired_device_auth_sessions()
+    creds, org_name = get_org_credentials(org_id)
+    default_domain: Optional[str] = None
+    with db_session() as db:
+        snap = db.get(OrganizationSnapshot, org_id)
+        if snap and snap.default_domain:
+            default_domain = snap.default_domain
+
+    # Evict any prior pending session for the same (admin, org_id)
+    for sid, existing in list(_DEVICE_AUTH_SESSIONS.items()):
+        if existing.admin == admin and existing.org_id == org_id:
+            old = _DEVICE_AUTH_SESSIONS.pop(sid, None)
+            if old is not None:
+                old.device_code = ""
+
+    while len(_DEVICE_AUTH_SESSIONS) >= _MAX_DEVICE_AUTH_SESSIONS:
+        oldest_sid = min(_DEVICE_AUTH_SESSIONS, key=lambda k: _DEVICE_AUTH_SESSIONS[k].expires_at)
+        old = _DEVICE_AUTH_SESSIONS.pop(oldest_sid, None)
+        if old is not None:
+            old.device_code = ""
+
+    auth_host, graph_resource, _graph_base = _get_device_auth_endpoints(creds.cloud_env)
+    tenant_seg = encode_graph_ref(creds.tenant_id.strip(), "Tenant ID")
+    scopes = " ".join(
+        [
+            "openid",
+            "profile",
+            f"{graph_resource}/User.Read",
+            f"{graph_resource}/Directory.Read.All",
+            f"{graph_resource}/Organization.Read.All",
+            f"{graph_resource}/Application.ReadWrite.All",
+            f"{graph_resource}/AppRoleAssignment.ReadWrite.All",
+            f"{graph_resource}/RoleManagement.ReadWrite.Directory",
+        ]
+    )
+
+    status_code, body, raw_text = await _delegated_http_request(
+        "POST",
+        f"{auth_host}/{tenant_seg}/oauth2/v2.0/devicecode",
+        data={"client_id": GRAPH_CLI_PUBLIC_CLIENT_ID, "scope": scopes},
+    )
+    if status_code != 200 or not isinstance(body, dict) or not body.get("device_code") or not body.get("user_code"):
+        detail = _extract_graph_http_error(status_code, body, raw_text)
+        raise ValueError(f"向微软发起设备码授权请求失败：{detail}")
+
+    try:
+        interval = max(2, min(int(body.get("interval") or 5), 15))
+    except (TypeError, ValueError):
+        interval = 5
+    try:
+        expires_in = max(60, min(int(body.get("expires_in") or 900), 1800))
+    except (TypeError, ValueError):
+        expires_in = 900
+
+    verification_uri = _sanitize_verification_uri(
+        body.get("verification_uri") or body.get("verification_url"), creds.cloud_env
+    )
+    assert verification_uri is not None
+    verification_uri_complete = _sanitize_verification_uri(
+        body.get("verification_uri_complete"), creds.cloud_env, allow_none=True
+    )
+
+    session_id = secrets.token_urlsafe(24)
+    user_code = str(body["user_code"]).strip()
+    message = str(body.get("message") or "").strip()
+    _DEVICE_AUTH_SESSIONS[session_id] = _DeviceAuthSession(
+        session_id=session_id,
+        org_id=org_id,
+        admin=admin,
+        cloud_env=creds.cloud_env,
+        tenant_id=creds.tenant_id.strip(),
+        client_id=creds.client_id.strip(),
+        device_code=str(body["device_code"]).strip(),
+        user_code=user_code,
+        verification_uri=verification_uri,
+        verification_uri_complete=verification_uri_complete,
+        message=message,
+        interval=interval,
+        expires_at=time.monotonic() + expires_in,
+    )
+
+    return {
+        "session_id": session_id,
+        "org_id": org_id,
+        "org_name": org_name,
+        "cloud_env": creds.cloud_env,
+        "tenant_id": creds.tenant_id.strip(),
+        "default_domain": default_domain,
+        "client_id": creds.client_id.strip(),
+        "user_code": user_code,
+        "verification_uri": verification_uri,
+        "verification_uri_complete": verification_uri_complete,
+        "expires_in": expires_in,
+        "interval": interval,
+        "message": message,
+        "target_permissions": list(ONE_STOP_APP_PERMISSIONS),
+        "target_directory_role": "User Administrator",
+    }
+
+
+async def _provision_org_all_permissions_via_delegated_token(
+    org_id: str,
+    *,
+    delegated_token: str,
+) -> Dict[str, Any]:
+    """Use a transient, in-memory Global Admin delegated token to one-shot grant all 6+1 least-privilege
+    Graph application permissions, self-Owner binding for OwnedBy credential rotation, and User Administrator role.
+    """
+    from urllib.parse import urlencode
+
+    creds, org_name = get_org_credentials(org_id)
+    _auth_host, _graph_resource, graph_base = _get_device_auth_endpoints(creds.cloud_env)
+
+    try:
+        headers = {
+            "Authorization": f"Bearer {delegated_token}",
+            "Content-Type": "application/json",
+        }
+        claims = _decode_jwt_claims(delegated_token)
+        admin_upn = str(claims.get("upn") or claims.get("preferred_username") or "").strip()
+        jwt_tid = str(claims.get("tid") or "").strip().lower()
+        raw_scp = str(claims.get("scp") or "").strip()
+        granted_scopes = set(raw_scp.split()) if raw_scp else set()
+
+        if granted_scopes and (
+            "Application.ReadWrite.All" not in granted_scopes
+            or "AppRoleAssignment.ReadWrite.All" not in granted_scopes
+        ):
+            raise PermissionError(
+                f"当前访问令牌缺少应用授权委托范围（已获取：{raw_scp}），请在浏览器微软授权页点击「接受 / Accept」完成确认。"
+            )
+
+        # Resolve signed-in user UPN & roles for clear diagnostics if any Graph call returns 403
+        role_names: List[str] = []
+        me_code, me_body, _ = await _delegated_http_request(
+            "GET", f"{graph_base}/me?$select=id,displayName,userPrincipalName", headers=headers
+        )
+        if me_code == 200 and isinstance(me_body, dict) and me_body.get("userPrincipalName"):
+            admin_upn = str(me_body["userPrincipalName"]).strip()
+
+        wids = {str(w).strip().lower() for w in (claims.get("wids") or []) if str(w).strip()}
+        if GLOBAL_ADMIN_TEMPLATE_ID in wids:
+            role_names.append("Global Administrator")
+        if PRIV_ROLE_ADMIN_TEMPLATE_ID in wids:
+            role_names.append("Privileged Role Administrator")
+
+        # Verify tenant isolation against /organization so a multi-tenant admin cannot authorize the wrong tenant
+        configured_tid = creds.tenant_id.strip().lower()
+        org_code, org_body, org_raw = await _delegated_http_request(
+            "GET", f"{graph_base}/organization?$select=id,displayName,verifiedDomains", headers=headers
+        )
+        if org_code == 200 and isinstance(org_body, dict) and isinstance(org_body.get("value"), list) and org_body["value"]:
+            t_obj = org_body["value"][0]
+            actual_tid = str(t_obj.get("id") or "").strip().lower()
+            t_display = str(t_obj.get("displayName") or "").strip()
+            verified_domains = {
+                str(d.get("name") or "").strip().lower()
+                for d in (t_obj.get("verifiedDomains") or [])
+                if isinstance(d, dict) and d.get("name")
+            }
+            if configured_tid and configured_tid not in ({actual_tid, jwt_tid} | verified_domains):
+                raise PermissionError(
+                    f"当前浏览器登录的账号所属租户「{t_display or actual_tid}」与面板目标组织「{org_name} ({creds.tenant_id})」不一致，"
+                    f"请在无痕窗口中使用该组织对应的全局管理员账号登录。"
+                )
+        elif jwt_tid and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", configured_tid):
+            if jwt_tid != configured_tid:
+                raise PermissionError(
+                    f"当前登录账号所属租户 ({jwt_tid}) 与目标组织 Tenant ID ({creds.tenant_id}) 不一致，请切换为该组织的全局管理员账号。"
+                )
+
+        def _raise_403_or_error(step_label: str, sc: int, body_obj: Any, raw: str) -> None:
+            detail = _extract_graph_http_error(sc, body_obj, raw)
+            if sc in (401, 403):
+                who = f"「{admin_upn}」" if admin_upn else ""
+                role_hint = f"（检测到角色：{', '.join(role_names)}）" if role_names else ""
+                raise PermissionError(
+                    f"{step_label}被拒绝 (HTTP {sc})：当前登录账号{who}{role_hint}权限不足。"
+                    f"请务必使用该租户的【全局管理员 (Global Administrator)】或【特权角色管理员】账号登录（若启用了 PIM 请先激活角色）。原始详情：{detail}"
+                )
+            raise ValueError(f"{step_label}失败 (HTTP {sc})：{detail}")
+
+        # 1. Lookup Microsoft Graph Service Principal & appRoles
+        gsp_qs = urlencode(
+            {"$filter": f"appId eq '{GRAPH_RESOURCE_APP_ID}'", "$select": "id,appId,appRoles"}
+        )
+        gsp_code, gsp_body, gsp_raw = await _delegated_http_request(
+            "GET", f"{graph_base}/servicePrincipals?{gsp_qs}", headers=headers
+        )
+        if gsp_code != 200 or not isinstance(gsp_body, dict) or not gsp_body.get("value"):
+            _raise_403_or_error("读取 Microsoft Graph 服务主体权限清单", gsp_code, gsp_body, gsp_raw)
+        graph_sp = gsp_body["value"][0]
+        graph_sp_id = str(graph_sp["id"]).strip()
+        role_id_map: Dict[str, str] = {}
+        for ar in graph_sp.get("appRoles") or []:
+            if not isinstance(ar, dict):
+                continue
+            allowed = ar.get("allowedMemberTypes") or []
+            if ar.get("value") and ar.get("id") and "Application" in allowed:
+                role_id_map[str(ar["value"]).strip()] = str(ar["id"]).strip()
+
+        # 2. Lookup target Application Registration & sync requiredResourceAccess
+        safe_cid = odata_quote(creds.client_id, "Client ID")
+        app_qs = urlencode(
+            {"$filter": f"appId eq {safe_cid}", "$select": "id,appId,displayName,requiredResourceAccess"}
+        )
+        app_code, app_body, app_raw = await _delegated_http_request(
+            "GET", f"{graph_base}/applications?{app_qs}", headers=headers
+        )
+        if app_code != 200 or not isinstance(app_body, dict) or not app_body.get("value"):
+            if app_code in (401, 403):
+                _raise_403_or_error("查询目标 Entra 应用注册", app_code, app_body, app_raw)
+            raise ValueError(
+                f"未在当前租户中找到 Client ID 为 {creds.client_id} 的应用注册，请确认您登录的是该组织所属的正确租户。"
+            )
+        target_app = app_body["value"][0]
+        app_obj_id = str(target_app["id"]).strip()
+        safe_app_obj_id = encode_graph_ref(app_obj_id, "Application Object ID")
+
+        target_perms = [p for p in ONE_STOP_APP_PERMISSIONS if p in role_id_map]
+        existing_rra = [
+            dict(item) for item in (target_app.get("requiredResourceAccess") or []) if isinstance(item, dict)
+        ]
+        graph_rra_entry = next(
+            (
+                item
+                for item in existing_rra
+                if str(item.get("resourceAppId") or "").strip().lower() == GRAPH_RESOURCE_APP_ID
+            ),
+            None,
+        )
+        rra_changed = False
+        if graph_rra_entry is None:
+            graph_rra_entry = {"resourceAppId": GRAPH_RESOURCE_APP_ID, "resourceAccess": []}
+            existing_rra.append(graph_rra_entry)
+            rra_changed = True
+        cur_ra_list = [
+            dict(x) for x in (graph_rra_entry.get("resourceAccess") or []) if isinstance(x, dict)
+        ]
+        seen_ra_ids = {
+            str(x.get("id") or "").strip().lower()
+            for x in cur_ra_list
+            if str(x.get("type") or "Role").strip().lower() == "role"
+        }
+        for perm_name in target_perms:
+            rid = role_id_map[perm_name]
+            if rid.lower() not in seen_ra_ids:
+                cur_ra_list.append({"id": rid, "type": "Role"})
+                seen_ra_ids.add(rid.lower())
+                rra_changed = True
+        if rra_changed:
+            graph_rra_entry["resourceAccess"] = cur_ra_list
+            await _delegated_http_request(
+                "PATCH",
+                f"{graph_base}/applications/{safe_app_obj_id}",
+                headers=headers,
+                json_body={"requiredResourceAccess": existing_rra},
+            )
+
+        # 3. Lookup (or auto-create) target Service Principal
+        sp_qs = urlencode({"$filter": f"appId eq {safe_cid}", "$select": "id,appId"})
+        sp_code, sp_body, sp_raw = await _delegated_http_request(
+            "GET", f"{graph_base}/servicePrincipals?{sp_qs}", headers=headers
+        )
+        app_sp_id = ""
+        if sp_code == 200 and isinstance(sp_body, dict) and sp_body.get("value"):
+            app_sp_id = str(sp_body["value"][0]["id"]).strip()
+        else:
+            cr_code, cr_body, cr_raw = await _delegated_http_request(
+                "POST",
+                f"{graph_base}/servicePrincipals",
+                headers=headers,
+                json_body={"appId": creds.client_id.strip()},
+            )
+            if cr_code in (200, 201) and isinstance(cr_body, dict) and cr_body.get("id"):
+                app_sp_id = str(cr_body["id"]).strip()
+            else:
+                _raise_403_or_error("解析或创建企业应用服务主体", cr_code, cr_body, cr_raw)
+        safe_sp_id = encode_graph_ref(app_sp_id, "Service Principal ID")
+
+        # 4. Grant all missing Graph Application Permissions (6 core + Application.ReadWrite.OwnedBy)
+        ara_code, ara_body, ara_raw = await _delegated_http_request(
+            "GET",
+            f"{graph_base}/servicePrincipals/{safe_sp_id}/appRoleAssignments?$select=id,appRoleId,resourceId",
+            headers=headers,
+        )
+        if ara_code != 200 or not isinstance(ara_body, dict):
+            _raise_403_or_error("读取企业应用现有权限授予记录", ara_code, ara_body, ara_raw)
+        granted_role_ids = {
+            str(item.get("appRoleId") or "").strip().lower()
+            for item in (ara_body.get("value") or [])
+            if isinstance(item, dict)
+            and str(item.get("resourceId") or "").strip().lower() == graph_sp_id.lower()
+            and item.get("appRoleId")
+        }
+
+        newly_granted_permissions: List[str] = []
+        already_granted_permissions: List[str] = []
+        for perm_name in target_perms:
+            rid = role_id_map[perm_name]
+            if rid.lower() in granted_role_ids:
+                already_granted_permissions.append(perm_name)
+                continue
+            post_code, post_body, post_raw = await _delegated_http_request(
+                "POST",
+                f"{graph_base}/servicePrincipals/{safe_sp_id}/appRoleAssignments",
+                headers=headers,
+                json_body={"principalId": app_sp_id, "resourceId": graph_sp_id, "appRoleId": rid},
+            )
+            if post_code in (200, 201):
+                newly_granted_permissions.append(perm_name)
+                granted_role_ids.add(rid.lower())
+            else:
+                err_msg = _extract_graph_http_error(post_code, post_body, post_raw)
+                if post_code == 400 and "already exist" in err_msg.lower():
+                    already_granted_permissions.append(perm_name)
+                    granted_role_ids.add(rid.lower())
+                else:
+                    _raise_403_or_error(f"授予应用权限 {perm_name}", post_code, post_body, post_raw)
+
+        # 5. Bind Service Principal as self-Owner of the Application Registration
+        owner_bound = False
+        owner_newly_added = False
+        ow_code, ow_body, _ = await _delegated_http_request(
+            "GET", f"{graph_base}/applications/{safe_app_obj_id}/owners?$select=id,appId", headers=headers
+        )
+        if ow_code == 200 and isinstance(ow_body, dict):
+            for ow in ow_body.get("value") or []:
+                if isinstance(ow, dict) and (
+                    str(ow.get("id") or "").strip().lower() == app_sp_id.lower()
+                    or str(ow.get("appId") or "").strip().lower() == creds.client_id.strip().lower()
+                ):
+                    owner_bound = True
+                    break
+        if not owner_bound:
+            ref_code, ref_body, ref_raw = await _delegated_http_request(
+                "POST",
+                f"{graph_base}/applications/{safe_app_obj_id}/owners/$ref",
+                headers=headers,
+                json_body={"@odata.id": f"{graph_base}/directoryObjects/{app_sp_id}"},
+            )
+            if ref_code in (200, 201, 204):
+                owner_bound = True
+                owner_newly_added = True
+            else:
+                ref_err = _extract_graph_http_error(ref_code, ref_body, ref_raw)
+                if ref_code == 400 and "already exist" in ref_err.lower():
+                    owner_bound = True
+                else:
+                    _raise_403_or_error("绑定企业应用为自身应用注册 Owner", ref_code, ref_body, ref_raw)
+
+        # 6. Ensure User Administrator directory role (required for resetting standard user passwords)
+        user_admin_assigned = False
+        user_admin_newly_added = False
+        user_admin_warning: Optional[str] = None
+        ua_role_def_id = USER_ADMIN_TEMPLATE_ID
+        rd_qs = urlencode({"$filter": "displayName eq 'User Administrator'", "$select": "id,displayName"})
+        rd_code, rd_body, _ = await _delegated_http_request(
+            "GET", f"{graph_base}/roleManagement/directory/roleDefinitions?{rd_qs}", headers=headers
+        )
+        if rd_code == 200 and isinstance(rd_body, dict) and rd_body.get("value"):
+            cand_id = str(rd_body["value"][0].get("id") or "").strip()
+            if cand_id:
+                ua_role_def_id = cand_id
+
+        safe_sp_q = odata_quote(app_sp_id, "ServicePrincipal ID")
+        ra_qs = urlencode(
+            {
+                "$filter": f"principalId eq {safe_sp_q}",
+                "$expand": "roleDefinition($select=id,displayName)",
+            }
+        )
+        ra_code, ra_body, _ = await _delegated_http_request(
+            "GET", f"{graph_base}/roleManagement/directory/roleAssignments?{ra_qs}", headers=headers
+        )
+        satisfied_ua_roles = {"User Administrator", "Global Administrator", "Password Administrator"}
+        if ra_code == 200 and isinstance(ra_body, dict):
+            for item in ra_body.get("value") or []:
+                if not isinstance(item, dict):
+                    continue
+                rd_obj = item.get("roleDefinition") or {}
+                if (
+                    str(item.get("roleDefinitionId") or "").strip().lower() == ua_role_def_id.lower()
+                    or str(rd_obj.get("displayName") or "").strip() in satisfied_ua_roles
+                ):
+                    user_admin_assigned = True
+                    break
+
+        if not user_admin_assigned:
+            assign_code, assign_body, assign_raw = await _delegated_http_request(
+                "POST",
+                f"{graph_base}/roleManagement/directory/roleAssignments",
+                headers=headers,
+                json_body={
+                    "principalId": app_sp_id,
+                    "roleDefinitionId": ua_role_def_id,
+                    "directoryScopeId": "/",
+                },
+            )
+            if assign_code in (200, 201):
+                user_admin_assigned = True
+                user_admin_newly_added = True
+            else:
+                assign_err = _extract_graph_http_error(assign_code, assign_body, assign_raw)
+                if "roleassignmentexists" in assign_err.lower() or "conflicting object" in assign_err.lower():
+                    user_admin_assigned = True
+                else:
+                    user_admin_warning = f"自动分配 User Administrator 角色未完成：{assign_err}"
+    finally:
+        delegated_token = ""
+
+    # 7. Flush panel's cached app JWT & wait briefly for Entra STS to include newly granted appRoles
+    graph_client.invalidate_org_token(org_id)
+    invalidate_org_cache(org_id)
+
+    sts_has_owned_by = False
+    max_attempts = 4 if newly_granted_permissions else 1
+    for attempt in range(max_attempts):
+        try:
+            fresh_tok = await graph_client.get_access_token(creds, force_refresh=True)
+            fresh_roles = set(_decode_jwt_claims(fresh_tok).get("roles") or [])
+            if fresh_roles & _APP_CRED_WRITE_ROLES:
+                sts_has_owned_by = True
+                break
+        except Exception:
+            pass
+        if attempt < max_attempts - 1:
+            await asyncio.sleep(1.0)
+
+    perm_check = await check_organization_permissions(org_id)
+    inventory = await list_org_app_credentials(org_id, force_refresh=False)
+
+    # If Graph directory already confirmed OwnedBy + Owner, ensure a transitional STS JWT isn't cached for 58m
+    owned_by_in_dir = (
+        "Application.ReadWrite.OwnedBy" in newly_granted_permissions
+        or "Application.ReadWrite.OwnedBy" in already_granted_permissions
+    )
+    if owned_by_in_dir and owner_bound:
+        if not sts_has_owned_by:
+            graph_client.invalidate_org_token(org_id)
+        inventory["can_manage_credentials"] = True
+        inventory["is_app_owner"] = True
+        if inventory.get("write_permission_mode") in ("read_only", "missing_owner"):
+            inventory["write_permission_mode"] = "owned_by"
+
+    return {
+        "status": "completed",
+        "org_id": org_id,
+        "org_name": org_name,
+        "admin_upn": admin_upn or None,
+        "newly_granted_permissions": newly_granted_permissions,
+        "already_granted_permissions": already_granted_permissions,
+        "owner_bound": owner_bound,
+        "owner_newly_added": owner_newly_added,
+        "user_admin_assigned": user_admin_assigned,
+        "user_admin_newly_added": user_admin_newly_added,
+        "user_admin_warning": user_admin_warning,
+        "organization": perm_check.get("organization"),
+        "permission_check": perm_check,
+        "inventory": inventory,
+    }
+
+
+async def poll_org_device_code_auth(org_id: str, session_id: str, admin: str) -> Dict[str, Any]:
+    """Poll a pending OAuth2 Device Code session once and execute one-stop permission provisioning on completion."""
+    _purge_expired_device_auth_sessions()
+    clean_sid = (session_id or "").strip()
+    sess = _DEVICE_AUTH_SESSIONS.get(clean_sid)
+    if sess is None or sess.org_id != org_id or sess.admin != admin:
+        raise LookupError("设备码会话已过期或不存在，请重新点击生成验证码")
+
+    async with sess.lock:
+        if clean_sid not in _DEVICE_AUTH_SESSIONS:
+            raise LookupError("该设备码授权会话已处理完成，请刷新查看最新状态")
+
+        now_mono = time.monotonic()
+        remaining = max(1, int(sess.expires_at - now_mono))
+        if now_mono < sess.next_poll_at - 0.3:
+            return {"status": "pending", "interval": sess.interval, "expires_in": remaining}
+
+        auth_host, _graph_resource, _graph_base = _get_device_auth_endpoints(sess.cloud_env)
+        tenant_seg = encode_graph_ref(sess.tenant_id, "Tenant ID")
+        status_code, tok_body, raw_text = await _delegated_http_request(
+            "POST",
+            f"{auth_host}/{tenant_seg}/oauth2/v2.0/token",
+            data={
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                "client_id": GRAPH_CLI_PUBLIC_CLIENT_ID,
+                "device_code": sess.device_code,
+            },
+        )
+        sess.next_poll_at = time.monotonic() + max(2, sess.interval - 1)
+
+        if status_code != 200 or not isinstance(tok_body, dict) or not tok_body.get("access_token"):
+            err_code = str((tok_body or {}).get("error") or "").strip() if isinstance(tok_body, dict) else ""
+            if err_code == "authorization_pending":
+                return {
+                    "status": "pending",
+                    "interval": sess.interval,
+                    "expires_in": max(1, int(sess.expires_at - time.monotonic())),
+                }
+            if err_code == "slow_down":
+                sess.interval = min(sess.interval + 5, 20)
+                sess.next_poll_at = time.monotonic() + sess.interval
+                return {
+                    "status": "pending",
+                    "interval": sess.interval,
+                    "expires_in": max(1, int(sess.expires_at - time.monotonic())),
+                }
+
+            popped = _DEVICE_AUTH_SESSIONS.pop(clean_sid, None)
+            if popped is not None:
+                popped.device_code = ""
+            if err_code == "authorization_declined":
+                raise ValueError("你在浏览器中拒绝了授权请求，如需开启请重新生成设备码")
+            if err_code in ("expired_token", "bad_verification_code"):
+                raise ValueError("设备码已超时过期，请点击重新生成验证码")
+            detail = _extract_graph_http_error(status_code, tok_body, raw_text)
+            raise ValueError(f"设备码换取授权令牌失败：{detail}")
+
+        access_token = str(tok_body.get("access_token") or "")
+        tok_body.clear()
+        popped = _DEVICE_AUTH_SESSIONS.pop(clean_sid, None)
+        if popped is not None:
+            popped.device_code = ""
+
+        try:
+            return await _provision_org_all_permissions_via_delegated_token(
+                org_id, delegated_token=access_token
+            )
+        finally:
+            access_token = ""
 
 
 async def issue_org_app_credential(
@@ -1267,6 +1962,10 @@ async def issue_org_app_credential(
 
     creds, org_name = get_org_credentials(org_id)
     app_obj, _claims, _role_set = await _fetch_entra_application_for_org(creds)
+    token_refreshed = False
+    if not (_role_set & _APP_CRED_WRITE_ROLES):
+        app_obj, _claims, _role_set = await _fetch_entra_application_for_org(creds, force_refresh_token=True)
+        token_refreshed = True
     app_object_id = str(app_obj["id"]).strip()
     safe_app_obj_id = encode_graph_ref(app_object_id, "Application Object ID")
     now = datetime.now(timezone.utc)
@@ -1283,7 +1982,7 @@ async def issue_org_app_credential(
         last_exc: Optional[Exception] = None
         for idx, cand_dt in enumerate(candidates):
             try:
-                add_resp = await graph_client.request(
+                add_resp, token_refreshed = await _request_app_write_with_fresh_token(
                     creds,
                     "POST",
                     f"/applications/{safe_app_obj_id}/addPassword",
@@ -1293,6 +1992,7 @@ async def issue_org_app_credential(
                             "endDateTime": to_utc_iso(cand_dt),
                         }
                     },
+                    already_refreshed=token_refreshed,
                 )
                 if not isinstance(add_resp, dict) or not add_resp.get("secretText"):
                     raise ValueError("Microsoft Graph addPassword 未返回有效的 secretText")
@@ -1306,7 +2006,7 @@ async def issue_org_app_credential(
             except GraphAPIError as exc:
                 if exc.status_code == 403:
                     raise PermissionError(
-                        "当前应用缺少自管写入权限 (HTTP 403)：请运行最新本地初始化脚本，或在 Entra ID 中为该应用授予 "
+                        "当前应用缺少自管写入权限 (HTTP 403)：请在当前弹窗点击「在线设备码一键授权」，或运行最新本地初始化脚本授予 "
                         "Application.ReadWrite.OwnedBy 应用权限并将该企业应用添加为自身应用注册的 Owner（所有者）。"
                     ) from exc
                 last_exc = exc
@@ -1357,11 +2057,12 @@ async def issue_org_app_credential(
                 "key": key_b64,
             }
             try:
-                await graph_client.request(
+                _patch_resp, token_refreshed = await _request_app_write_with_fresh_token(
                     creds,
                     "PATCH",
                     f"/applications/{safe_app_obj_id}",
                     json_body={"keyCredentials": kept_kcs + [new_kc]},
+                    already_refreshed=token_refreshed,
                 )
                 issued_cert_bundle = bundle
                 effective_end_dt = bundle["expires_at"]
@@ -1372,7 +2073,7 @@ async def issue_org_app_credential(
             except GraphAPIError as exc:
                 if exc.status_code == 403:
                     raise PermissionError(
-                        "当前应用缺少自管写入权限 (HTTP 403)：请运行最新本地初始化脚本，或在 Entra ID 中为该应用授予 "
+                        "当前应用缺少自管写入权限 (HTTP 403)：请在当前弹窗点击「在线设备码一键授权」，或运行最新本地初始化脚本授予 "
                         "Application.ReadWrite.OwnedBy 应用权限并将该企业应用添加为自身应用注册的 Owner（所有者）。"
                     ) from exc
                 last_exc = exc
@@ -1477,6 +2178,10 @@ async def delete_org_app_credential(
 
     creds, _org_name = get_org_credentials(org_id)
     app_obj, _claims, _role_set = await _fetch_entra_application_for_org(creds)
+    token_refreshed = False
+    if not (_role_set & _APP_CRED_WRITE_ROLES):
+        app_obj, _claims, _role_set = await _fetch_entra_application_for_org(creds, force_refresh_token=True)
+        token_refreshed = True
     app_object_id = str(app_obj["id"]).strip()
     safe_app_obj_id = encode_graph_ref(app_object_id, "Application Object ID")
     now = datetime.now(timezone.utc)
@@ -1510,11 +2215,12 @@ async def delete_org_app_credential(
             if not other_matching:
                 raise ValueError("安全保护：该密钥前缀与当前面板正在使用的活跃密钥匹配，请先签发并切换至新凭证后再移除旧密钥")
         try:
-            await graph_client.request(
+            await _request_app_write_with_fresh_token(
                 creds,
                 "POST",
                 f"/applications/{safe_app_obj_id}/removePassword",
                 json_body={"keyId": target.get("keyId")},
+                already_refreshed=token_refreshed,
             )
         except GraphAPIError as exc:
             if exc.status_code == 403:
@@ -1530,11 +2236,12 @@ async def delete_org_app_credential(
             raise ValueError("安全保护：不能删除当前面板正在使用的活跃 X.509 证书，请先签发并切换至新凭证后再移除旧证书")
         remaining_kcs = [kc for kc in kcs if str(kc.get("keyId") or "").strip().lower() != clean_kid.lower()]
         try:
-            await graph_client.request(
+            await _request_app_write_with_fresh_token(
                 creds,
                 "PATCH",
                 f"/applications/{safe_app_obj_id}",
                 json_body={"keyCredentials": remaining_kcs},
+                already_refreshed=token_refreshed,
             )
         except GraphAPIError as exc:
             if exc.status_code == 403:

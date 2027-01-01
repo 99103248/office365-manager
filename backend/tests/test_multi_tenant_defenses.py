@@ -1186,4 +1186,291 @@ sys.exit(0)
     assert imp.json() == {"added": 1, "errors": [], "names": ["LongLived Org (longlived.onmicrosoft.com)"]}
 
 
+def test_app_credentials_stale_token_cache_refresh_and_403_recovery(auth_client, monkeypatch):
+    from app.services.graph_client import graph_client
+
+    org_res = auth_client.post(
+        "/api/orgs",
+        json={
+            "name": "Stale Cache Org",
+            "cloud_env": "global",
+            "tenant_id": "11111111-2222-3333-4444-555555555555",
+            "client_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "auth_type": "secret",
+            "client_secret": "initial-secret-xyz",
+        },
+    )
+    assert org_res.status_code == 200
+    org_id = org_res.json()["id"]
+
+    stale_jwt = _make_fake_jwt(
+        [
+            "User.ReadWrite.All",
+            "User.DeleteRestore.All",
+            "Directory.Read.All",
+            "RoleManagement.Read.Directory",
+            "Organization.Read.All",
+            "Domain.Read.All",
+        ],
+        oid="sp-stale-1",
+    )
+    fresh_jwt = _make_fake_jwt(
+        [
+            "User.ReadWrite.All",
+            "User.DeleteRestore.All",
+            "Directory.Read.All",
+            "RoleManagement.Read.Directory",
+            "Organization.Read.All",
+            "Domain.Read.All",
+            "Application.ReadWrite.OwnedBy",
+        ],
+        oid="sp-stale-1",
+    )
+    state = {"current_jwt": stale_jwt}
+
+    async def fake_get_token(creds, force_refresh=False):
+        if force_refresh:
+            state["current_jwt"] = fresh_jwt
+        return state["current_jwt"]
+
+    async def fake_req(creds, method, endpoint, params=None, json_body=None, **kwargs):
+        if endpoint == "/applications" and method == "GET":
+            return {
+                "value": [
+                    {
+                        "id": "app-stale-obj-1",
+                        "appId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                        "displayName": "O365Mgr",
+                        "passwordCredentials": [],
+                        "keyCredentials": [],
+                    }
+                ]
+            }
+        if endpoint == "/applications/app-stale-obj-1/owners" and method == "GET":
+            return {"value": [{"id": "sp-stale-1", "appId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]}
+        if endpoint == "/applications/app-stale-obj-1/addPassword" and method == "POST":
+            # Graph rejects write with 403 if token cache wasn't refreshed to fresh_jwt
+            if state["current_jwt"] != fresh_jwt:
+                raise GraphAPIError("Insufficient privileges to complete the operation.", status_code=403)
+            return {
+                "keyId": "new-2099-kid",
+                "displayName": "O365Mgr-2099",
+                "hint": "new",
+                "startDateTime": "2027-01-01T00:00:00Z",
+                "endDateTime": "2099-12-31T23:59:59Z",
+                "secretText": "new2099SecretValue#1",
+            }
+        return {"value": []}
+
+    monkeypatch.setattr(graph_client, "get_access_token", fake_get_token)
+    monkeypatch.setattr(graph_client, "request", fake_req)
+
+    # Without refresh=true, cached JWT still appears read_only
+    inv_cached = auth_client.get(f"/api/orgs/{org_id}/app-credentials")
+    assert inv_cached.status_code == 200
+    assert inv_cached.json()["can_manage_credentials"] is False
+
+    # Even without manually clicking refresh first, issuing automatically force-refreshes stale JWT and succeeds!
+    issue_res = auth_client.post(
+        f"/api/orgs/{org_id}/app-credentials/issue",
+        json={"credential_type": "secret", "lifetime_preset": "2099", "auto_apply": True},
+    )
+    assert issue_res.status_code == 200, issue_res.text
+    assert issue_res.json()["effective_end_date_time"] == "2099-12-31T23:59:59Z"
+
+    # Reset to stale and verify ?refresh=true explicitly busts the token cache on GET
+    state["current_jwt"] = stale_jwt
+    inv_refreshed = auth_client.get(f"/api/orgs/{org_id}/app-credentials?refresh=true")
+    assert inv_refreshed.status_code == 200
+    assert inv_refreshed.json()["can_manage_credentials"] is True
+    assert inv_refreshed.json()["write_permission_mode"] == "owned_by"
+
+
+def test_device_code_one_stop_permission_and_owned_by_provisioning(auth_client, monkeypatch):
+    import base64
+    import json
+    from app.services import org_service
+    from app.services.graph_client import graph_client
+
+    tenant_uuid = "88888888-4444-4444-4444-999999999999"
+    client_uuid = "5e9ffd0e-d6d1-4057-8183-8b30a29ea70a"
+    org_res = auth_client.post(
+        "/api/orgs",
+        json={
+            "name": "DeviceCode OneStop Org",
+            "cloud_env": "global",
+            "tenant_id": tenant_uuid,
+            "client_id": client_uuid,
+            "auth_type": "secret",
+            "client_secret": "seed-secret-value",
+        },
+    )
+    assert org_res.status_code == 200
+    org_id = org_res.json()["id"]
+
+    role_defs = [
+        {"id": f"role-guid-{idx}", "value": name, "allowedMemberTypes": ["Application"]}
+        for idx, name in enumerate(org_service.ONE_STOP_APP_PERMISSIONS, start=1)
+    ]
+    cloud = {
+        "poll_count": 0,
+        "wrong_tenant": False,
+        "granted_role_ids": ["role-guid-1"],  # Only User.ReadWrite.All initially granted
+        "owners": [],
+        "ua_assigned": False,
+        "rra_patched": False,
+    }
+
+    def _make_delegated_jwt(tid: str) -> str:
+        hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+        payload = {
+            "upn": "admin@dqrvvgudhpa.onmicrosoft.com",
+            "tid": tid,
+            "scp": "User.Read Directory.Read.All Organization.Read.All Application.ReadWrite.All AppRoleAssignment.ReadWrite.All RoleManagement.ReadWrite.Directory",
+            "wids": [org_service.GLOBAL_ADMIN_TEMPLATE_ID],
+        }
+        pay = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+        return f"{hdr}.{pay}.sig"
+
+    async def fake_delegated_http(method, url, *, headers=None, data=None, json_body=None):
+        if url.endswith("/oauth2/v2.0/devicecode") and method == "POST":
+            return (
+                200,
+                {
+                    "device_code": "dc-secret-code-123",
+                    "user_code": "ABCD-EFGH",
+                    "verification_uri": "javascript:alert(1)",  # Must be sanitized to https://microsoft.com/devicelogin
+                    "expires_in": 900,
+                    "interval": 2,
+                    "message": "To sign in, open https://microsoft.com/devicelogin and enter ABCD-EFGH",
+                },
+                "{}",
+            )
+        if url.endswith("/oauth2/v2.0/token") and method == "POST":
+            cloud["poll_count"] += 1
+            if cloud["poll_count"] == 1:
+                return 400, {"error": "authorization_pending"}, '{"error":"authorization_pending"}'
+            tid = "00000000-0000-0000-0000-000000000000" if cloud["wrong_tenant"] else tenant_uuid
+            return 200, {"access_token": _make_delegated_jwt(tid)}, "{}"
+        if "/me?" in url:
+            return 200, {"id": "admin-1", "userPrincipalName": "admin@dqrvvgudhpa.onmicrosoft.com"}, "{}"
+        if "/organization?" in url:
+            tid = "00000000-0000-0000-0000-000000000000" if cloud["wrong_tenant"] else tenant_uuid
+            return (
+                200,
+                {
+                    "value": [
+                        {
+                            "id": tid,
+                            "displayName": "Wrong Tenant" if cloud["wrong_tenant"] else "Target Tenant",
+                            "verifiedDomains": [{"name": "dqrvvgudhpa.onmicrosoft.com", "isDefault": True}],
+                        }
+                    ]
+                },
+                "{}",
+            )
+        if "00000003-0000-0000-c000-000000000000" in url and "/servicePrincipals?" in url:
+            return 200, {"value": [{"id": "graph-sp-1", "appId": org_service.GRAPH_RESOURCE_APP_ID, "appRoles": role_defs}]}, "{}"
+        if "/applications?" in url and method == "GET":
+            return 200, {"value": [{"id": "app-obj-5e9", "appId": client_uuid, "displayName": "O365Mgr", "requiredResourceAccess": []}]}, "{}"
+        if url.endswith("/applications/app-obj-5e9") and method == "PATCH":
+            cloud["rra_patched"] = True
+            return 204, {}, ""
+        if "/servicePrincipals?" in url and method == "GET":
+            return 200, {"value": [{"id": "sp-5e9", "appId": client_uuid}]}, "{}"
+        if "/servicePrincipals/sp-5e9/appRoleAssignments" in url and method == "GET":
+            return (
+                200,
+                {"value": [{"id": f"ara-{rid}", "appRoleId": rid, "resourceId": "graph-sp-1"} for rid in cloud["granted_role_ids"]]},
+                "{}",
+            )
+        if url.endswith("/servicePrincipals/sp-5e9/appRoleAssignments") and method == "POST":
+            cloud["granted_role_ids"].append(json_body["appRoleId"])
+            return 201, {"id": "ara-new"}, "{}"
+        if "/applications/app-obj-5e9/owners" in url and method == "GET":
+            return 200, {"value": list(cloud["owners"])}, "{}"
+        if url.endswith("/applications/app-obj-5e9/owners/$ref") and method == "POST":
+            cloud["owners"].append({"id": "sp-5e9", "appId": client_uuid})
+            return 204, {}, ""
+        if "/roleManagement/directory/roleDefinitions?" in url:
+            return 200, {"value": [{"id": org_service.USER_ADMIN_TEMPLATE_ID, "displayName": "User Administrator"}]}, "{}"
+        if "/roleManagement/directory/roleAssignments?" in url and method == "GET":
+            vals = [{"id": "ra-1", "roleDefinitionId": org_service.USER_ADMIN_TEMPLATE_ID, "roleDefinition": {"displayName": "User Administrator"}}] if cloud["ua_assigned"] else []
+            return 200, {"value": vals}, "{}"
+        if url.endswith("/roleManagement/directory/roleAssignments") and method == "POST":
+            cloud["ua_assigned"] = True
+            return 201, {"id": "ra-created"}, "{}"
+        return 200, {"value": []}, "{}"
+
+    async def fake_app_get_token(creds, force_refresh=False):
+        id_to_name = {r["id"]: r["value"] for r in role_defs}
+        current_roles = [id_to_name[rid] for rid in cloud["granted_role_ids"] if rid in id_to_name]
+        return _make_fake_jwt(current_roles, oid="sp-5e9")
+
+    async def fake_app_req(creds, method, endpoint, params=None, json_body=None, **kwargs):
+        if endpoint == "/subscribedSkus":
+            return {"value": []}
+        if endpoint == "/applications" and method == "GET":
+            return {"value": [{"id": "app-obj-5e9", "appId": client_uuid, "displayName": "O365Mgr", "passwordCredentials": [], "keyCredentials": []}]}
+        if endpoint == "/applications/app-obj-5e9/owners" and method == "GET":
+            return {"value": list(cloud["owners"])}
+        return {"value": []}
+
+    async def fake_app_pages(creds, endpoint, params=None, **kwargs):
+        if endpoint == "/roleManagement/directory/roleAssignments":
+            return [{"roleDefinition": {"displayName": "User Administrator"}}] if cloud["ua_assigned"] else []
+        return []
+
+    monkeypatch.setattr(org_service, "_delegated_http_request", fake_delegated_http)
+    monkeypatch.setattr(graph_client, "get_access_token", fake_app_get_token)
+    monkeypatch.setattr(graph_client, "request", fake_app_req)
+    monkeypatch.setattr(graph_client, "get_all_pages", fake_app_pages)
+
+    # 1. Start device code session & verify phishing/XSS verification_uri sanitization
+    start_res = auth_client.post(f"/api/orgs/{org_id}/app-credentials/device-auth/start")
+    assert start_res.status_code == 200, start_res.text
+    sdata = start_res.json()
+    assert sdata["user_code"] == "ABCD-EFGH"
+    assert sdata["verification_uri"] == "https://microsoft.com/devicelogin"
+    sid = sdata["session_id"]
+
+    # 2. First poll -> authorization_pending
+    p1 = auth_client.post(f"/api/orgs/{org_id}/app-credentials/device-auth/poll", json={"session_id": sid})
+    assert p1.status_code == 200
+    assert p1.json()["status"] == "pending"
+
+    # Bypass poll rate-limit timer in unit test and test cross-tenant isolation guard
+    org_service._DEVICE_AUTH_SESSIONS[sid].next_poll_at = 0.0
+    cloud["wrong_tenant"] = True
+    p_wrong = auth_client.post(f"/api/orgs/{org_id}/app-credentials/device-auth/poll", json={"session_id": sid})
+    assert p_wrong.status_code == 403
+    assert "不一致" in p_wrong.json()["detail"]
+
+    # 3. Restart session and complete with matching tenant Global Admin
+    cloud["wrong_tenant"] = False
+    cloud["poll_count"] = 1  # Next poll immediately returns token
+    sid2 = auth_client.post(f"/api/orgs/{org_id}/app-credentials/device-auth/start").json()["session_id"]
+    p_ok = auth_client.post(f"/api/orgs/{org_id}/app-credentials/device-auth/poll", json={"session_id": sid2})
+    assert p_ok.status_code == 200, p_ok.text
+    done = p_ok.json()
+    assert done["status"] == "completed"
+    assert len(done["newly_granted_permissions"]) == 6
+    assert "Application.ReadWrite.OwnedBy" in done["newly_granted_permissions"]
+    assert done["already_granted_permissions"] == ["User.ReadWrite.All"]
+    assert done["owner_bound"] is True
+    assert done["owner_newly_added"] is True
+    assert done["user_admin_assigned"] is True
+    assert done["user_admin_newly_added"] is True
+    assert cloud["rra_patched"] is True
+    assert done["inventory"]["can_manage_credentials"] is True
+    assert done["inventory"]["write_permission_mode"] == "owned_by"
+    assert done["permission_check"]["fully_authorized"] is True
+    assert done["permission_check"]["can_manage_own_credentials"] is True
+
+    # 4. Consumed session_id cannot be replayed
+    replay = auth_client.post(f"/api/orgs/{org_id}/app-credentials/device-auth/poll", json={"session_id": sid2})
+    assert replay.status_code == 404
+
+
+
 

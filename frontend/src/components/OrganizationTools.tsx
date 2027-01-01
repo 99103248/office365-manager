@@ -1,13 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Activity, CircleGauge, FolderInput, Plus, ShieldCheck } from 'lucide-react'
+import { Activity, CircleGauge, FolderInput, KeyRound, Plus, ShieldCheck } from 'lucide-react'
 import { api } from '../api/client'
 import type { Organization, OrgPermissionCheckResult, Scan, ScanKind } from '../api/types'
 import { useOrg } from '../context/OrgContext'
 import { storeSummary } from '../lib/inventory'
 import { invalidate, useQuery } from '../lib/query'
 import { Button, Card, ConfirmDialog, ProgressBar, type MenuItem } from '../ui'
-import { OrgCredentialModal, OrgFormModal, OrgImportModal, OrgPermissionModal, OrgSummaryModal } from './OrgModals'
+import {
+  OrgCredentialModal,
+  OrgDeviceAuthModal,
+  OrgFormModal,
+  OrgImportModal,
+  OrgPermissionModal,
+  OrgSummaryModal,
+  type CompletedDeviceCodeAuth,
+} from './OrgModals'
 import { useToast } from './Toast'
 
 const names = { summary: '更新全部概况', connection: '检测全部连接', permissions: '检测连接与权限' }
@@ -54,6 +62,8 @@ export function useOrgTools(scans?: Scan[]) {
   const [importOpen, setImportOpen] = useState(false)
   const [summary, setSummary] = useState<Organization | null>(null)
   const [credentialOrg, setCredentialOrg] = useState<Organization | null>(null)
+  const [deviceAuthOrg, setDeviceAuthOrg] = useState<Organization | null>(null)
+  const [latestAuthorized, setLatestAuthorized] = useState<CompletedDeviceCodeAuth | null>(null)
   const [permissions, setPermissions] = useState<OrgPermissionCheckResult[]>([])
   const [testing, setTesting] = useState('')
   const [confirm, setConfirm] = useState<ScanKind | null>(null)
@@ -113,11 +123,19 @@ export function useOrgTools(scans?: Scan[]) {
     invalidate('dashboard:')
     void refreshOrgs()
   }
-  const scanItems: MenuItem[] = menuKinds.map(kind => {
-    const Icon = symbols[kind]
-    return { icon: <Icon size={16} />, label: names[kind], disabled: !orgs.length || jobs.some(s => s.kind === kind),
-      onClick: () => setConfirm(kind) }
-  })
+  const scanItems: MenuItem[] = [
+    ...menuKinds.map(kind => {
+      const Icon = symbols[kind]
+      return { icon: <Icon size={16} />, label: names[kind], disabled: !orgs.length || jobs.some(s => s.kind === kind),
+        onClick: () => setConfirm(kind) }
+    }),
+    {
+      icon: <KeyRound size={16} />,
+      label: '一键补齐云端权限与自管',
+      disabled: !orgs.length,
+      onClick: () => setDeviceAuthOrg(orgs.find(o => o.perm_status !== 'full') || orgs[0] || null),
+    },
+  ]
   const importItem: MenuItem = { label: '导入 CSV / config.json', icon: <FolderInput size={16} />, onClick: () => setImportOpen(true) }
   const addButton = <Button variant="primary" icon={<Plus size={16} />} onClick={() => setEditing('add')}>新增组织</Button>
   const progress = <>
@@ -144,10 +162,34 @@ export function useOrgTools(scans?: Scan[]) {
     <OrgSummaryModal open={!!summary} org={summary} onClose={() => setSummary(null)}
       checkingPermissions={!!testing} onCheckPermissions={org => void check(org, true)} onManageUsers={manage}
       onRefreshed={(_, res) => storeSummary(res)} />
-    <OrgCredentialModal open={!!credentialOrg} org={credentialOrg} onClose={() => setCredentialOrg(null)} />
-    <OrgPermissionModal open={!!permissions.length} title="连接与权限检测结果"
-      results={permissions} onClose={() => setPermissions([])} />
+    <OrgCredentialModal
+      open={!!credentialOrg}
+      org={credentialOrg}
+      onOpenDeviceAuth={setDeviceAuthOrg}
+      latestAuthorized={latestAuthorized}
+      onClose={() => setCredentialOrg(null)}
+    />
+    <OrgPermissionModal
+      open={!!permissions.length}
+      title="连接与权限检测结果"
+      results={permissions}
+      onOpenDeviceAuth={(orgId) => {
+        const target = orgs.find(o => o.id === orgId)
+        if (target) setDeviceAuthOrg(target)
+      }}
+      onClose={() => setPermissions([])}
+    />
+    <OrgDeviceAuthModal
+      open={!!deviceAuthOrg}
+      initialOrg={deviceAuthOrg}
+      queueOrgs={orgs}
+      onAuthorized={(res) => {
+        setLatestAuthorized(res)
+        setPermissions(prev => prev.map(p => (p.org_id === res.org_id ? res.permission_check : p)))
+      }}
+      onClose={() => setDeviceAuthOrg(null)}
+    />
   </>
-  return { manage, check, setSummary, setEditing, setCredentialOrg, testing, importItem, setImportOpen, scanItems, addButton,
+  return { manage, check, setSummary, setEditing, setCredentialOrg, setDeviceAuthOrg, testing, importItem, setImportOpen, scanItems, addButton,
     progress, dialogs, scanning: jobs.length > 0 }
 }
