@@ -404,10 +404,11 @@ export function OrgFormModal({
       onClose={close}
       size="md"
       footer={
-        <div className="w-full flex flex-wrap items-center justify-between gap-2">
+        <div className="w-full flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2">
           <Button
             variant="secondary"
             size="sm"
+            className="w-full sm:w-auto"
             loading={credTesting}
             disabled={saving || certGenerating}
             icon={<RefreshCw className="w-3.5 h-3.5" />}
@@ -415,7 +416,7 @@ export function OrgFormModal({
           >
             {credTesting ? '检测中…' : '测试连接'}
           </Button>
-          <div className="flex items-center gap-2">
+          <div className="grid grid-cols-2 sm:flex sm:items-center gap-2">
             <Button
               variant="secondary"
               onClick={close}
@@ -1173,13 +1174,13 @@ export function OrgSummaryModal({
       size="xl"
       footer={
         org && (
-          <div className="w-full flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+          <div className="w-full grid grid-cols-2 sm:flex sm:items-center sm:justify-between gap-2">
+            <div className="contents sm:flex sm:items-center sm:gap-2">
               {onCheckPermissions && (
                 <Button
                   size="sm"
                   variant="secondary"
-                  className="min-w-[88px]"
+                  className="w-full sm:w-auto sm:min-w-[88px]"
                   loading={checkingPermissions}
                   icon={<ShieldCheck className="w-3.5 h-3.5" />}
                   onClick={() => onCheckPermissions(org)}
@@ -1190,7 +1191,7 @@ export function OrgSummaryModal({
               <Button
                 size="sm"
                 variant="secondary"
-                className="min-w-[88px]"
+                className={`${onCheckPermissions ? '' : 'col-span-2 sm:col-span-1 '}w-full sm:w-auto sm:min-w-[88px]`}
                 loading={loading || domainsLoading || groupsLoading}
                 icon={<RefreshCw className="w-3.5 h-3.5" />}
                 onClick={() => {
@@ -1205,7 +1206,7 @@ export function OrgSummaryModal({
             <Button
               size="sm"
               variant="primary"
-              className="min-w-[96px]"
+              className="col-span-2 sm:col-span-1 w-full sm:w-auto sm:min-w-[96px]"
               icon={<Users className="w-3.5 h-3.5" />}
               onClick={() => onManageUsers(org)}
             >
@@ -1454,13 +1455,13 @@ export function OrgSummaryModal({
                               )}
                             </div>
                           </div>
-                          <div className="flex items-center gap-3">
+                          <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
                             <ProgressBar
                               value={lic.usage_percent}
                               tone={lic.is_low_stock ? 'warning' : 'primary'}
                               className="flex-1"
                             />
-                            <span className="text-xs text-slate-600 tabular-nums shrink-0">
+                            <span className="self-end sm:self-auto text-xs text-slate-600 tabular-nums shrink-0">
                               {formatSeatSummary(lic.used, lic.available, lic.total)}
                             </span>
                           </div>

@@ -500,7 +500,7 @@ export function SettingsPage() {
 
   return (
     <div className="space-y-3.5 animate-fade-in">
-      <PageHeader title="系统设置" meta={`已托管 ${orgs.length} 个租户 · v${user?.version || '2.9.2'}`} />
+      <PageHeader title="系统设置" meta={`已托管 ${orgs.length} 个租户 · v${user?.version || '2.10.0'}`} />
       <div className="border-b border-slate-200">
         <Tabs
           value={tab}
@@ -981,8 +981,8 @@ export function SettingsPage() {
         <Card padding={false} className="relative overflow-hidden">
           <InlineProgress active={auditFetching} />
           <div className="p-3 sm:p-4 border-b border-slate-200/80 bg-surface space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative sm:w-56 lg:w-64 flex-1 sm:flex-none">
+            <div className="space-y-1.5 sm:space-y-0 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+              <div className="relative sm:w-56 lg:w-64">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <Input
                   data-search-input="true"
@@ -996,52 +996,54 @@ export function SettingsPage() {
                   className="pl-8 text-xs"
                 />
               </div>
-              <Select
-                aria-label="审计分类" value={auditCategory}
-                onChange={(e) => {
-                  setAuditPage(1)
-                  setAuditCategory(e.target.value)
-                }}
-                className="w-auto text-xs"
-              >
-                <option value="">全部分类</option>
-                {Object.entries(AUDIT_CATEGORY_LABELS).map(([k, v]) => (
-                  <option key={k} value={k}>
-                    {v}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                aria-label="审计结果" value={auditStatus}
-                onChange={(e) => {
-                  setAuditPage(1)
-                  setAuditStatus(e.target.value)
-                }}
-                className="w-auto text-xs"
-              >
-                <option value="">全部结果</option>
-                <option value="success">成功</option>
-                <option value="warning">警告</option>
-                <option value="failed">失败</option>
-              </Select>
-              {orgs.length > 0 && (
+              <div className="grid grid-cols-2 gap-1.5 sm:flex sm:items-center sm:gap-2">
                 <Select
-                  aria-label="审计组织" value={auditOrgId}
+                  aria-label="审计分类" value={auditCategory}
                   onChange={(e) => {
                     setAuditPage(1)
-                    setAuditOrgId(e.target.value)
+                    setAuditCategory(e.target.value)
                   }}
-                  className="w-auto max-w-[160px] text-xs"
+                  className="w-auto text-xs"
                 >
-                  <option value="">全部组织</option>
-                  {orgs.map((o) => (
-                    <option key={o.id} value={o.id} data-search={[o.default_domain, o.notes, o.tenant_id, o.client_id].join(' ')}>
-                      {o.name}
+                  <option value="">全部分类</option>
+                  {Object.entries(AUDIT_CATEGORY_LABELS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
                     </option>
                   ))}
                 </Select>
-              )}
-              <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                <Select
+                  aria-label="审计结果" value={auditStatus}
+                  onChange={(e) => {
+                    setAuditPage(1)
+                    setAuditStatus(e.target.value)
+                  }}
+                  className="w-auto text-xs"
+                >
+                  <option value="">全部结果</option>
+                  <option value="success">成功</option>
+                  <option value="warning">警告</option>
+                  <option value="failed">失败</option>
+                </Select>
+                {orgs.length > 0 && (
+                  <Select
+                    aria-label="审计组织" value={auditOrgId}
+                    onChange={(e) => {
+                      setAuditPage(1)
+                      setAuditOrgId(e.target.value)
+                    }}
+                    className="col-span-2 sm:col-span-1 sm:w-auto sm:max-w-[160px] text-xs"
+                  >
+                    <option value="">全部组织</option>
+                    {orgs.map((o) => (
+                      <option key={o.id} value={o.id} data-search={[o.default_domain, o.notes, o.tenant_id, o.client_id].join(' ')}>
+                        {o.name}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
                 <Input
                   type="date"
                   aria-label="开始日期"
@@ -1050,7 +1052,7 @@ export function SettingsPage() {
                     setAuditPage(1)
                     setAuditStartDate(e.target.value)
                   }}
-                  className="w-auto text-xs"
+                  className="flex-1 sm:flex-none sm:w-auto text-xs"
                 />
                 <span>至</span>
                 <Input
@@ -1061,33 +1063,34 @@ export function SettingsPage() {
                     setAuditPage(1)
                     setAuditEndDate(e.target.value)
                   }}
-                  className="w-auto text-xs"
+                  className="flex-1 sm:flex-none sm:w-auto text-xs"
                 />
+                {hasAuditFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuditCategory('')
+                      setAuditStatus('')
+                      setAuditOrgId('')
+                      setAuditStartDate('')
+                      setAuditEndDate('')
+                      setAuditSearchInput('')
+                      setAuditPage(1)
+                    }}
+                    className="text-xs text-blue-600 hover:underline cursor-pointer px-1 shrink-0"
+                  >
+                    重置筛选
+                  </button>
+                )}
               </div>
-              {hasAuditFilters && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuditCategory('')
-                    setAuditStatus('')
-                    setAuditOrgId('')
-                    setAuditStartDate('')
-                    setAuditEndDate('')
-                    setAuditSearchInput('')
-                    setAuditPage(1)
-                  }}
-                  className="text-xs text-blue-600 hover:underline cursor-pointer px-1"
-                >
-                  重置筛选
-                </button>
-              )}
-              <div className="flex items-center gap-1.5 ml-auto">
+              <div className="flex items-center justify-end gap-1.5 sm:ml-auto">
                 <IconButton label="刷新" size="sm" variant="secondary" disabled={auditFetching} onClick={() => reloadAudit(true)}>
                   <RefreshCw className={`w-3.5 h-3.5 ${auditFetching ? 'animate-spin' : ''}`} />
                 </IconButton>
                 <Button
                   size="xs"
                   variant="secondary"
+                  className="flex-1 sm:flex-initial"
                   icon={<Download className="w-3.5 h-3.5" />}
                   disabled={exportLocked}
                   onClick={() => auditData && auditKey && setExportAudit({ key: auditKey, count: auditData.total })}
@@ -1256,7 +1259,7 @@ export function SettingsPage() {
                 label={<span className="text-xs text-slate-600">仅自定义</span>}
               />
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="grid grid-cols-3 sm:flex items-center gap-1.5 w-full sm:w-auto">
               <Button
                 size="xs"
                 variant="secondary"

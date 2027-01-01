@@ -22,8 +22,9 @@ import { useLeaveGuard } from '../context/LeaveGuard'
 import { useOrg } from '../context/OrgContext'
 import { useDebouncedValue } from '../lib/hooks'
 import { prefetchRoute } from '../lib/routes'
-import { Badge, Button, cn, IconButton, Input, Menu, Modal, Notice, TopProgress } from '../ui'
+import { Badge, Button, cn, IconButton, Input, Menu, Modal, Notice, StatusDot, TopProgress } from '../ui'
 import { Appearance, Brand } from './Appearance'
+import { OrgMark } from './OrgMark'
 import { OrgSwitcher } from './OrgSwitcher'
 
 const MAIN_NAV = [
@@ -212,7 +213,7 @@ function GlobalUserSearchModal({
 export function Layout() {
   const { user, logout } = useAuth()
   const leave = useLeaveGuard()
-  const { orgs, error, refreshOrgs } = useOrg()
+  const { orgs, activeOrgId, setActiveOrgId, error, refreshOrgs } = useOrg()
   const navigate = useNavigate()
   const { pathname, search } = useLocation()
   useEffect(() => { window.scrollTo(0, 0) }, [pathname])
@@ -329,9 +330,52 @@ export function Layout() {
               {!compact && <span className="truncate">{name}</span>}
             </NavLink>
           ))}
+          {!compact && orgs.length > 0 && (
+            <section className="pt-3.5" aria-label="组织快捷入口">
+              <div className="mx-2 border-t border-slate-100 pt-3.5 pb-2 px-1 flex items-center justify-between gap-2 text-xs font-medium text-slate-500">
+                <span>组织快捷入口</span>
+                <span className="text-[11.5px] tabular-nums text-slate-400">{orgs.length}</span>
+              </div>
+              <div className="max-h-[42vh] overflow-y-auto scrollbar-thin space-y-0.5 pr-0.5">
+                {orgs.slice(0, 12).map((org) => (
+                  <button
+                    type="button"
+                    key={org.id}
+                    title={org.name}
+                    onClick={() => {
+                      closeMobile()
+                      leave(() => {
+                        setActiveOrgId(org.id)
+                        if (pathname !== '/users') navigate('/users')
+                      })
+                    }}
+                    className={cn(
+                      'flex items-center gap-2 w-full text-left rounded-lg px-2 py-1.5 text-xs transition-colors cursor-pointer',
+                      activeOrgId === org.id
+                        ? 'bg-blue-50/80 text-blue-700 font-semibold'
+                        : 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900',
+                    )}
+                  >
+                    <OrgMark org={org} small />
+                    <span className="truncate flex-1">{org.name}</span>
+                    <StatusDot status={org.api_status} />
+                  </button>
+                ))}
+                {orgs.length > 12 && (
+                  <Link
+                    to="/orgs"
+                    onClick={closeMobile}
+                    className="block rounded-lg px-2 py-1.5 text-xs text-blue-600 hover:bg-blue-50/70 transition-colors"
+                  >
+                    查看全部组织 →
+                  </Link>
+                )}
+              </div>
+            </section>
+          )}
         </nav>
 
-        <div className="shrink-0 border-t border-slate-100 px-3 py-3 space-y-1.5">
+        <div className={cn('shrink-0 border-t border-slate-100 px-3 py-3 space-y-1.5', mobile && 'pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))]')}>
           {mobile && <div className="flex items-center justify-between px-3 sm:hidden text-sm text-slate-600">外观 <Appearance /></div>}
           <NavLink
             to="/settings"
@@ -391,7 +435,7 @@ export function Layout() {
                 },
               },
               {
-                label: `版本 v${user?.version || '2.9.2'}`,
+                label: `版本 v${user?.version || '2.10.0'}`,
                 disabled: true,
                 divider: true,
               },
@@ -438,11 +482,11 @@ export function Layout() {
       {/* Workspace */}
       <div
         className={cn(
-          'flex-1 flex flex-col min-w-0 transition-[padding] duration-150',
+          'flex-1 flex flex-col min-w-0 overflow-x-clip transition-[padding] duration-150',
           folded ? 'lg:pl-[var(--sidebar-collapsed-w)]' : 'lg:pl-[var(--sidebar-w)]',
         )}
       >
-        <header className="sticky top-0 z-20 h-[var(--topbar-h)] bg-white/95 backdrop-blur border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-2">
+        <header className="sticky top-0 z-20 pt-[env(safe-area-inset-top,0px)] min-h-[calc(var(--topbar-h)+env(safe-area-inset-top,0px))] bg-white/95 backdrop-blur border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <IconButton
               label={folded ? '展开侧栏' : '收起侧栏'}
@@ -483,7 +527,7 @@ export function Layout() {
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-[2000px] mx-auto px-4 sm:px-5 xl:px-7 py-4 sm:py-5 space-y-4">
+        <main className="flex-1 w-full max-w-[2000px] mx-auto px-3 sm:px-5 xl:px-7 py-3.5 sm:py-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] space-y-4">
           {user?.is_default_password && !onSecurityTab && (
             <Notice
               tone="warning"

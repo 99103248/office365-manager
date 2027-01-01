@@ -1,6 +1,6 @@
 # Office365 Manager
 
-现代化的 Microsoft 365 / Office 365 多租户管理与批量运维平台（`v2.9.0`），基于 **FastAPI + React 18 + TypeScript + Tailwind CSS + SQLite** 构建，同时支持国际版与世纪互联，提供 Linux `amd64` 与 `arm64` 单容器多架构镜像。
+现代化的 Microsoft 365 / Office 365 多租户管理与批量运维平台（`v2.10.0`），基于 **FastAPI + React 18 + TypeScript + Tailwind CSS + SQLite** 构建，同时支持国际版与世纪互联，提供 Linux `amd64` 与 `arm64` 单容器多架构镜像。
 
 [版本变更与升级检查 (v2.9.0)](docs/v2.9.0.md) · [历史版本说明 (v2.8.0)](docs/v2.8.0.md) · [GitHub 仓库](https://github.com/99103248/office365-manager)
 
@@ -8,10 +8,10 @@
 
 - **双云多租户托管与 2099 长效凭证在线轮换**：同时支持 **国际版 (Global)** 与 **世纪互联 (21Vianet)**；支持 **X.509 证书 (`client_assertion`)** 与 **客户端密钥** 双认证，敏感密钥/私钥采用 MultiFernet 加密落盘（支持逗号分隔多密钥零停机平滑轮换），常规页面永不回显明文；内置 **「长效凭证与轮换」** 模块，突破 Entra 网页端 24 个月限制，通过 Graph API `POST /v1.0/applications/{objectId}/addPassword` 或 `keyCredentials` 一键在线签发至 `2099-12-31` / `2299-12-31`（遇租户 `appManagementPolicy` 策略限制自动降级至最长允许期限并零停机热切换）。
 - **租户安全态势评分、目录配额、DNS 诊断与持久化快照**：默认每页 25 条，优先读取本地持久化概况快照（`OrganizationSnapshot`）并共享进程级 Graph 请求预算（`GraphGate`）；组织概况内置 **目录对象容量配额 (`directory_quota`)**、**5 项安全态势基线评分 (`security_posture`)**（含 `2–4` 名全局管理员基线与 `.onmicrosoft.com` 云原生应急管理员核验）、**SKU `service_plans` 子服务计划明细**，以及 **域名 DNS (`MX` / `SPF` / `Autodiscover`) DoH 在线实时比对诊断**（离线网络自动优雅降级）与 **目录群组浏览器**（区分 Microsoft 365 群组、安全组、动态规则及组绑定许可）。
-- **全链路「密码永不过期」、扩展档案、组继承溯源与并发防冲突**：全局组织切换器（支持置顶与最近访问）、跨组织搜人（`⌘K` / `Ctrl+K`），支持按角色、域名、启用状态及 **特定订阅 SKU / 未分配许可 (`unlicensed`)** 精准筛选；单用户与快捷批量均支持 **密码永不过期 (`DisablePasswordExpiration`)**（编辑时自动保留 `DisableStrongPassword` 等次级策略）及部门、职位、办公地、手机、AD 同步状态展示；用户详情穿透 `/memberOf` 溯源组继承许可证来源群组（遇 `403` 自动降级），编辑前后校验 `original` 基准防并发覆盖冲突（HTTP 409），导出全面防御 `=`, `+`, `-`, `@`, `|` 公式注入；内置 **30 天回收站** 与管理员防误删保护。
+- **全链路用户治理（UPN 改名与别名、子服务精细开关、MFA/TAP 救急、OneDrive 容量与登录风险审计）**：全局组织切换器（支持置顶与最近访问）、跨组织搜人（`⌘K` / `Ctrl+K`），支持按角色、域名、启用状态及 **特定订阅 SKU / 未分配许可 (`unlicensed`)** 精准筛选；支持 **修改登录名 UPN / 域名后缀与邮箱别名 (`otherMails`)**、**许可证 `disabledPlans` 子服务精细开关**、**MFA 认证方式管理与重置**、**一键签发 TAP 临时访问通行证**、**OneDrive 网盘站点与已用容量核查**、**最近登录时间 / IP / 国家与风险审计**，以及 **目录角色任免（全局管理员等 Tier-0 角色强制校验网站管理员密码 + 2FA 二次验证码与防唯一全局管理员锁死保护）**。
 - **多入口自助注册与名额保留核实（`/self-register` & `/r/{slug}`）**：支持多公开入口、Turnstile 预检、通用口令与批量独立邀请码，入口可配置默认开通「密码永不过期」账号；当目录创建后许可结果待确认时，持久化保留名额（`RegistrationHold`）并后台轮询核实，绝不误退席位或误删账号。
 - **异步批量任务引擎（6 类）与待核实隔离**：支持规则创建（支持统一启用密码永不过期）、CSV 创建（支持按行 `password_never_expires` 列）、批量删除、重置密码、分配/回收许可、批量启用/禁用；支持温和错峰间隔、暂停/继续/终止、服务重启断点恢复，并将结果未明项（`WriteUncertain`）独立隔离为「待核实」，防止盲目重放写入。
-- **纵深凭据防护、TOTP 防重放与有界限流**：常规组织清单导出不含密钥；导出含密钥/私钥的迁移备份、单次明文查看新签发密钥或领取批量任务初始密码时，均需验证当前管理员密码及 **2FA TOTP 动态口令**（严格执行 **RFC 6238 90 秒窗口防重放**，支持**阅后即焚**与定时自动擦除）；内置有界 LRU 防内存耗尽限流器与 `Cross-Origin-Opener-Policy: same-origin` 隔离头，审计日志全程脱敏留痕并记录所有 MFA 验证失败事件。
+- **纵深凭据防护、TOTP 防重放与有界限流**：常规组织清单导出不含密钥；导出含密钥/私钥的迁移备份、单次明文查看新签发密钥、任免最高特权目录角色或领取批量任务初始密码时，均需验证当前管理员密码及 **2FA TOTP 动态口令**（严格执行 **RFC 6238 90 秒窗口防重放**，支持**阅后即焚**与定时自动擦除）；内置有界 LRU 防内存耗尽限流器与 `Cross-Origin-Opener-Policy: same-origin` 隔离头，审计日志全程脱敏留痕并记录所有 MFA 验证失败事件。
 
 ## 界面预览
 
@@ -52,7 +52,7 @@ unset ADMIN_PASSWORD
 ```
 
 默认镜像地址：
-- GHCR：`ghcr.io/99103248/office365-manager:latest`（同时提供 `:2.9.0`、`:2.9` 标签，支持通过 `O365_IMAGE` 固定版本或 `@sha256` 摘要）
+- GHCR：`ghcr.io/99103248/office365-manager:latest`（同时提供 `:2.10.0`、`:2.10` 标签，支持通过 `O365_IMAGE` 固定版本或 `@sha256` 摘要）
 
 默认仅绑定 `127.0.0.1:5000`。通过 HTTPS 反向代理对外服务时，在 Compose 的环境配置中启用 `COOKIE_SECURE=true`，并按实际代理地址设置 `FORWARDED_ALLOW_IPS`：
 

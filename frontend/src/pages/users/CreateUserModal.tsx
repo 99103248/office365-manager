@@ -4,6 +4,7 @@ import { api, uncertainWrite } from '../../api/client'
 import type { DomainInfo, RoleSummary, SkuInfo } from '../../api/types'
 import { CollapsibleSection } from '../../components/CollapsibleSection'
 import { PasswordGeneratorInput } from '../../components/PasswordGeneratorInput'
+import { UsageLocationSelect } from '../../components/UsageLocationSelect'
 import { useToast } from '../../components/Toast'
 import { useUnsaved } from '../../context/LeaveGuard'
 import { usePasswordPolicy } from '../../lib/passwordPolicy'
@@ -586,12 +587,10 @@ export function CreateUserModal({
                 <Input value={form.given_name} onChange={(e) => setForm({ ...form, given_name: e.target.value })} />
               </Field>
               <Field label="地区代码">
-                <Input
-                  maxLength={2}
-                  placeholder="自动"
-                  className="uppercase font-mono"
+                <UsageLocationSelect
                   value={form.usage_location}
-                  onChange={(e) => setForm({ ...form, usage_location: e.target.value.toUpperCase() })}
+                  onChange={(val) => setForm({ ...form, usage_location: val })}
+                  emptyLabel="自动（组织地区）"
                 />
               </Field>
             </div>

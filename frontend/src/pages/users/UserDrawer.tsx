@@ -5,6 +5,7 @@ import { useOrg } from '../../context/OrgContext'
 import { api, uncertainWrite } from '../../api/client'
 import type { RoleSummary, SkuInfo, UserDetail, UserRow } from '../../api/types'
 import { CollapsibleSection } from '../../components/CollapsibleSection'
+import { UsageLocationSelect } from '../../components/UsageLocationSelect'
 import { useToast } from '../../components/Toast'
 import { markUsersDeleted, markUsersPatched } from '../../lib/optimistic'
 import { Badge, Button, Checkbox, ConfirmDialog, CopyButton, DetailSkeleton, Drawer, Field, InlineProgress, Input, Tabs, UserAvatar, Notice } from '../../ui'
@@ -533,10 +534,11 @@ export function UserDrawer({
         }
         headerExtra={
           detail && !loading && !isDirty && !conflict && (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid grid-cols-3 sm:flex sm:flex-wrap sm:items-center gap-1.5 sm:gap-2">
               <Button
                 size="sm"
                 variant="secondary"
+                className="px-2 sm:px-3"
                 icon={<KeyRound className="w-3.5 h-3.5" />}
                 onClick={() => onResetPassword(detail)}
               >
@@ -546,6 +548,7 @@ export function UserDrawer({
                 <Button
                   size="sm"
                   variant="secondary"
+                  className="px-2 sm:px-3"
                   disabled={saving}
                   icon={<UserX className="w-3.5 h-3.5" />}
                   onClick={() => {
@@ -560,6 +563,7 @@ export function UserDrawer({
                 <Button
                   size="sm"
                   variant="secondary"
+                  className="px-2 sm:px-3"
                   loading={saving}
                   icon={<UserCheck className="w-3.5 h-3.5" />}
                   onClick={() => setEnableOpen(true)}
@@ -570,6 +574,7 @@ export function UserDrawer({
               <Button
                 size="sm"
                 variant="ghost"
+                className="px-2 sm:px-3"
                 disabled={saving}
                 icon={<LogOut className="w-3.5 h-3.5" />}
                 onClick={() => setRevokeOpen(true)}
@@ -691,12 +696,11 @@ export function UserDrawer({
                     />
                   </Field>
                   <Field label="地区代码">
-                    <Input
-                      maxLength={2}
-                      placeholder="US / CN"
-                      className="uppercase font-mono"
+                    <UsageLocationSelect
                       value={profile.usage_location}
-                      onChange={(e) => setProfile({ ...profile, usage_location: e.target.value.toUpperCase() })}
+                      onChange={(val) => setProfile({ ...profile, usage_location: val })}
+                      allowEmpty={false}
+                      emptyLabel="未设置"
                     />
                   </Field>
                 </div>
@@ -822,7 +826,7 @@ export function UserDrawer({
                     aria-label="搜索许可" value={licSearch}
                     onChange={(e) => setLicSearch(e.target.value)}
                     placeholder="搜索许可证…"
-                    className="pl-8 h-8 text-xs"
+                    className="pl-8 sm:h-8 text-xs"
                   />
                 </div>
                 {(() => {
@@ -840,7 +844,7 @@ export function UserDrawer({
                     return (
                       <label
                         key={s.sku_id}
-                        className={`flex items-center justify-between px-3 py-2.5 text-sm gap-2 ${
+                        className={`flex flex-col sm:flex-row sm:items-center sm:justify-between px-3 py-2.5 text-sm gap-1.5 sm:gap-2 ${
                           disabled
                             ? 'opacity-55 cursor-not-allowed'
                             : checked
@@ -876,7 +880,7 @@ export function UserDrawer({
                             <div className="text-[12.5px] font-mono text-slate-400 truncate">{s.sku_part_number}</div>
                           </div>
                         </div>
-                        <Badge tone={s.available > 0 ? 'success' : 'neutral'} className="shrink-0">
+                        <Badge tone={s.available > 0 ? 'success' : 'neutral'} className="self-end sm:self-auto shrink-0">
                           {formatSeatSummary(s.used, s.available, s.total)}
                         </Badge>
                       </label>
@@ -962,7 +966,7 @@ export function UserDrawer({
                         value={roleSearch}
                         onChange={(e) => setRoleSearch(e.target.value)}
                         placeholder="搜索目录角色（支持中英文，如：全局管理员 / Global / 用户 / 密码）…"
-                        className="pl-8 h-8 text-xs"
+                        className="pl-8 sm:h-8 text-xs"
                       />
                     </div>
                     {allRoles.length === 0 ? (

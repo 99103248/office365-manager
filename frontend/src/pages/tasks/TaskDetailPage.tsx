@@ -431,8 +431,8 @@ export function TaskDetailPage() {
             <ArrowLeft className="w-4 h-4" />
           </IconButton>
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-xl font-semibold text-slate-900 truncate">
+            <div className="flex flex-wrap items-center justify-end gap-2 w-full sm:w-auto">
+              <h1 className="text-xl font-semibold text-slate-900 line-clamp-2 sm:truncate">
                 <span className="text-slate-400 font-mono text-base mr-1.5">#{task.id}</span>
                 {task.name}
               </h1>
@@ -452,7 +452,7 @@ export function TaskDetailPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 w-full sm:w-auto">
           {canEditTask && (
             <Button variant="secondary" size="sm" icon={<Edit3 className="w-3.5 h-3.5" />} onClick={openEditModal}>
               调整并发
@@ -672,20 +672,22 @@ export function TaskDetailPage() {
               <span className="text-sm font-semibold text-slate-800">
                 执行记录 ({itemsTotal})
               </span>
-              <Segmented
-                size="sm"
-                options={[
-                  { value: 'all', label: '全部' },
-                  { value: 'success', label: '成功' },
-                  { value: 'failed', label: '失败' },
-                  ...(task.pending_review || itemFilter === 'review' ? [{ value: 'review', label: '待核实' }] : []),
-                ]}
-                value={itemFilter}
-                onChange={(v) => {
-                  setItemFilter(v as 'all' | 'success' | 'failed' | 'review')
-                  setItemPage(1)
-                }}
-              />
+              <div className="w-full sm:w-auto overflow-x-auto no-scrollbar">
+                <Segmented
+                  size="sm"
+                  options={[
+                    { value: 'all', label: '全部' },
+                    { value: 'success', label: '成功' },
+                    { value: 'failed', label: '失败' },
+                    ...(task.pending_review || itemFilter === 'review' ? [{ value: 'review', label: '待核实' }] : []),
+                  ]}
+                  value={itemFilter}
+                  onChange={(v) => {
+                    setItemFilter(v as 'all' | 'success' | 'failed' | 'review')
+                    setItemPage(1)
+                  }}
+                />
+              </div>
             </div>
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -700,7 +702,41 @@ export function TaskDetailPage() {
               />
             </div>
           </div>
-          <div className="max-h-96 overflow-auto scrollbar-thin flex-1">
+          <div className="sm:hidden divide-y divide-slate-100 max-h-[60dvh] overflow-y-auto scrollbar-thin">
+            {task.recent_items.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-400">暂无匹配记录</div>
+            ) : (
+              task.recent_items.map((it) => (
+                <div key={it.id} className="px-3.5 py-2.5 space-y-1 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-mono text-slate-700 break-all min-w-0 flex-1">{it.target_upn}</span>
+                    <Badge
+                      className="shrink-0"
+                      tone={
+                        it.pending_review
+                          ? 'warning'
+                          : it.status === 'success'
+                            ? 'success'
+                            : it.status === 'skipped'
+                              ? 'warning'
+                              : 'danger'
+                      }
+                    >
+                      {it.pending_review
+                        ? '待核实'
+                        : it.status === 'success'
+                          ? '成功'
+                          : it.status === 'skipped'
+                            ? '已跳过'
+                            : '失败'}
+                    </Badge>
+                  </div>
+                  {it.message && <div className="text-slate-500 break-all leading-relaxed">{it.message}</div>}
+                </div>
+              ))
+            )}
+          </div>
+          <div className="hidden sm:block max-h-96 overflow-auto scrollbar-thin flex-1">
             <table className="tbl text-xs">
               <thead>
                 <tr>
