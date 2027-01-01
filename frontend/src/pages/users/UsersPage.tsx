@@ -3,7 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Building2, Plus, Upload } from 'lucide-react'
 import { api } from '../../api/client'
 import type { DeletedUser, OrgMeta, RoleSummary, UserRow } from '../../api/types'
-import { OrgFormModal, OrgImportModal } from '../../components/OrgModals'
+import { OrgDeviceAuthModal, OrgFormModal, OrgImportModal } from '../../components/OrgModals'
 import { useToast } from '../../components/Toast'
 import { useOrg } from '../../context/OrgContext'
 import { markUserCreated, useOrgOptimistic } from '../../lib/optimistic'
@@ -30,6 +30,7 @@ function TenantUsers() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [orgFormOpen, setOrgFormOpen] = useState(false)
   const [orgImportOpen, setOrgImportOpen] = useState(false)
+  const [roleWriteAuthOpen, setRoleWriteAuthOpen] = useState(false)
 
   const activeTab: 'active' | 'deleted' = searchParams.get('tab') === 'deleted' ? 'deleted' : 'active'
   const setTab = (next: 'active' | 'deleted') => {
@@ -41,6 +42,7 @@ function TenantUsers() {
   const [createOpen, setCreateOpen] = useState(false)
   const [drawerUserId, setDrawerUserId] = useState<string | null>(null)
   const [drawerSeed, setDrawerSeed] = useState<UserRow | null>(null)
+  const [drawerInitialTab, setDrawerInitialTab] = useState<'overview' | 'licenses' | 'roles'>('overview')
   const [drawerRefreshNonce, setDrawerRefreshNonce] = useState(0)
   const [resetTarget, setResetTarget] = useState<{
     id: string
@@ -61,6 +63,7 @@ function TenantUsers() {
     const deepOrg = searchParams.get('org')
     if (!deepUser || !activeOrgId) return
     if (deepOrg && deepOrg !== activeOrgId) return
+    setDrawerInitialTab('overview')
     setDrawerSeed(null)
     setDrawerUserId(deepUser)
     setSearchParams({}, { replace: true })
@@ -85,10 +88,10 @@ function TenantUsers() {
     else showToast('暂时无法创建用户，请检查组织的已验证域名。', 'warning')
   }, [searchParams, activeOrgId, setSearchParams, metaLoading, defaultDomain, showToast])
 
-  const ensureAllRoles = useCallback(async () => {
-    if (!activeOrgId || allRoles.length > 0) return
+  const ensureAllRoles = useCallback(async (force = false) => {
+    if (!activeOrgId || (!force && allRoles.length > 0)) return
     try {
-      const roles = await api.getOrgRoles(activeOrgId, false, false)
+      const roles = await api.getOrgRoles(activeOrgId, false, force)
       setAllRoles(roles)
     } catch {
       showToast('角色列表读取失败', 'warning')
@@ -181,7 +184,7 @@ function TenantUsers() {
           orgName={activeOrg?.name || ''}
           activatedRoles={meta?.roles || []}
           allRoles={allRoles}
-          ensureAllRoles={ensureAllRoles}
+          ensureAllRoles={() => { void ensureAllRoles() }}
           skus={meta?.skus || []}
           verifiedDomains={verifiedDomains}
           hasDefaultDomain={Boolean(defaultDomain)}
@@ -190,8 +193,15 @@ function TenantUsers() {
             void refetchMeta(true)
           }}
           onOpenUser={(u) => {
+            setDrawerInitialTab('overview')
             setDrawerSeed(u)
             setDrawerUserId(u.id)
+          }}
+          onManageRoles={(u) => {
+            setDrawerInitialTab('roles')
+            setDrawerSeed(u)
+            setDrawerUserId(u.id)
+            void ensureAllRoles()
           }}
           onResetPassword={(u) => setResetTarget(u)}
           onOpenCreate={() => setCreateOpen(true)}
@@ -209,7 +219,8 @@ function TenantUsers() {
         skus={meta?.skus || []}
         allRoles={allRoles}
         canManageRoles={meta?.can_manage_roles !== false}
-        ensureAllRoles={ensureAllRoles}
+        ensureAllRoles={() => { void ensureAllRoles() }}
+        onRequestEnableRoleManagement={() => setRoleWriteAuthOpen(true)}
         onClose={() => setCreateOpen(false)}
         onCreated={(created) => {
           if (created?.id) {
@@ -236,7 +247,7 @@ function TenantUsers() {
             })
           }
           invalidate(`users:${activeOrgId}:`, false, !!created?.id)
-          if (created?.sku_ids.length || created?.licensePending) invalidate(`meta:${activeOrgId}`)
+          if (created?.sku_ids.length || created?.licensePending || created?.roles.length) invalidate(`meta:${activeOrgId}`)
           invalidate(`summary:${activeOrgId}`)
           invalidate('overview:', false, true)
           invalidate('dashboard:', false, true)
@@ -244,18 +255,21 @@ function TenantUsers() {
       />}
 
       {drawerUserId && <UserDrawer
-        key={drawerUserId}
+        key={`${drawerUserId}:${drawerInitialTab}`}
         open={Boolean(drawerUserId)}
         orgId={activeOrgId}
         userId={drawerUserId}
         initialUser={drawerSeed}
+        initialTab={drawerInitialTab}
         skus={meta?.skus || []}
         allRoles={allRoles}
         canManageRoles={meta?.can_manage_roles !== false}
-        ensureAllRoles={ensureAllRoles}
+        ensureAllRoles={() => { void ensureAllRoles() }}
+        onRequestEnableRoleManagement={() => setRoleWriteAuthOpen(true)}
         onClose={() => {
           setDrawerUserId(null)
           setDrawerSeed(null)
+          setDrawerInitialTab('overview')
         }}
         onChanged={(kind) => {
           invalidate(`users:${activeOrgId}:`, false, kind !== 'roles')
@@ -281,6 +295,19 @@ function TenantUsers() {
           }
         }}
       />}
+
+      <OrgDeviceAuthModal
+        open={roleWriteAuthOpen}
+        initialOrg={activeOrg || null}
+        queueOrgs={activeOrg ? [activeOrg] : undefined}
+        defaultIncludeRoleWrite
+        onAuthorized={() => {
+          invalidate(`meta:${activeOrgId}`)
+          void refetchMeta(true)
+          void ensureAllRoles(true)
+        }}
+        onClose={() => setRoleWriteAuthOpen(false)}
+      />
     </div>
   )
 }

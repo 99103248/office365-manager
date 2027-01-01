@@ -115,6 +115,10 @@ class IssueAppCredentialRequest(BaseModel):
     totp_code: Optional[str] = Field(default=None, max_length=16)
 
 
+class DeviceCodeStartRequest(BaseModel):
+    include_role_write: bool = False
+
+
 class DeviceCodePollRequest(BaseModel):
     session_id: str = Field(..., min_length=8, max_length=128)
 
@@ -896,13 +900,19 @@ async def start_org_credential_device_auth(
     org_id: str,
     request: Request,
     response: Response,
+    payload: Optional[DeviceCodeStartRequest] = None,
     admin: str = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     ip = get_client_ip(request)
+    want_role_write = bool(payload.include_role_write) if payload is not None else False
     try:
-        res = await start_org_device_code_auth(org_id=org_id, admin=admin)
+        res = await start_org_device_code_auth(
+            org_id=org_id,
+            admin=admin,
+            include_role_write=want_role_write,
+        )
     except ValueError as exc:
         code = 404 if "未找到指定组织" in str(exc) else 400
         raise HTTPException(status_code=code, detail=str(exc))
@@ -915,7 +925,10 @@ async def start_org_credential_device_auth(
         actor=admin,
         org_id=org_id,
         org_name=res.get("org_name") or org_id,
-        detail=f"cloud_env={res.get('cloud_env')}, user_code={res.get('user_code')}",
+        detail=(
+            f"cloud_env={res.get('cloud_env')}, user_code={res.get('user_code')}, "
+            f"include_role_write={want_role_write}"
+        ),
         ip_address=ip,
         db=db,
     )
@@ -966,6 +979,7 @@ async def poll_org_credential_device_auth(
             f"new_perms={','.join(granted) if granted else 'none'}",
             f"owner_bound={res.get('owner_bound')}",
             f"user_admin={res.get('user_admin_assigned')}",
+            f"can_manage_roles={res.get('can_manage_roles')}",
         ]
         if res.get("user_admin_warning"):
             detail_parts.append("ua_warning=true")

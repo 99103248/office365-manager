@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { KeyRound, LogOut, Search, Trash2, UserCheck, UserX } from 'lucide-react'
+import { KeyRound, LogOut, Search, ShieldCheck, Trash2, UserCheck, UserX } from 'lucide-react'
 import { useUnsaved } from '../../context/LeaveGuard'
 import { useOrg } from '../../context/OrgContext'
 import { api, uncertainWrite } from '../../api/client'
@@ -9,6 +9,13 @@ import { useToast } from '../../components/Toast'
 import { markUsersDeleted, markUsersPatched } from '../../lib/optimistic'
 import { Badge, Button, Checkbox, ConfirmDialog, CopyButton, DetailSkeleton, Drawer, Field, InlineProgress, Input, Tabs, UserAvatar, Notice } from '../../ui'
 import { formatDateTime, formatSeatSummary, isFreeOrViralSku } from '../../utils/format'
+import {
+  Tier0RoleAuthModal,
+  formatRoleBilingual,
+  getRoleZhName,
+  isTier0PrivilegedRole,
+  matchesRoleQuery,
+} from './Tier0RoleAuthModal'
 
 type TabKey = 'overview' | 'licenses' | 'roles'
 
@@ -23,10 +30,12 @@ export function UserDrawer({
   orgId,
   userId,
   initialUser,
+  initialTab = 'overview',
   skus,
   allRoles,
   canManageRoles = true,
   ensureAllRoles,
+  onRequestEnableRoleManagement,
   onClose,
   onChanged,
   onResetPassword,
@@ -36,10 +45,12 @@ export function UserDrawer({
   orgId: string
   userId: string | null
   initialUser?: UserRow | null
+  initialTab?: TabKey
   skus: SkuInfo[]
   allRoles: RoleSummary[]
   canManageRoles?: boolean
   ensureAllRoles: () => void
+  onRequestEnableRoleManagement?: () => void
   onClose: () => void
   onChanged: (kind: 'profile' | 'roles' | 'licenses' | 'delete') => void
   onResetPassword: (user: UserDetail) => void
@@ -57,7 +68,9 @@ export function UserDrawer({
   const { activeOrg } = useOrg()
   const [conflict, setConflict] = useState('')
   const [changeReview, setChangeReview] = useState(false)
-  const [tab, setTab] = useState<TabKey>('overview')
+  const [tier0AuthOpen, setTier0AuthOpen] = useState(false)
+  const [tier0AuthError, setTier0AuthError] = useState('')
+  const [tab, setTab] = useState<TabKey>(initialTab)
   const [loading, setLoading] = useState(false)
   const [detail, setDetail] = useState<UserDetail | null>(null)
   const [saving, setSaving] = useState(false)
@@ -88,12 +101,15 @@ export function UserDrawer({
   const [deleteOpen, setDeleteOpen] = useState(false)
 
   const loadDetail = useCallback(
-    async (uid: string, keepTab = false, seed?: UserRow | null) => {
+    async (uid: string, keepTab = false, seed?: UserRow | null, targetTab: TabKey = 'overview') => {
       const seq = ++seqRef.current
       if (!keepTab) {
-        setTab('overview')
+        setTab(targetTab)
+        if (targetTab === 'roles') ensureAllRolesRef.current()
         setLicSearch('')
         setRoleSearch('')
+        setTier0AuthOpen(false)
+        setTier0AuthError('')
         if (seed && seed.id === uid) {
           // 0ms instant preview from table row while full detail fetches in background
           setDetail({
@@ -150,12 +166,18 @@ export function UserDrawer({
   )
 
   useEffect(() => {
-    if (open && userId) void loadDetail(userId, false, initialUser)
+    if (open && userId) void loadDetail(userId, false, initialUser, initialTab)
     return () => {
       ++seqRef.current
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, userId, loadDetail])
+
+  useEffect(() => {
+    if (open && tab === 'roles' && canManageRoles) {
+      ensureAllRolesRef.current()
+    }
+  }, [open, tab, canManageRoles])
 
   useEffect(() => {
     if (refreshNonce && open && userId) void loadDetail(userId, true)
@@ -182,7 +204,10 @@ export function UserDrawer({
 
   useUnsaved(open && isDirty)
 
-  const roleName = (id: string) => allRoles.find(r => r.id === id)?.display_name || detail?.roles.find(r => r.id === id)?.display_name || id
+  const roleName = (id: string) => {
+    const found = allRoles.find((r) => r.id === id) || detail?.roles.find((r) => r.id === id)
+    return found ? formatRoleBilingual(found) : id
+  }
   const skuName = (id: string) => skus.find(s => s.sku_id === id)?.product_name || detail?.licenses.find(l => l.sku_id === id)?.product_name || id
   const roleChange = tab === 'roles'
   const currentIds = roleChange ? initialRoleIds : initialSkuIds
@@ -190,6 +215,25 @@ export function UserDrawer({
   const nameOf = roleChange ? roleName : skuName
   const adding = wanted.filter(id => !currentIds.includes(id)).map(nameOf)
   const removing = currentIds.filter(id => !wanted.includes(id)).map(nameOf)
+
+  const tier0ChangedLabels = useMemo(() => {
+    if (!detail) return []
+    const changedIds = [
+      ...selectedRoleIds.filter((id) => !initialRoleIds.includes(id)),
+      ...initialRoleIds.filter((id) => !selectedRoleIds.includes(id)),
+    ]
+    const labels: string[] = []
+    for (const id of changedIds) {
+      const found = allRoles.find((r) => r.id === id) || detail.roles.find((r) => r.id === id)
+      if (found && isTier0PrivilegedRole(found)) {
+        const lbl = formatRoleBilingual(found)
+        if (!labels.includes(lbl)) labels.push(lbl)
+      } else if (isTier0PrivilegedRole({ id })) {
+        if (!labels.includes(id)) labels.push(id)
+      }
+    }
+    return labels
+  }, [detail, selectedRoleIds, initialRoleIds, allRoles])
 
   const licDiff = useMemo(() => {
     const added = selectedSkuIds.filter((id) => !initialSkuIds.includes(id)).length
@@ -264,9 +308,10 @@ export function UserDrawer({
     } catch { /* Retain the server conflict when the second read is unavailable. */ }
   }
 
-  const handleSave = async () => {
+  const handleSave = async (stepUpCreds?: { admin_password: string; totp_code: string }) => {
     if (!detail || loading || saving) return
     setSaving(true)
+    if (stepUpCreds) setTier0AuthError('')
     try {
       if (tab === 'overview') {
         const stringNames = {
@@ -327,12 +372,25 @@ export function UserDrawer({
         markUsersPatched(orgId, [detail.id], { addLicenses, removeLicenseIds })
         showToast('已更新许可', 'success')
       } else {
-        await api.updateUserRoles(orgId, detail.id, selectedRoleIds, initialRoleIds)
-        showToast('已更新角色', 'success')
+        await api.updateUserRoles(orgId, detail.id, selectedRoleIds, initialRoleIds, {
+          target_upn: detail.user_principal_name,
+          ...(stepUpCreds || {}),
+        })
+        setTier0AuthOpen(false)
+        setTier0AuthError('')
+        showToast(
+          tier0ChangedLabels.length > 0 ? '已通过双重验证并完成最高特权角色更新' : '已更新目录角色',
+          'success',
+        )
       }
       onChanged(tab === 'roles' || tab === 'licenses' ? tab : 'profile')
       await loadDetail(detail.id, true)
     } catch (err: any) {
+      if (stepUpCreds && err?.status !== 409 && !uncertainWrite(err)) {
+        setTier0AuthError(err?.message || '双重安全验证未通过，请重试')
+        return
+      }
+      setTier0AuthOpen(false)
       if (err.status === 409 || uncertainWrite(err) || roleChange) await reportConflict(err)
       else showToast(err.message || '保存失败', 'error')
     } finally {
@@ -432,10 +490,13 @@ export function UserDrawer({
   }, [skus, licSearch, selectedSkuIds])
 
   const sortedRoles = useMemo(() => {
-    const q = roleSearch.trim().toLowerCase()
     return [...allRoles]
-      .filter((r) => !q || r.display_name.toLowerCase().includes(q))
-      .sort((a, b) => Number(selectedRoleIds.includes(b.id)) - Number(selectedRoleIds.includes(a.id)))
+      .filter((r) => matchesRoleQuery(r, roleSearch))
+      .sort((a, b) => {
+        const selDiff = Number(selectedRoleIds.includes(b.id)) - Number(selectedRoleIds.includes(a.id))
+        if (selDiff !== 0) return selDiff
+        return 0
+      })
   }, [allRoles, roleSearch, selectedRoleIds])
 
   const protectedDelete = Boolean(detail && (detail.roles_unknown || detail.roles.length > 0))
@@ -531,6 +592,11 @@ export function UserDrawer({
             <>
               <span className="text-xs font-medium text-amber-700">
                 有未保存的修改
+                {tab === 'roles' && tier0ChangedLabels.length > 0 && (
+                  <span className="ml-2 text-rose-600 font-semibold">
+                    （含最高特权角色，保存时需验证管理员密码+2FA）
+                  </span>
+                )}
                 {tab === 'licenses' && (licDiff.added > 0 || licDiff.removed > 0) && (
                   <span className="ml-2 font-mono">
                     {licDiff.added > 0 && <span className="text-emerald-600">+{licDiff.added}</span>}
@@ -545,12 +611,23 @@ export function UserDrawer({
                 </Button>
                 <Button
                   size="sm"
-                  variant="primary"
+                  variant={tab === 'roles' && tier0ChangedLabels.length > 0 ? 'danger' : 'primary'}
                   loading={saving}
                   disabled={loading || !!conflict || (tab === 'licenses' && detail?.licenses_unknown) || (tab === 'roles' && (!canManageRoles || detail?.roles_unknown || !allRoles.length))}
-                  onClick={() => roleChange || (tab === 'licenses' && removing.length) ? setChangeReview(true) : void handleSave()}
+                  onClick={() => {
+                    if (roleChange && tier0ChangedLabels.length > 0) {
+                      setTier0AuthError('')
+                      setTier0AuthOpen(true)
+                      return
+                    }
+                    if (roleChange || (tab === 'licenses' && removing.length)) {
+                      setChangeReview(true)
+                      return
+                    }
+                    void handleSave()
+                  }}
                 >
-                  保存
+                  {tab === 'roles' && tier0ChangedLabels.length > 0 ? '安全验证并保存' : '保存'}
                 </Button>
               </div>
             </>
@@ -831,8 +908,25 @@ export function UserDrawer({
             {tab === 'roles' && (
               <div className="space-y-3">
                 {!canManageRoles && (
-                  <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
-                    当前组织处于<strong>最小权限安全模式</strong>（未授予 <code className="font-mono">RoleManagement.ReadWrite.Directory</code>），仅展示只读角色，全局管理员与角色任免受微软云端底层保护。
+                  <div className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 space-y-2.5">
+                    <div className="leading-relaxed">
+                      当前组织处于<strong>最小权限安全模式</strong>（未授予 <code className="font-mono">RoleManagement.ReadWrite.Directory</code>），默认仅展示只读角色，从云端隔离目录角色写权。
+                    </div>
+                    {onRequestEnableRoleManagement && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-emerald-200/80">
+                        <span className="text-emerald-800">
+                          如需在面板直接为用户设置角色（含<strong>全局管理员</strong>，受密码+2FA双重验证保护）：
+                        </span>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          icon={<ShieldCheck className="w-3.5 h-3.5" />}
+                          onClick={onRequestEnableRoleManagement}
+                        >
+                          在线设备码开启角色管理权限
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 )}
                 {detail.roles_unknown && (
@@ -848,48 +942,85 @@ export function UserDrawer({
                   ) : (
                     <div className="border border-slate-200 rounded-xl p-3 flex flex-wrap gap-1.5 bg-slate-50/40">
                       {detail.roles.map((r) => (
-                        <Badge key={r.id} tone="primary">
-                          {r.display_name}
+                        <Badge key={r.id} tone={isTier0PrivilegedRole(r) ? 'danger' : 'primary'}>
+                          {formatRoleBilingual(r)}
                         </Badge>
                       ))}
                     </div>
                   )
                 ) : (
                   <>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        勾选或取消下方 Entra ID 内置目录角色后点击右下角「保存」生效；涉及<strong>全局管理员</strong>等最高特权角色时强制校验<strong>网站管理员密码 + 2FA 二次验证码</strong>。
+                      </span>
+                    </div>
                     <div className="relative">
                       <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                       <Input
                         aria-label="搜索目录角色"
                         value={roleSearch}
                         onChange={(e) => setRoleSearch(e.target.value)}
-                        placeholder="搜索目录角色…"
+                        placeholder="搜索目录角色（支持中英文，如：全局管理员 / Global / 用户 / 密码）…"
                         className="pl-8 h-8 text-xs"
                       />
                     </div>
-                    <div className="border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-1 p-2 max-h-[58vh] overflow-y-auto scrollbar-thin">
-                      {sortedRoles.map((r) => {
-                        const checked = selectedRoleIds.includes(r.id)
-                        return (
-                          <label
-                            key={r.id}
-                            className={`flex items-center gap-2 px-2.5 py-2 text-xs rounded-lg cursor-pointer transition-colors ${
-                              checked ? 'bg-blue-50 text-blue-800 font-medium' : 'hover:bg-slate-50 text-slate-700'
-                            }`}
-                          >
-                            <Checkbox
-                              checked={checked}
-                              disabled={detail.roles_unknown || !canManageRoles}
-                              onChange={(e) =>
-                                setSelectedRoleIds((prev) =>
-                                  e.target.checked ? [...prev, r.id] : prev.filter((id) => id !== r.id),
-                                )
-                              }
-                            />
-                            <span className="truncate">{r.display_name}</span>
-                          </label>
-                        )
-                      })}
-                    </div>
+                    {allRoles.length === 0 ? (
+                      <div className="border border-dashed border-slate-200 rounded-xl py-8 text-center text-xs text-slate-400">
+                        正在读取目录角色定义…
+                      </div>
+                    ) : (
+                      <div className="border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-1.5 p-2 max-h-[58vh] overflow-y-auto scrollbar-thin">
+                        {sortedRoles.map((r) => {
+                          const checked = selectedRoleIds.includes(r.id)
+                          const isTier0 = isTier0PrivilegedRole(r)
+                          const zh = getRoleZhName(r)
+                          return (
+                            <label
+                              key={r.id}
+                              title={r.description || r.display_name}
+                              className={`flex items-start justify-between gap-2 px-2.5 py-2 text-xs rounded-lg border cursor-pointer transition-colors ${
+                                checked
+                                  ? isTier0
+                                    ? 'border-rose-300 bg-rose-50/75 text-rose-950'
+                                    : 'border-blue-200 bg-blue-50/80 text-blue-900'
+                                  : isTier0
+                                    ? 'border-rose-100 bg-rose-50/25 hover:bg-rose-50/50 text-slate-800'
+                                    : 'border-transparent hover:bg-slate-50 text-slate-700'
+                              }`}
+                            >
+                              <div className="flex items-start gap-2 min-w-0">
+                                <Checkbox
+                                  className="mt-0.5"
+                                  checked={checked}
+                                  disabled={detail.roles_unknown || !canManageRoles}
+                                  onChange={(e) =>
+                                    setSelectedRoleIds((prev) =>
+                                      e.target.checked ? [...prev, r.id] : prev.filter((id) => id !== r.id),
+                                    )
+                                  }
+                                />
+                                <div className="min-w-0 leading-snug">
+                                  <div className="font-medium truncate">
+                                    {zh || r.display_name}
+                                  </div>
+                                  {zh && (
+                                    <div className="text-[11px] text-slate-500 truncate">
+                                      {r.display_name}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              {isTier0 && (
+                                <Badge tone="danger" className="shrink-0 text-[10.5px] px-1.5 py-0">
+                                  需密码+2FA
+                                </Badge>
+                              )}
+                            </label>
+                          )
+                        })}
+                      </div>
+                    )}
                   </>
                 )}
               </div>
@@ -901,9 +1032,27 @@ export function UserDrawer({
       <ConfirmDialog open={changeReview} title={roleChange ? '核对角色变更' : '核对许可变更'} danger={!!removing.length || roleChange}
         message={<div className="space-y-2 break-all">
           <strong>{activeOrg?.name} · {detail?.user_principal_name}</strong>
-          {adding.length > 0 && <div>新增 {adding.join('、')}</div>}
-          {removing.length > 0 && <div>移除 {removing.join('、')}</div>}
-        </div>} confirmText="确认保存" loading={saving} onConfirm={handleSave} onCancel={() => setChangeReview(false)} />
+          {adding.length > 0 && <div>新增：{adding.join('、')}</div>}
+          {removing.length > 0 && <div>移除：{removing.join('、')}</div>}
+        </div>} confirmText="确认保存" loading={saving} onConfirm={() => void handleSave()} onCancel={() => setChangeReview(false)} />
+
+      <Tier0RoleAuthModal
+        open={tier0AuthOpen}
+        orgName={activeOrg?.name || ''}
+        targetUpn={detail?.user_principal_name || ''}
+        addingRoles={adding}
+        removingRoles={removing}
+        tier0RoleLabels={tier0ChangedLabels}
+        loading={saving}
+        error={tier0AuthError}
+        onConfirm={(creds) => void handleSave(creds)}
+        onCancel={() => {
+          if (saving) return
+          setTier0AuthOpen(false)
+          setTier0AuthError('')
+        }}
+      />
+
       <ConfirmDialog
         open={Boolean(pendingAction)}
         title="放弃未保存的修改？"

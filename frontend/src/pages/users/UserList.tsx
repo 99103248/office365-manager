@@ -13,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   ToggleLeft,
   Trash2,
@@ -28,6 +29,7 @@ import { useToast } from '../../components/Toast'
 import { useOrg } from '../../context/OrgContext'
 import { useDebouncedValue, useMedia } from '../../lib/hooks'
 import { TaskWizard } from '../tasks/TaskWizard'
+import { getRoleZhName } from './Tier0RoleAuthModal'
 import {
   applyPatchToUserRow,
   markUsersDeleted,
@@ -62,7 +64,7 @@ import { formatDateOnly, formatSeatRemaining, isFreeOrViralSku, sortCoreSkusFirs
 
 function roleTone(name: string): 'danger' | 'warning' | 'primary' {
   if (name === 'Global Administrator') return 'danger'
-  if (name === 'Privileged Role Administrator') return 'warning'
+  if (name === 'Privileged Role Administrator' || name === 'Privileged Authentication Administrator') return 'warning'
   return 'primary'
 }
 
@@ -76,6 +78,7 @@ export function UserList({
   verifiedDomains = [],
   onMetaRefresh,
   onOpenUser,
+  onManageRoles,
   onResetPassword,
   onOpenCreate,
   onTotalChange,
@@ -90,6 +93,7 @@ export function UserList({
   verifiedDomains?: DomainInfo[]
   onMetaRefresh: () => void
   onOpenUser: (user: UserRow) => void
+  onManageRoles?: (user: UserRow) => void
   onResetPassword: (user: UserRow) => void
   onOpenCreate: () => void
   onTotalChange: (total: number) => void
@@ -638,8 +642,8 @@ export function UserList({
                           {u.roles_unknown ? (
                             <Badge tone="warning">未核实</Badge>
                           ) : u.roles.length > 0 ? (
-                            <Badge tone={roleTone(u.roles[0].display_name)} className="max-w-[110px]">
-                              <span className="truncate">{u.roles[0].display_name}</span>
+                            <Badge tone={roleTone(u.roles[0].display_name)} className="max-w-[130px]">
+                              <span className="truncate">{getRoleZhName(u.roles[0]) || u.roles[0].display_name}</span>
                             </Badge>
                           ) : null}
                           {u.roles.length > 1 && <span className="text-[12.5px] text-slate-400">+{u.roles.length - 1}</span>}
@@ -669,6 +673,7 @@ export function UserList({
                           }
                           items={[
                             { label: '管理', icon: <Users className="w-4 h-4" />, onClick: () => onOpenUser(u) },
+                            { label: '设置角色', icon: <ShieldCheck className="w-4 h-4" />, onClick: () => (onManageRoles || onOpenUser)(u) },
                             { label: '重置密码', icon: <KeyRound className="w-4 h-4" />, onClick: () => onResetPassword(u) },
                             u.password_never_expires
                               ? {
@@ -825,7 +830,14 @@ export function UserList({
                         <td className="whitespace-nowrap">
                           <div
                             className="flex flex-wrap gap-1 max-w-[220px]"
-                            title={u.roles.map((r) => r.display_name).join('、') || undefined}
+                            title={
+                              u.roles
+                                .map((r) => {
+                                  const zh = getRoleZhName(r)
+                                  return zh ? `${zh} (${r.display_name})` : r.display_name
+                                })
+                                .join('、') || undefined
+                            }
                           >
                             {u.roles_unknown ? (
                               <Badge tone="warning">未核实</Badge>
@@ -835,7 +847,9 @@ export function UserList({
                               <>
                                 {u.roles.slice(0, 2).map((r) => (
                                   <Badge key={r.id} tone={roleTone(r.display_name)}>
-                                    <span className="truncate max-w-[140px]">{r.display_name}</span>
+                                    <span className="truncate max-w-[140px]">
+                                      {getRoleZhName(r) || r.display_name}
+                                    </span>
                                   </Badge>
                                 ))}
                                 {extraRoles > 0 && <Badge tone="neutral">+{extraRoles}</Badge>}
@@ -868,6 +882,14 @@ export function UserList({
                         <td className="w-[1%] text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                           <div className="inline-flex items-center justify-end gap-0.5">
                             <IconButton
+                              label="设置角色"
+                              size="sm"
+                              className="hidden lg:inline-flex"
+                              onClick={() => (onManageRoles || onOpenUser)(u)}
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                            </IconButton>
+                            <IconButton
                               label="重置密码"
                               size="sm"
                               className="hidden lg:inline-flex"
@@ -883,6 +905,7 @@ export function UserList({
                               }
                               items={[
                                 { label: '管理', icon: <Users className="w-4 h-4" />, onClick: () => onOpenUser(u) },
+                                { label: '设置角色', icon: <ShieldCheck className="w-4 h-4" />, onClick: () => (onManageRoles || onOpenUser)(u) },
                                 { label: '重置密码', icon: <KeyRound className="w-4 h-4" />, onClick: () => onResetPassword(u) },
                                 u.password_never_expires
                                   ? {

@@ -231,6 +231,7 @@ export interface OrgDeviceCodeAuthStartResult {
   expires_in: number
   interval: number
   message: string
+  include_role_write?: boolean
   target_permissions: string[]
   target_directory_role: string
 }
@@ -246,6 +247,8 @@ export type OrgDeviceCodeAuthPollResult =
       org_id: string
       org_name: string
       admin_upn?: string | null
+      include_role_write?: boolean
+      can_manage_roles?: boolean
       newly_granted_permissions: string[]
       already_granted_permissions: string[]
       owner_bound: boolean
@@ -348,7 +351,10 @@ export interface SkuInfo {
 export interface RoleSummary {
   id: string
   display_name: string
+  zh_name?: string
+  template_id?: string
   role_template_id?: string
+  is_privileged?: boolean
   member_count?: number
   description?: string
 }

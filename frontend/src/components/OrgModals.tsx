@@ -2181,12 +2181,14 @@ export function OrgDeviceAuthModal({
   open,
   initialOrg,
   queueOrgs,
+  defaultIncludeRoleWrite = false,
   onAuthorized,
   onClose,
 }: {
   open: boolean
   initialOrg: Organization | null
   queueOrgs?: Organization[]
+  defaultIncludeRoleWrite?: boolean
   onAuthorized?: (res: CompletedDeviceCodeAuth) => void
   onClose: () => void
 }) {
@@ -2200,6 +2202,7 @@ export function OrgDeviceAuthModal({
   }, [queueOrgs, orgs, initialOrg?.id])
 
   const [activeOrgId, setActiveOrgId] = useState('')
+  const [includeRoleWrite, setIncludeRoleWrite] = useState(Boolean(defaultIncludeRoleWrite))
   const [session, setSession] = useState<OrgDeviceCodeAuthStartResult | null>(null)
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState<string | null>(null)
@@ -2221,13 +2224,15 @@ export function OrgDeviceAuthModal({
     [orgQueue, activeOrg?.id, completedByOrg],
   )
 
-  const startDeviceSession = async (targetOrgId: string) => {
+  const startDeviceSession = async (targetOrgId: string, wantRoleWrite = includeRoleWrite) => {
     setStarting(true)
     setStartError(null)
     setPollError(null)
     setSession(null)
     try {
-      const res = await api.startOrgDeviceCodeAuth(targetOrgId)
+      const res = await api.startOrgDeviceCodeAuth(targetOrgId, {
+        include_role_write: wantRoleWrite,
+      })
       setSession(res)
       setSecondsLeft(res.expires_in)
     } catch (err: any) {
@@ -2248,14 +2253,17 @@ export function OrgDeviceAuthModal({
     }
     if (!wasOpenRef.current) {
       wasOpenRef.current = true
+      const initRoleWrite = Boolean(defaultIncludeRoleWrite)
+      setIncludeRoleWrite(initRoleWrite)
       setCompletedByOrg({})
       const targetId = initialOrg?.id || orgQueue[0]?.id || ''
       setActiveOrgId(targetId)
       if (targetId) {
-        void startDeviceSession(targetId)
+        void startDeviceSession(targetId, initRoleWrite)
       }
     }
-  }, [open, initialOrg?.id, orgQueue])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialOrg?.id, orgQueue, defaultIncludeRoleWrite])
 
   const selectQueueOrg = (targetOrg: Organization) => {
     setActiveOrgId(targetOrg.id)
@@ -2263,7 +2271,7 @@ export function OrgDeviceAuthModal({
     setPollError(null)
     setSession(null)
     if (!completedByOrg[targetOrg.id]) {
-      void startDeviceSession(targetOrg.id)
+      void startDeviceSession(targetOrg.id, includeRoleWrite)
     }
   }
 
@@ -2303,12 +2311,18 @@ export function OrgDeviceAuthModal({
         if (res.organization) {
           mergeOrgStatus(res.organization)
         }
+        invalidate(`meta:${res.org_id}`)
         invalidate(`summary:${res.org_id}`)
         invalidate('overview:', true)
         invalidate('dashboard:')
         void refreshOrgs()
         onAuthorizedRef.current?.(res)
-        showToast(`✅ ${res.org_name} 全部最小权限与 OwnedBy 自管已授权就绪`, 'success')
+        showToast(
+          res.can_manage_roles
+            ? `✅ ${res.org_name} 云端权限、OwnedBy 自管与目录角色任免权限已就绪`
+            : `✅ ${res.org_name} 全部最小权限与 OwnedBy 自管已授权就绪`,
+          'success',
+        )
       } catch (err: any) {
         if (cancelled || err?.name === 'AbortError') return
         if (err?.status === 0) {
@@ -2345,7 +2359,7 @@ export function OrgDeviceAuthModal({
     <Modal
       open={open}
       title="一站式云端权限与 OwnedBy 自管在线授权"
-      subtitle="无需本地打开 PowerShell 或 Azure CLI，通过微软官方设备码流一次性补齐 6 项基础权限、OwnedBy 自身 Owner 绑定与 User Administrator 目录角色（零管理员令牌落盘）。"
+      subtitle="无需本地打开 PowerShell 或 Azure CLI，通过微软官方设备码流一次性补齐 6 项基础权限、OwnedBy 自身 Owner 绑定、User Administrator 及可选的目录角色任免权限（零管理员令牌落盘）。"
       size="lg"
       onClose={onClose}
       footer={
@@ -2423,7 +2437,7 @@ export function OrgDeviceAuthModal({
         )}
 
         {activeOrg && (
-          <div className="rounded-xl border border-slate-200 bg-surface p-3.5 text-xs space-y-2">
+          <div className="rounded-xl border border-slate-200 bg-surface p-3.5 text-xs space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-sm font-semibold text-slate-900">{activeOrg.name}</span>
@@ -2444,8 +2458,36 @@ export function OrgDeviceAuthModal({
               <span className="font-medium text-slate-800"> ② Application.ReadWrite.OwnedBy + 企业应用自身 Owner 绑定</span>
               （支持在线签发 2099 长效密钥与证书）、
               <span className="font-medium text-slate-800"> ③ User Administrator 目录角色</span>
-              （支持面板重置用户密码，严格隔离全局管理员高权）。
+              {includeRoleWrite && (
+                <>
+                  、<span className="font-semibold text-amber-800"> ④ RoleManagement.ReadWrite.Directory 目录角色写权</span>
+                </>
+              )}
+              。
             </div>
+
+            {!activeCompleted && (
+              <label className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/60 p-3 cursor-pointer hover:border-amber-300 transition-colors">
+                <Checkbox
+                  className="mt-0.5"
+                  checked={includeRoleWrite}
+                  disabled={starting}
+                  onChange={(e) => {
+                    const next = e.target.checked
+                    setIncludeRoleWrite(next)
+                    void startDeviceSession(activeOrg.id, next)
+                  }}
+                />
+                <div className="space-y-0.5 leading-relaxed">
+                  <div className="font-semibold text-slate-900">
+                    同时授予面板内用户目录角色任免权限（<code className="font-mono">RoleManagement.ReadWrite.Directory</code>）
+                  </div>
+                  <div className="text-slate-600">
+                    勾选后可直接在面板内为用户分配或撤销目录角色（包括<strong>全局管理员 Global Administrator</strong>）；面板已内置最高特权保护，涉及全局管理员等角色变更时强制校验<strong>网站管理员密码 + 6 位 2FA 二次验证码</strong>。不勾选则维持只读最小权限隔离。
+                  </div>
+                </div>
+              </label>
+            )}
           </div>
         )}
 
@@ -2460,15 +2502,15 @@ export function OrgDeviceAuthModal({
                 size="xs"
                 variant="secondary"
                 icon={<RefreshCw className="w-3.5 h-3.5" />}
-                onClick={() => activeOrg && void startDeviceSession(activeOrg.id)}
+                onClick={() => activeOrg && void startDeviceSession(activeOrg.id, includeRoleWrite)}
               >
                 重新生成设备码核验
               </Button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
               <div className="rounded-lg border border-emerald-200 bg-surface p-2.5 space-y-0.5">
-                <div className="text-[11px] text-slate-500">Graph 应用权限 (6+1 项)</div>
+                <div className="text-[11px] text-slate-500">Graph 应用权限</div>
                 <div className="font-semibold text-emerald-800">
                   {activeCompleted.newly_granted_permissions.length > 0
                     ? `新补齐 ${activeCompleted.newly_granted_permissions.length} 项`
@@ -2482,13 +2524,19 @@ export function OrgDeviceAuthModal({
                 </div>
               </div>
               <div className="rounded-lg border border-emerald-200 bg-surface p-2.5 space-y-0.5">
-                <div className="text-[11px] text-slate-500">User Administrator 角色</div>
+                <div className="text-[11px] text-slate-500">User Administrator</div>
                 <div className="font-semibold text-emerald-800">
                   {activeCompleted.user_admin_assigned
                     ? activeCompleted.user_admin_newly_added
                       ? '已自动分配'
                       : '已分配就绪'
                     : '待人工核实'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-emerald-200 bg-surface p-2.5 space-y-0.5">
+                <div className="text-[11px] text-slate-500">面板角色任免写权</div>
+                <div className="font-semibold text-emerald-800">
+                  {activeCompleted.can_manage_roles ? '已开启 (含 2FA 保护)' : '只读隔离模式'}
                 </div>
               </div>
             </div>

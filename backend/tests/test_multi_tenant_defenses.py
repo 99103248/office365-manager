@@ -1311,7 +1311,7 @@ def test_device_code_one_stop_permission_and_owned_by_provisioning(auth_client, 
     role_defs = [
         {"id": f"role-guid-{idx}", "value": name, "allowedMemberTypes": ["Application"]}
         for idx, name in enumerate(org_service.ONE_STOP_APP_PERMISSIONS, start=1)
-    ]
+    ] + [{"id": "role-guid-rw-dir", "value": "RoleManagement.ReadWrite.Directory", "allowedMemberTypes": ["Application"]}]
     cloud = {
         "poll_count": 0,
         "wrong_tenant": False,
@@ -1470,6 +1470,268 @@ def test_device_code_one_stop_permission_and_owned_by_provisioning(auth_client, 
     # 4. Consumed session_id cannot be replayed
     replay = auth_client.post(f"/api/orgs/{org_id}/app-credentials/device-auth/poll", json={"session_id": sid2})
     assert replay.status_code == 404
+
+    # 5. Device-code session with include_role_write=True also grants RoleManagement.ReadWrite.Directory
+    cloud["poll_count"] = 1
+    s_rw = auth_client.post(
+        f"/api/orgs/{org_id}/app-credentials/device-auth/start",
+        json={"include_role_write": True},
+    )
+    assert s_rw.status_code == 200, s_rw.text
+    assert s_rw.json()["include_role_write"] is True
+    assert "RoleManagement.ReadWrite.Directory" in s_rw.json()["target_permissions"]
+    p_rw = auth_client.post(
+        f"/api/orgs/{org_id}/app-credentials/device-auth/poll",
+        json={"session_id": s_rw.json()["session_id"]},
+    )
+    assert p_rw.status_code == 200, p_rw.text
+    done_rw = p_rw.json()
+    assert done_rw["status"] == "completed"
+    assert done_rw["can_manage_roles"] is True
+    assert "RoleManagement.ReadWrite.Directory" in done_rw["newly_granted_permissions"]
+
+
+def test_tier0_global_admin_role_step_up_2fa_and_anti_lockout(auth_client, create_sample_org, monkeypatch):
+    """Assigning or revoking Global Administrator / Tier-0 roles must enforce admin password + anti-replay 2FA
+    and prevent removing the sole remaining Global Administrator.
+    """
+    from app.core import security as sec_mod
+
+    base_ts = (int(time.time()) // 30) * 30 + 10
+    clock = {"now": float(base_ts)}
+    monkeypatch.setattr(sec_mod.time, "time", lambda: clock["now"])
+    base_step = base_ts // 30
+    admin_pw = "Test-Workspace#18"
+
+    org = create_sample_org(name="Role Guard Org")
+    org_id = org["id"]
+    ga_rid = "62e90394-69f5-4237-9190-012177145e10"
+    ua_rid = "fe930be7-5e62-47db-91af-98c3a49a38b1"
+    target_uid = "11111111-aaaa-bbbb-cccc-222222222222"
+    second_ga_uid = "99999999-aaaa-bbbb-cccc-888888888888"
+
+    fake_token = _make_fake_jwt(
+        [
+            "User.ReadWrite.All",
+            "User.DeleteRestore.All",
+            "Directory.Read.All",
+            "RoleManagement.Read.Directory",
+            "RoleManagement.ReadWrite.Directory",
+            "Organization.Read.All",
+            "Domain.Read.All",
+        ]
+    )
+
+    async def fake_get_token(creds, force_refresh=False):
+        graph_client._token_cache[graph_client._cache_key(creds)] = (fake_token, time.monotonic() + 3600)
+        return fake_token
+
+    assignments = []
+    created_users = []
+
+    async def fake_get_all_pages(creds, endpoint, params=None, **kwargs):
+        if endpoint == "/roleManagement/directory/roleDefinitions":
+            return [
+                {
+                    "id": ga_rid,
+                    "templateId": ga_rid,
+                    "displayName": "Global Administrator",
+                    "description": "Full access to all administrative features.",
+                    "isBuiltIn": True,
+                    "isEnabled": True,
+                },
+                {
+                    "id": ua_rid,
+                    "templateId": ua_rid,
+                    "displayName": "User Administrator",
+                    "description": "Manage all aspects of users and groups.",
+                    "isBuiltIn": True,
+                    "isEnabled": True,
+                },
+            ]
+        if endpoint == "/roleManagement/directory/roleAssignments":
+            flt = (params or {}).get("$filter") or ""
+            if f"principalId eq '{target_uid}'" in flt:
+                return [dict(a) for a in assignments if a["principalId"] == target_uid]
+            if f"roleDefinitionId eq '{ga_rid}'" in flt:
+                return [dict(a) for a in assignments if a["roleDefinitionId"] == ga_rid]
+            return [dict(a) for a in assignments]
+        if endpoint == "/domains":
+            return [{"id": "contoso.com", "isVerified": True, "isDefault": True, "isInitial": True}]
+        return []
+
+    async def fake_request(creds, method, endpoint, params=None, json_body=None, **kwargs):
+        if endpoint == "/roleManagement/directory/roleAssignments" and method == "POST":
+            new_item = {
+                "id": f"ra-{len(assignments) + 1}",
+                "principalId": json_body["principalId"],
+                "roleDefinitionId": json_body["roleDefinitionId"],
+                "directoryScopeId": json_body.get("directoryScopeId", "/"),
+            }
+            assignments.append(new_item)
+            return new_item
+        if endpoint.startswith("/roleManagement/directory/roleAssignments/") and method == "DELETE":
+            aid = endpoint.rsplit("/", 1)[-1]
+            assignments[:] = [a for a in assignments if a["id"] != aid]
+            return {}
+        if endpoint == "/organization":
+            return {"value": [{"countryLetterCode": "US"}]}
+        if endpoint == "/users" and method == "POST":
+            uid = f"new-u-{len(created_users) + 1}"
+            created_users.append(json_body["userPrincipalName"])
+            return {"id": uid, "userPrincipalName": json_body["userPrincipalName"]}
+        return {"value": []}
+
+    monkeypatch.setattr(graph_client, "get_access_token", fake_get_token)
+    monkeypatch.setattr(graph_client, "get_all_pages", fake_get_all_pages)
+    monkeypatch.setattr(graph_client, "request", fake_request)
+
+    # 1. Roles list returns Chinese names and is_privileged metadata, sorted with Global Administrator first
+    roles_res = auth_client.get(f"/api/orgs/{org_id}/roles")
+    assert roles_res.status_code == 200
+    roles_list = roles_res.json()
+    assert roles_list[0]["id"] == ga_rid
+    assert roles_list[0]["zh_name"] == "全局管理员"
+    assert roles_list[0]["is_privileged"] is True
+    assert roles_list[1]["zh_name"] == "用户管理员"
+    assert roles_list[1]["is_privileged"] is False
+
+    # 2. Standard non-Tier-0 role assignment (User Administrator) succeeds without 2FA
+    std_put = auth_client.put(
+        f"/api/orgs/{org_id}/users/{target_uid}/roles",
+        json={"role_definition_ids": [ua_rid], "original_role_ids": []},
+    )
+    assert std_put.status_code == 200, std_put.text
+    assert std_put.json()["added"] == [ua_rid]
+    assert std_put.json()["tier0_verified"] is False
+
+    # 3. Assigning Global Administrator when admin has NOT enabled 2FA -> blocked with HTTP 403
+    no_2fa = auth_client.put(
+        f"/api/orgs/{org_id}/users/{target_uid}/roles",
+        json={
+            "role_definition_ids": [ua_rid, ga_rid],
+            "original_role_ids": [ua_rid],
+            "admin_password": admin_pw,
+            "totp_code": "123456",
+        },
+    )
+    assert no_2fa.status_code == 403
+    assert "开启两步验证" in no_2fa.json()["detail"]
+
+    # 4. Enable 2FA on the panel admin account (using base_step - 1)
+    setup_res = auth_client.post("/api/auth/totp/setup", json={"password": admin_pw})
+    assert setup_res.status_code == 200
+    totp_secret = setup_res.json()["secret"]
+    enable_res = auth_client.post(
+        "/api/auth/totp/enable",
+        json={
+            "password": admin_pw,
+            "secret": totp_secret,
+            "code": sec_mod._compute_totp(totp_secret, base_step - 1),
+        },
+    )
+    assert enable_res.status_code == 200
+
+    # 5. Wrong admin password or wrong TOTP code -> blocked with HTTP 400 and no Graph write
+    bad_pw = auth_client.put(
+        f"/api/orgs/{org_id}/users/{target_uid}/roles",
+        json={
+            "role_definition_ids": [ua_rid, ga_rid],
+            "original_role_ids": [ua_rid],
+            "admin_password": "WrongPassword!99",
+            "totp_code": sec_mod._compute_totp(totp_secret, base_step),
+        },
+    )
+    assert bad_pw.status_code == 400
+    assert "管理员密码不正确" in bad_pw.json()["detail"]
+
+    bad_totp = auth_client.put(
+        f"/api/orgs/{org_id}/users/{target_uid}/roles",
+        json={
+            "role_definition_ids": [ua_rid, ga_rid],
+            "original_role_ids": [ua_rid],
+            "admin_password": admin_pw,
+            "totp_code": "000000",
+        },
+    )
+    assert bad_totp.status_code == 400
+    assert "二次验证码" in bad_totp.json()["detail"]
+
+    # 6. Valid admin password + valid TOTP (base_step) -> Global Administrator granted!
+    valid_totp_1 = sec_mod._compute_totp(totp_secret, base_step)
+    ok_ga = auth_client.put(
+        f"/api/orgs/{org_id}/users/{target_uid}/roles",
+        json={
+            "role_definition_ids": [ua_rid, ga_rid],
+            "original_role_ids": [ua_rid],
+            "target_upn": "alice@contoso.com",
+            "admin_password": admin_pw,
+            "totp_code": valid_totp_1,
+        },
+    )
+    assert ok_ga.status_code == 200, ok_ga.text
+    assert ok_ga.json()["added"] == [ga_rid]
+    assert ok_ga.json()["tier0_verified"] is True
+
+    # 7. Anti-lockout guard: removing the sole active Global Administrator is rejected BEFORE consuming TOTP!
+    valid_totp_2 = sec_mod._compute_totp(totp_secret, base_step + 1)
+    sole_ga_rm = auth_client.put(
+        f"/api/orgs/{org_id}/users/{target_uid}/roles",
+        json={
+            "role_definition_ids": [ua_rid],
+            "original_role_ids": [ua_rid, ga_rid],
+            "admin_password": admin_pw,
+            "totp_code": valid_totp_2,
+        },
+    )
+    assert sole_ga_rm.status_code == 400
+    assert "唯一活跃的「全局管理员" in sole_ga_rm.json()["detail"]
+
+    # 8. Creating a new user directly with Global Administrator requires password + TOTP (and valid_totp_2 was NOT burned!)
+    crt_no_auth = auth_client.post(
+        f"/api/orgs/{org_id}/users",
+        json={
+            "display_name": "BreakGlass Admin",
+            "local_part": "bg.admin",
+            "domain": "contoso.com",
+            "role_definition_ids": [ga_rid],
+        },
+    )
+    assert crt_no_auth.status_code == 400
+    assert created_users == []  # User was NOT created on Graph when step-up failed!
+
+    crt_ok = auth_client.post(
+        f"/api/orgs/{org_id}/users",
+        json={
+            "display_name": "BreakGlass Admin",
+            "local_part": "bg.admin",
+            "domain": "contoso.com",
+            "role_definition_ids": [ga_rid],
+            "admin_password": admin_pw,
+            "totp_code": valid_totp_2,
+        },
+    )
+    assert crt_ok.status_code == 200, crt_ok.text
+    assert crt_ok.json()["role_status"] == "success"
+    assert created_users == ["bg.admin@contoso.com"]
+
+    # 9. Once a second Global Admin exists in the tenant, revoking GA from target_uid succeeds with next TOTP step
+    assignments.append(
+        {"id": "ra-second-ga", "principalId": second_ga_uid, "roleDefinitionId": ga_rid, "directoryScopeId": "/"}
+    )
+    clock["now"] = float(base_ts + 30)
+    rm_ga_ok = auth_client.put(
+        f"/api/orgs/{org_id}/users/{target_uid}/roles",
+        json={
+            "role_definition_ids": [ua_rid],
+            "original_role_ids": [ua_rid, ga_rid],
+            "admin_password": admin_pw,
+            "totp_code": sec_mod._compute_totp(totp_secret, base_step + 2),
+        },
+    )
+    assert rm_ga_ok.status_code == 200, rm_ga_ok.text
+    assert rm_ga_ok.json()["removed"] == [ga_rid]
+
 
 
 

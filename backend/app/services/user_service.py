@@ -2,7 +2,7 @@ import asyncio
 import random
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote
 
 from sqlalchemy import select
@@ -18,17 +18,73 @@ from app.services.cache import (
     user_cache,
 )
 from app.services.graph_client import GraphAPIError, GraphCredentials, extract_batch_error_message, graph_client
-from app.services.org_service import can_org_manage_roles, get_org_credentials, get_org_domains, get_subscribed
+from app.services.org_service import (
+    _decode_jwt_claims,
+    can_org_manage_roles,
+    get_org_credentials,
+    get_org_domains,
+    get_subscribed,
+)
 from app.services.sku_service import get_sku_map
 
 _ROLE_CACHE_TTL = 1800.0
 _LICENSE_RETRY_DELAYS: Tuple[float, ...] = (1.5, 2.5, 4.0, 5.0, 6.0, 7.0, 8.0)
 _LICENSE_INITIAL_DELAY_RANGE: Tuple[float, float] = (0.6, 1.1)
+GLOBAL_ADMIN_ROLE_TEMPLATE_ID = "62e90394-69f5-4237-9190-012177145e10"
+_HIGH_PRIVILEGE_ROLE_TEMPLATE_IDS: Dict[str, str] = {
+    "62e90394-69f5-4237-9190-012177145e10": "Global Administrator",
+    "e8611ab8-c189-46e8-94e1-60213ab1f814": "Privileged Role Administrator",
+    "7be44c8a-adaf-4e2a-84d6-ab2649e08a13": "Privileged Authentication Administrator",
+}
 _HIGH_PRIVILEGE_ROLE_NAMES = {
     "global administrator",
+    "company administrator",
     "privileged role administrator",
     "privileged authentication administrator",
 }
+
+BUILTIN_ROLE_ZH_LABELS: Dict[str, str] = {
+    "Global Administrator": "全局管理员",
+    "Privileged Role Administrator": "特权角色管理员",
+    "Privileged Authentication Administrator": "特权身份验证管理员",
+    "User Administrator": "用户管理员",
+    "Password Administrator": "密码管理员",
+    "Authentication Administrator": "身份验证管理员",
+    "Helpdesk Administrator": "技术支持管理员",
+    "Exchange Administrator": "Exchange 邮箱管理员",
+    "SharePoint Administrator": "SharePoint 管理员",
+    "Teams Administrator": "Teams 管理员",
+    "Teams Communications Administrator": "Teams 通信管理员",
+    "License Administrator": "许可证管理员",
+    "Billing Administrator": "账单管理员",
+    "Security Administrator": "安全管理员",
+    "Security Reader": "安全只读管理员",
+    "Security Operator": "安全操作员",
+    "Global Reader": "全局只读管理员",
+    "Directory Readers": "目录读取者",
+    "Directory Writers": "目录写入者",
+    "Application Administrator": "应用程序管理员",
+    "Cloud Application Administrator": "云应用程序管理员",
+    "Groups Administrator": "群组管理员",
+    "Conditional Access Administrator": "条件访问管理员",
+    "Intune Administrator": "Intune 设备管理员",
+    "Compliance Administrator": "合规性管理员",
+    "Power BI Administrator": "Power BI 管理员",
+    "AI Administrator": "AI 与 Copilot 管理员",
+    "Service Support Administrator": "服务支持管理员",
+}
+
+
+def is_tier0_privileged_role(role_id: str = "", display_name: str = "", template_id: str = "") -> bool:
+    rid = (role_id or "").strip().lower()
+    tid = (template_id or "").strip().lower()
+    dname = (display_name or "").strip().lower()
+    return (
+        rid in _HIGH_PRIVILEGE_ROLE_TEMPLATE_IDS
+        or tid in _HIGH_PRIVILEGE_ROLE_TEMPLATE_IDS
+        or rid in _HIGH_PRIVILEGE_ROLE_NAMES
+        or dname in _HIGH_PRIVILEGE_ROLE_NAMES
+    )
 
 
 class DirectoryConflict(ValueError):
@@ -176,24 +232,36 @@ async def list_directory_roles(org_id: str, force_refresh: bool = False) -> List
         role_defs = await graph_client.get_all_pages(
             creds,
             "/roleManagement/directory/roleDefinitions",
-            params={"$select": "id,displayName,description,isBuiltIn,isEnabled"},
+            params={"$select": "id,templateId,displayName,description,isBuiltIn,isEnabled"},
         )
-        roles = [
-            {
-                "id": r.get("id"),
-                "display_name": r.get("displayName") or "",
-                "description": r.get("description") or "",
-                "is_built_in": bool(r.get("isBuiltIn", True)),
-                "is_enabled": bool(r.get("isEnabled", True)),
-            }
-            for r in role_defs
-            if r.get("id") and r.get("isEnabled", True)
-        ]
+        roles = []
+        for r in role_defs:
+            rid = str(r.get("id") or "").strip()
+            if not rid or not r.get("isEnabled", True):
+                continue
+            dname = str(r.get("displayName") or "").strip()
+            tid = str(r.get("templateId") or rid).strip()
+            roles.append(
+                {
+                    "id": rid,
+                    "template_id": tid,
+                    "display_name": dname,
+                    "zh_name": BUILTIN_ROLE_ZH_LABELS.get(dname, ""),
+                    "description": r.get("description") or "",
+                    "is_built_in": bool(r.get("isBuiltIn", True)),
+                    "is_enabled": bool(r.get("isEnabled", True)),
+                    "is_privileged": is_tier0_privileged_role(rid, dname, tid),
+                }
+            )
         roles.sort(
             key=lambda r: (
                 0
                 if r["display_name"] == "Global Administrator"
-                else (1 if r["display_name"] == "Privileged Role Administrator" else 2),
+                else (
+                    1
+                    if r["is_privileged"]
+                    else (2 if r["display_name"] == "User Administrator" else 3)
+                ),
                 r["display_name"],
             )
         )
@@ -209,27 +277,71 @@ async def list_activated_roles(org_id: str, force_refresh: bool = False) -> List
     async def _load() -> List[Dict[str, Any]]:
         creds, _ = get_org_credentials(org_id)
         activated = await graph_client.get_all_pages(creds, "/directoryRoles")
-        roles = [
-            {
-                "id": r.get("roleTemplateId") or r.get("id"),
-                "role_template_id": r.get("roleTemplateId"),
-                "display_name": r.get("displayName") or "",
-                "description": r.get("description") or "",
-            }
-            for r in activated
-            if r.get("id")
-        ]
+        roles = []
+        for r in activated:
+            if not r.get("id"):
+                continue
+            rid = str(r.get("roleTemplateId") or r.get("id")).strip()
+            tid = str(r.get("roleTemplateId") or "").strip()
+            dname = str(r.get("displayName") or "").strip()
+            roles.append(
+                {
+                    "id": rid,
+                    "role_template_id": tid or None,
+                    "display_name": dname,
+                    "zh_name": BUILTIN_ROLE_ZH_LABELS.get(dname, ""),
+                    "description": r.get("description") or "",
+                    "is_privileged": is_tier0_privileged_role(rid, dname, tid),
+                }
+            )
         roles.sort(
             key=lambda r: (
                 0
                 if r["display_name"] == "Global Administrator"
-                else (1 if r["display_name"] == "Privileged Role Administrator" else 2),
+                else (1 if r["is_privileged"] else 2),
                 r["display_name"],
             )
         )
         return roles
 
     return await get_or_load_async(org_cache, cache_key, 300.0, _load, force_refresh=force_refresh)
+
+
+async def resolve_tier0_roles_in_list(org_id: str, role_ids: List[str]) -> List[str]:
+    """Identify any Tier-0 privileged roles (Global Admin / Privileged Role Admin / Privileged Auth Admin)
+    among the given role IDs, returning human-readable role labels.
+    """
+    cleaned = [str(r or "").strip() for r in role_ids if str(r or "").strip()]
+    if not cleaned:
+        return []
+
+    role_lookup: Dict[str, Dict[str, Any]] = {}
+    try:
+        defs = await list_directory_roles(org_id)
+        for d in defs:
+            rid = str(d.get("id") or "").strip().lower()
+            tid = str(d.get("template_id") or "").strip().lower()
+            if rid:
+                role_lookup[rid] = d
+            if tid:
+                role_lookup[tid] = d
+    except Exception:
+        role_lookup = {}
+
+    matched: List[str] = []
+    seen: Set[str] = set()
+    for raw_id in cleaned:
+        low = raw_id.lower()
+        meta = role_lookup.get(low)
+        dname = str((meta or {}).get("display_name") or _HIGH_PRIVILEGE_ROLE_TEMPLATE_IDS.get(low) or "")
+        tid = str((meta or {}).get("template_id") or "")
+        if is_tier0_privileged_role(raw_id, dname, tid):
+            zh = BUILTIN_ROLE_ZH_LABELS.get(dname, "")
+            label = f"{zh} ({dname})" if (zh and dname) else (dname or raw_id)
+            if label not in seen:
+                seen.add(label)
+                matched.append(label)
+    return matched
 
 
 async def _get_role_assignment_map(
@@ -1484,16 +1596,32 @@ async def update_user_licenses(
     return {"added": to_add, "removed": to_remove}
 
 
+async def _ensure_org_can_manage_roles(org_id: str, creds: GraphCredentials) -> bool:
+    if can_org_manage_roles(org_id, creds):
+        return True
+    try:
+        fresh_tok = await graph_client.get_access_token(creds, force_refresh=True)
+        raw_roles = _decode_jwt_claims(fresh_tok).get("roles")
+        if isinstance(raw_roles, list):
+            role_set = {str(r).strip() for r in raw_roles if str(r).strip()}
+            if "RoleManagement.ReadWrite.Directory" in role_set:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 async def update_user_roles(
     org_id: str,
     user_id: str,
     target_role_ids: List[str],
     original_role_ids: Optional[List[str]] = None,
+    on_tier0_verification: Optional[Callable[[List[str]], None]] = None,
 ) -> Dict[str, Any]:
     creds, _ = get_org_credentials(org_id)
-    if not can_org_manage_roles(org_id, creds):
+    if not await _ensure_org_can_manage_roles(org_id, creds):
         raise GraphAPIError(
-            "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
+            "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），可在角色面板点击「在线设备码开启角色管理权限」或前往微软 Entra 管理中心调整",
             status_code=403,
         )
     clean_uid = validate_graph_ref(user_id, "用户 ID")
@@ -1516,13 +1644,49 @@ async def update_user_roles(
     to_add = sorted(target_set - current_set)
     to_remove = sorted(current_set - target_set)
     _check_baseline("角色", original_role_ids, current_set, to_remove)
+
+    # Prevent accidental tenant lockout by removing the sole active Global Administrator
+    for rid in to_remove:
+        matched_ga = await resolve_tier0_roles_in_list(org_id, [rid])
+        if matched_ga and any(
+            "global administrator" in lbl.lower() or "全局管理员" in lbl for lbl in matched_ga
+        ):
+            ga_assignments = await graph_client.get_all_pages(
+                creds,
+                "/roleManagement/directory/roleAssignments",
+                params={"$filter": f"roleDefinitionId eq {odata_quote(rid, '角色 ID')}"},
+            )
+            norm_uid = clean_uid.strip().lower()
+            saw_target = any(
+                str(item.get("principalId") or "").strip().lower() == norm_uid
+                for item in ga_assignments
+                if isinstance(item, dict)
+            )
+            other_ga_principals = {
+                str(item.get("principalId") or "").strip().lower()
+                for item in ga_assignments
+                if isinstance(item, dict)
+                and str(item.get("directoryScopeId") or "/") == "/"
+                and str(item.get("principalId") or "").strip().lower() not in ("", norm_uid)
+            }
+            if saw_target and not other_ga_principals:
+                raise ValueError(
+                    "安全保护：不能移除该租户唯一活跃的「全局管理员 (Global Administrator)」，请先为其他账号授予全局管理员后再移除当前账号角色"
+                )
+
+    tier0_changed = await resolve_tier0_roles_in_list(org_id, to_add + to_remove)
+    if tier0_changed:
+        if on_tier0_verification is None:
+            raise PermissionError("分配或移除最高特权目录角色需要验证网站管理员密码与二次验证码 (2FA)")
+        on_tier0_verification(tier0_changed)
+
     try:
         errs = await assign_roles_with_retry(creds, clean_uid, to_add, attempts=3)
         if errs:
             joined = "。".join(errs)
             if "authorization_requestdenied" in joined.lower() or "insufficient privileges" in joined.lower():
                 raise GraphAPIError(
-                    "旧角色已保留。当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），请在微软 Entra 管理中心调整管理员角色",
+                    "旧角色已保留。当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），可在角色面板点击「在线设备码开启角色管理权限」或前往微软 Entra 管理中心调整",
                     status_code=403,
                 )
             raise GraphAPIError("旧角色已保留。" + joined, status_code=400)
@@ -1542,7 +1706,12 @@ async def update_user_roles(
                     status_code=exc.status_code,
                     error_code=exc.error_code,
                 ) from exc
-        return {"added": to_add, "removed": to_remove}
+        return {
+            "added": to_add,
+            "removed": to_remove,
+            "tier0_verified": bool(tier0_changed),
+            "tier0_roles": tier0_changed,
+        }
     finally:
         invalidate_org_user_cache(org_id, include_roles=True)
 

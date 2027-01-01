@@ -334,10 +334,15 @@ export const api = {
     request<OrgAppCredentialsInventory>(
       `/api/orgs/${enc(orgId)}/app-credentials${refresh ? '?refresh=true' : ''}`,
     ),
-  startOrgDeviceCodeAuth: (orgId: string) =>
+  startOrgDeviceCodeAuth: (orgId: string, opts?: { include_role_write?: boolean }) =>
     request<OrgDeviceCodeAuthStartResult>(
       `/api/orgs/${enc(orgId)}/app-credentials/device-auth/start`,
-      { method: 'POST' },
+      {
+        method: 'POST',
+        ...(opts?.include_role_write !== undefined
+          ? { body: JSON.stringify({ include_role_write: Boolean(opts.include_role_write) }) }
+          : {}),
+      },
     ),
   pollOrgDeviceCodeAuth: (orgId: string, sessionId: string, signal?: AbortSignal) =>
     request<OrgDeviceCodeAuthPollResult>(
@@ -599,11 +604,26 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ target_sku_ids, original_sku_ids }),
     }),
-  updateUserRoles: (orgId: string, userId: string, role_definition_ids: string[], original_role_ids?: string[]) =>
-    request<{ added: string[]; removed: string[] }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/roles`, {
-      method: 'PUT',
-      body: JSON.stringify({ role_definition_ids, original_role_ids }),
-    }),
+  updateUserRoles: (
+    orgId: string,
+    userId: string,
+    role_definition_ids: string[],
+    original_role_ids?: string[],
+    extra?: { admin_password?: string; totp_code?: string; target_upn?: string },
+  ) =>
+    request<{ added: string[]; removed: string[]; tier0_verified?: boolean; tier0_roles?: string[] }>(
+      `/api/orgs/${enc(orgId)}/users/${enc(userId)}/roles`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          role_definition_ids,
+          original_role_ids,
+          ...(extra?.target_upn ? { target_upn: extra.target_upn } : {}),
+          ...(extra?.admin_password ? { admin_password: extra.admin_password } : {}),
+          ...(extra?.totp_code ? { totp_code: extra.totp_code } : {}),
+        }),
+      },
+    ),
   revokeUserSessions: (orgId: string, userId: string) =>
     request<{ revoked: boolean }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/revoke-sessions`, { method: 'POST' }),
   deleteUser: (orgId: string, userId: string) =>

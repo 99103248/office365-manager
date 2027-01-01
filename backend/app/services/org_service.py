@@ -1131,6 +1131,7 @@ class _DeviceAuthSession:
     message: str
     interval: int
     expires_at: float
+    include_role_write: bool = False
     next_poll_at: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -1398,9 +1399,10 @@ async def list_org_app_credentials(org_id: str, *, force_refresh: bool = False) 
     }
 
 
-async def start_org_device_code_auth(org_id: str, admin: str) -> Dict[str, Any]:
+async def start_org_device_code_auth(org_id: str, admin: str, *, include_role_write: bool = False) -> Dict[str, Any]:
     """Initiate an official Microsoft OAuth2 Device Code session scoped to the target organization's tenant
-    to provision all missing least-privilege Graph permissions, OwnedBy + self-Owner, and User Administrator in one step.
+    to provision all missing least-privilege Graph permissions, OwnedBy + self-Owner, User Administrator,
+    and optionally RoleManagement.ReadWrite.Directory in one step.
     """
     _purge_expired_device_auth_sessions()
     creds, org_name = get_org_credentials(org_id)
@@ -1467,6 +1469,10 @@ async def start_org_device_code_auth(org_id: str, admin: str) -> Dict[str, Any]:
     session_id = secrets.token_urlsafe(24)
     user_code = str(body["user_code"]).strip()
     message = str(body.get("message") or "").strip()
+    target_permissions = list(ONE_STOP_APP_PERMISSIONS)
+    if include_role_write and "RoleManagement.ReadWrite.Directory" not in target_permissions:
+        target_permissions.append("RoleManagement.ReadWrite.Directory")
+
     _DEVICE_AUTH_SESSIONS[session_id] = _DeviceAuthSession(
         session_id=session_id,
         org_id=org_id,
@@ -1481,6 +1487,7 @@ async def start_org_device_code_auth(org_id: str, admin: str) -> Dict[str, Any]:
         message=message,
         interval=interval,
         expires_at=time.monotonic() + expires_in,
+        include_role_write=bool(include_role_write),
     )
 
     return {
@@ -1497,7 +1504,8 @@ async def start_org_device_code_auth(org_id: str, admin: str) -> Dict[str, Any]:
         "expires_in": expires_in,
         "interval": interval,
         "message": message,
-        "target_permissions": list(ONE_STOP_APP_PERMISSIONS),
+        "include_role_write": bool(include_role_write),
+        "target_permissions": target_permissions,
         "target_directory_role": "User Administrator",
     }
 
@@ -1506,6 +1514,7 @@ async def _provision_org_all_permissions_via_delegated_token(
     org_id: str,
     *,
     delegated_token: str,
+    include_role_write: bool = False,
 ) -> Dict[str, Any]:
     """Use a transient, in-memory Global Admin delegated token to one-shot grant all 6+1 least-privilege
     Graph application permissions, self-Owner binding for OwnedBy credential rotation, and User Administrator role.
@@ -1621,7 +1630,10 @@ async def _provision_org_all_permissions_via_delegated_token(
         app_obj_id = str(target_app["id"]).strip()
         safe_app_obj_id = encode_graph_ref(app_obj_id, "Application Object ID")
 
-        target_perms = [p for p in ONE_STOP_APP_PERMISSIONS if p in role_id_map]
+        requested_perms = list(ONE_STOP_APP_PERMISSIONS)
+        if include_role_write and "RoleManagement.ReadWrite.Directory" not in requested_perms:
+            requested_perms.append("RoleManagement.ReadWrite.Directory")
+        target_perms = [p for p in requested_perms if p in role_id_map]
         existing_rra = [
             dict(item) for item in (target_app.get("requiredResourceAccess") or []) if isinstance(item, dict)
         ]
@@ -1682,7 +1694,7 @@ async def _provision_org_all_permissions_via_delegated_token(
                 _raise_403_or_error("解析或创建企业应用服务主体", cr_code, cr_body, cr_raw)
         safe_sp_id = encode_graph_ref(app_sp_id, "Service Principal ID")
 
-        # 4. Grant all missing Graph Application Permissions (6 core + Application.ReadWrite.OwnedBy)
+        # 4. Grant all missing Graph Application Permissions (6 core + OwnedBy + optional RoleManagement.ReadWrite.Directory)
         ara_code, ara_body, ara_raw = await _delegated_http_request(
             "GET",
             f"{graph_base}/servicePrincipals/{safe_sp_id}/appRoleAssignments?$select=id,appRoleId,resourceId",
@@ -1818,13 +1830,17 @@ async def _provision_org_all_permissions_via_delegated_token(
     invalidate_org_cache(org_id)
 
     sts_has_owned_by = False
-    max_attempts = 4 if newly_granted_permissions else 1
+    sts_has_role_write = not include_role_write
+    max_attempts = 5 if newly_granted_permissions else 1
     for attempt in range(max_attempts):
         try:
             fresh_tok = await graph_client.get_access_token(creds, force_refresh=True)
             fresh_roles = set(_decode_jwt_claims(fresh_tok).get("roles") or [])
             if fresh_roles & _APP_CRED_WRITE_ROLES:
                 sts_has_owned_by = True
+            if "RoleManagement.ReadWrite.Directory" in fresh_roles:
+                sts_has_role_write = True
+            if sts_has_owned_by and sts_has_role_write:
                 break
         except Exception:
             pass
@@ -1847,11 +1863,30 @@ async def _provision_org_all_permissions_via_delegated_token(
         if inventory.get("write_permission_mode") in ("read_only", "missing_owner"):
             inventory["write_permission_mode"] = "owned_by"
 
+    role_write_in_dir = (
+        "RoleManagement.ReadWrite.Directory" in newly_granted_permissions
+        or "RoleManagement.ReadWrite.Directory" in already_granted_permissions
+    )
+    if include_role_write and role_write_in_dir:
+        if not sts_has_role_write:
+            graph_client.invalidate_org_token(org_id)
+            with db_session() as db:
+                org_row = db.get(Organization, org_id)
+                if org_row and org_row.privilege_mode == "least_privilege":
+                    org_row.privilege_mode = "full_admin"
+        perm_check["can_manage_roles"] = True
+        if perm_check.get("privilege_mode") == "least_privilege":
+            perm_check["privilege_mode"] = "full_admin"
+        if isinstance(perm_check.get("organization"), dict) and perm_check["organization"].get("privilege_mode") == "least_privilege":
+            perm_check["organization"]["privilege_mode"] = "full_admin"
+
     return {
         "status": "completed",
         "org_id": org_id,
         "org_name": org_name,
         "admin_upn": admin_upn or None,
+        "include_role_write": bool(include_role_write),
+        "can_manage_roles": bool(perm_check.get("can_manage_roles")),
         "newly_granted_permissions": newly_granted_permissions,
         "already_granted_permissions": already_granted_permissions,
         "owner_bound": owner_bound,
@@ -1923,6 +1958,7 @@ async def poll_org_device_code_auth(org_id: str, session_id: str, admin: str) ->
             raise ValueError(f"设备码换取授权令牌失败：{detail}")
 
         access_token = str(tok_body.get("access_token") or "")
+        include_rw = bool(sess.include_role_write)
         tok_body.clear()
         popped = _DEVICE_AUTH_SESSIONS.pop(clean_sid, None)
         if popped is not None:
@@ -1930,7 +1966,9 @@ async def poll_org_device_code_auth(org_id: str, session_id: str, admin: str) ->
 
         try:
             return await _provision_org_all_permissions_via_delegated_token(
-                org_id, delegated_token=access_token
+                org_id,
+                delegated_token=access_token,
+                include_role_write=include_rw,
             )
         finally:
             access_token = ""

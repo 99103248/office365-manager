@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Copy, Eye, EyeOff, KeyRound } from 'lucide-react'
+import { Copy, Eye, EyeOff, KeyRound, ShieldCheck } from 'lucide-react'
 import { api, uncertainWrite } from '../../api/client'
 import type { DomainInfo, RoleSummary, SkuInfo } from '../../api/types'
 import { CollapsibleSection } from '../../components/CollapsibleSection'
@@ -9,6 +9,13 @@ import { useUnsaved } from '../../context/LeaveGuard'
 import { usePasswordPolicy } from '../../lib/passwordPolicy'
 import { Badge, Button, Checkbox, CopyButton, Field, Input, Modal, Notice, Select } from '../../ui'
 import { copyToClipboard, formatSeatRemaining, generateRandomPassword, isFreeOrViralSku } from '../../utils/format'
+import {
+  Tier0RoleAuthModal,
+  formatRoleBilingual,
+  getRoleZhName,
+  isTier0PrivilegedRole,
+  matchesRoleQuery,
+} from './Tier0RoleAuthModal'
 
 function splitAsciiName(displayName: string): { given: string; surname: string } {
   const parts = displayName
@@ -34,6 +41,7 @@ export function CreateUserModal({
   allRoles,
   canManageRoles = true,
   ensureAllRoles,
+  onRequestEnableRoleManagement,
   onClose,
   onCreated,
 }: {
@@ -46,6 +54,7 @@ export function CreateUserModal({
   allRoles: RoleSummary[]
   canManageRoles?: boolean
   ensureAllRoles: () => void
+  onRequestEnableRoleManagement?: () => void
   onClose: () => void
   onCreated: (created?: {
     id: string
@@ -71,6 +80,8 @@ export function CreateUserModal({
   const policy = usePasswordPolicy(open)
   const [reveal, setReveal] = useState(false)
   const [formError, setFormError] = useState('')
+  const [tier0AuthOpen, setTier0AuthOpen] = useState(false)
+  const [tier0AuthError, setTier0AuthError] = useState('')
 
   const makeInitial = () => ({
     display_name: '',
@@ -106,15 +117,39 @@ export function CreateUserModal({
   }, [skus, skuSearch])
 
   const filteredRoles = useMemo(() => {
-    const q = roleSearch.trim().toLowerCase()
-    return allRoles.filter((r) => !q || r.display_name.toLowerCase().includes(q))
+    return allRoles.filter((r) => matchesRoleQuery(r, roleSearch))
   }, [allRoles, roleSearch])
+
+  const selectedRoleLabels = useMemo(() => {
+    if (!canManageRoles) return []
+    return form.role_definition_ids.map((id) => {
+      const found = allRoles.find((r) => r.id === id)
+      return found ? formatRoleBilingual(found) : id
+    })
+  }, [canManageRoles, form.role_definition_ids, allRoles])
+
+  const selectedTier0Labels = useMemo(() => {
+    if (!canManageRoles) return []
+    const labels: string[] = []
+    for (const id of form.role_definition_ids) {
+      const found = allRoles.find((r) => r.id === id)
+      if (found && isTier0PrivilegedRole(found)) {
+        const lbl = formatRoleBilingual(found)
+        if (!labels.includes(lbl)) labels.push(lbl)
+      } else if (isTier0PrivilegedRole({ id })) {
+        if (!labels.includes(id)) labels.push(id)
+      }
+    }
+    return labels
+  }, [canManageRoles, form.role_definition_ids, allRoles])
 
   const resetForAnother = () => {
     setResult(null)
     setReveal(false)
     setLocalTouched(false)
     setFormError('')
+    setTier0AuthOpen(false)
+    setTier0AuthError('')
     const next = {
       ...makeInitial(),
       domain: form.domain,
@@ -172,11 +207,11 @@ export function CreateUserModal({
     } finally { setCreating(false) }
   }
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const executeCreateUser = async (stepUpCreds?: { admin_password: string; totp_code: string }) => {
     if (creating || result || pending || policy.loading || !domains.some(d => d.id === form.domain)) return
     const cleanPassword = form.password.trim()
     setFormError('')
+    if (stepUpCreds) setTier0AuthError('')
     setCreating(true)
     try {
       const res = await api.createUser(orgId, {
@@ -184,9 +219,20 @@ export function CreateUserModal({
         password: cleanPassword,
         role_definition_ids: canManageRoles ? form.role_definition_ids : [],
         force_change_password: policy.required,
+        ...(stepUpCreds || {}),
       })
+      setTier0AuthOpen(false)
+      setTier0AuthError('')
       publish(res)
     } catch (err: any) {
+      if (stepUpCreds && !uncertainWrite(err) && (err?.status === 400 || err?.status === 403 || err?.status === 429)) {
+        const msg = String(err?.message || '')
+        if (msg.includes('管理员密码') || msg.includes('二次验证码') || msg.includes('两步验证') || msg.includes('2FA') || err?.status === 403 || err?.status === 429) {
+          setTier0AuthError(msg || '安全验证未通过，请核对后重试')
+          return
+        }
+      }
+      setTier0AuthOpen(false)
       if (uncertainWrite(err)) {
         setPending(true)
         onCreated()
@@ -197,7 +243,19 @@ export function CreateUserModal({
     }
   }
 
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (creating || result || pending || policy.loading || !domains.some(d => d.id === form.domain)) return
+    if (canManageRoles && selectedTier0Labels.length > 0) {
+      setTier0AuthError('')
+      setTier0AuthOpen(true)
+      return
+    }
+    await executeCreateUser()
+  }
+
   return (
+    <>
     <Modal
       open={open}
       title={pending ? '账号待核实' : result ? '账号已创建' : '新建用户'}
@@ -221,8 +279,14 @@ export function CreateUserModal({
               <Button variant="secondary" onClick={close} disabled={creating}>
                 取消
               </Button>
-              <Button variant="primary" loading={creating} disabled={policy.loading || !domains.some(d => d.id === form.domain)} type="submit" form="create-user-form">
-                创建用户
+              <Button
+                variant={selectedTier0Labels.length > 0 ? 'danger' : 'primary'}
+                loading={creating}
+                disabled={policy.loading || !domains.some(d => d.id === form.domain)}
+                type="submit"
+                form="create-user-form"
+              >
+                {selectedTier0Labels.length > 0 ? '安全验证并创建用户' : '创建用户'}
               </Button>
           </div>
         )
@@ -504,7 +568,7 @@ export function CreateUserModal({
             )}
           </div>
           <CollapsibleSection
-            title={canManageRoles ? '更多选项与角色' : '更多选项'}
+            title="更多选项与目录角色"
             onExpand={canManageRoles ? ensureAllRoles : undefined}
             summary={[
               form.usage_location ? `地区 ${form.usage_location}` : '自动地区',
@@ -553,13 +617,13 @@ export function CreateUserModal({
                   <span className="text-xs font-medium text-slate-700 shrink-0 whitespace-nowrap">
                     目录角色 {form.role_definition_ids.length > 0 && `(${form.role_definition_ids.length})`}
                   </span>
-                  {allRoles.length > 6 && (
+                  {allRoles.length > 4 && (
                     <Input
                       aria-label="搜索角色"
                       value={roleSearch}
                       onChange={(e) => setRoleSearch(e.target.value)}
-                      placeholder="搜索角色…"
-                      className="h-8 w-44 text-xs"
+                      placeholder="搜索角色（中英文）…"
+                      className="h-8 w-48 text-xs"
                     />
                   )}
                 </div>
@@ -568,37 +632,88 @@ export function CreateUserModal({
                     正在读取目录角色…
                   </div>
                 ) : (
-                  <div className="max-h-36 overflow-y-auto border border-slate-200 rounded-lg grid grid-cols-1 sm:grid-cols-2 p-1.5 gap-0.5 scrollbar-thin">
-                    {filteredRoles.map((r) => (
-                      <label
-                        key={r.id}
-                        className="flex items-center gap-2 px-2 py-1.5 text-xs rounded hover:bg-slate-50 cursor-pointer min-w-0"
-                      >
-                        <Checkbox
-                          checked={form.role_definition_ids.includes(r.id)}
-                          onChange={(e) =>
-                            setForm((prev) => ({
-                              ...prev,
-                              role_definition_ids: e.target.checked
-                                ? [...prev.role_definition_ids, r.id]
-                                : prev.role_definition_ids.filter((id) => id !== r.id),
-                            }))
-                          }
-                        />
-                        <span className="truncate">{r.display_name}</span>
-                      </label>
-                    ))}
+                  <div className="max-h-44 overflow-y-auto border border-slate-200 rounded-lg grid grid-cols-1 sm:grid-cols-2 p-1.5 gap-1 scrollbar-thin">
+                    {filteredRoles.map((r) => {
+                      const checked = form.role_definition_ids.includes(r.id)
+                      const isTier0 = isTier0PrivilegedRole(r)
+                      const zh = getRoleZhName(r)
+                      return (
+                        <label
+                          key={r.id}
+                          title={r.description || r.display_name}
+                          className={`flex items-center justify-between gap-1.5 px-2 py-1.5 text-xs rounded border cursor-pointer min-w-0 ${
+                            checked
+                              ? isTier0
+                                ? 'border-rose-300 bg-rose-50/75 text-rose-950'
+                                : 'border-blue-200 bg-blue-50/75 text-blue-900'
+                              : 'border-transparent hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <Checkbox
+                              checked={checked}
+                              onChange={(e) =>
+                                setForm((prev) => ({
+                                  ...prev,
+                                  role_definition_ids: e.target.checked
+                                    ? [...prev.role_definition_ids, r.id]
+                                    : prev.role_definition_ids.filter((id) => id !== r.id),
+                                }))
+                              }
+                            />
+                            <span className="truncate">{zh ? `${zh} · ${r.display_name}` : r.display_name}</span>
+                          </span>
+                          {isTier0 && (
+                            <Badge tone="danger" className="shrink-0 text-[10px] px-1 py-0">
+                              2FA
+                            </Badge>
+                          )}
+                        </label>
+                      )
+                    })}
                   </div>
                 )}
               </div>
             ) : (
-              <div className="text-xs text-emerald-800 bg-emerald-50/70 border border-emerald-200 rounded-lg px-3 py-2">
-                当前组织处于<strong>最小权限安全模式</strong>，新建用户默认为普通成员，如需分配管理员角色请在微软 Entra 管理中心操作。
+              <div className="text-xs text-emerald-900 bg-emerald-50/80 border border-emerald-200 rounded-xl p-3 space-y-2">
+                <div>
+                  当前组织处于<strong>最小权限安全模式</strong>，新建用户默认为普通成员。
+                </div>
+                {onRequestEnableRoleManagement && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-emerald-200/80">
+                    <span className="text-emerald-800">如需在面板直接分配管理员目录角色：</span>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      icon={<ShieldCheck className="w-3.5 h-3.5" />}
+                      onClick={onRequestEnableRoleManagement}
+                    >
+                      在线设备码开启角色管理权限
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
           </CollapsibleSection>
         </form>
       )}
     </Modal>
+
+    <Tier0RoleAuthModal
+      open={tier0AuthOpen}
+      orgName={orgName}
+      targetUpn={`${form.local_part.trim()}@${form.domain}`}
+      addingRoles={selectedRoleLabels}
+      tier0RoleLabels={selectedTier0Labels}
+      loading={creating}
+      error={tier0AuthError}
+      onConfirm={(creds) => void executeCreateUser(creds)}
+      onCancel={() => {
+        if (creating) return
+        setTier0AuthOpen(false)
+        setTier0AuthError('')
+      }}
+    />
+    </>
   )
 }

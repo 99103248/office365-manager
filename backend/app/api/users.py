@@ -7,16 +7,22 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from openpyxl import Workbook
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy import select
 
 from app.core.security import (
     check_password_complexity,
+    consume_admin_totp_step,
     encode_graph_ref,
     get_client_ip,
     get_current_admin,
+    login_rate_limiter,
     sanitize_spreadsheet_cell,
     validate_graph_ref,
+    verify_password,
 )
+from app.db.database import begin_sqlite_tx, get_session
+from app.db.models import AdminUser
 from app.services.audit_service import record_audit
 from app.services.cache import TTLCache, invalidate_org_user_cache
 from app.services.graph_gate import background_reads
@@ -25,6 +31,7 @@ from app.services.org_service import get_org_credentials
 from app.services.user_service import (
     DirectoryConflict,
     _check_high_privilege_guard,
+    _ensure_org_can_manage_roles,
     _read_by_id,
     assign_licenses_with_retry,
     batch_deleted_users_action,
@@ -40,6 +47,7 @@ from app.services.user_service import (
     permanent_delete_user,
     read_changed_users,
     removal_exclusions,
+    resolve_tier0_roles_in_list,
     restore_deleted_user,
     revoke_user_sessions,
     update_user,
@@ -48,6 +56,93 @@ from app.services.user_service import (
 )
 
 router = APIRouter(prefix="/api/orgs/{org_id}", tags=["用户与回收站"])
+
+
+def _verify_tier0_role_step_up(
+    *,
+    admin: str,
+    ip: str,
+    password: Optional[str],
+    totp_code: Optional[str],
+    org_id: str,
+    org_name: str,
+    target_label: str,
+    role_labels: List[str],
+) -> None:
+    """Enforce mandatory website-admin password + anti-replay 2FA TOTP verification before Tier-0 role mutations."""
+    rate_key = f"tier0_role:{ip}:{admin.lower()}"
+    login_rate_limiter.check(rate_key)
+    roles_str = "、".join(role_labels)
+    db = get_session()
+    try:
+        account = db.scalar(select(AdminUser).where(AdminUser.username == admin))
+        if not account:
+            raise HTTPException(status_code=401, detail="当前管理员会话无效，请重新登录")
+        if not (account.totp_enabled and account.totp_secret_enc):
+            record_audit(
+                "user",
+                "特权目录角色变更拦截（未开启2FA）",
+                status="failed",
+                actor=admin,
+                org_id=org_id,
+                org_name=org_name,
+                target=target_label,
+                detail=f"涉及最高特权角色: {roles_str}",
+                ip_address=ip,
+                db=db,
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="安全策略要求：分配或移除「全局管理员」等最高特权角色前，请先在「系统设置 → 安全设置」中为当前网站管理员开启两步验证（2FA 二次验证码）",
+            )
+
+        clean_pw = password or ""
+        if not clean_pw or not verify_password(clean_pw, account.password_hash):
+            login_rate_limiter.record_failure(rate_key)
+            record_audit(
+                "user",
+                "特权目录角色变更管理员密码校验失败",
+                status="failed",
+                actor=admin,
+                org_id=org_id,
+                org_name=org_name,
+                target=target_label,
+                detail=f"涉及最高特权角色: {roles_str}",
+                ip_address=ip,
+                db=db,
+            )
+            raise HTTPException(status_code=400, detail="网站管理员密码不正确，已拦截最高特权角色变更")
+
+        clean_totp = (totp_code or "").strip()
+        if not clean_totp:
+            raise HTTPException(status_code=400, detail="请输入当前网站管理员的 6 位二次验证码 (2FA)")
+
+        verified_hash = account.password_hash
+        begin_sqlite_tx(db, immediate=True)
+        db.refresh(account)
+        if account.password_hash != verified_hash:
+            db.rollback()
+            raise HTTPException(status_code=401, detail="管理员密码已更新，请重新登录")
+
+        if not consume_admin_totp_step(db, account, clean_totp, commit=True):
+            login_rate_limiter.record_failure(rate_key)
+            record_audit(
+                "user",
+                "特权目录角色变更二次验证码校验失败",
+                status="failed",
+                actor=admin,
+                org_id=org_id,
+                org_name=org_name,
+                target=target_label,
+                detail=f"涉及最高特权角色: {roles_str}",
+                ip_address=ip,
+                db=db,
+            )
+            raise HTTPException(status_code=400, detail="二次验证码 (2FA) 错误、已过期或已使用，请等待下一个 30 秒周期后重试")
+
+        login_rate_limiter.reset(rate_key)
+    finally:
+        db.close()
 
 
 class CreateUserRequest(BaseModel):
@@ -67,6 +162,8 @@ class CreateUserRequest(BaseModel):
     account_enabled: bool = True
     sku_ids: List[str] = []
     role_definition_ids: List[str] = []
+    admin_password: Optional[str] = Field(default=None, max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
 
 
 class UpdateUserRequest(BaseModel):
@@ -99,6 +196,10 @@ class UpdateLicensesRequest(BaseModel):
 class UpdateRolesRequest(BaseModel):
     original_role_ids: Optional[List[str]] = None
     role_definition_ids: List[str]
+    target_upn: Optional[str] = Field(default=None, max_length=256)
+    admin_password: Optional[str] = Field(default=None, max_length=256)
+    password: Optional[str] = Field(default=None, max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
 
 
 class QuickBatchUsersRequest(BaseModel):
@@ -155,6 +256,7 @@ async def add_user(
     request: Request,
     admin: str = Depends(get_current_admin),
 ) -> Dict[str, Any]:
+    ip = get_client_ip(request)
     clean_password = payload.password.strip() if payload.password else None
     if payload.password and not clean_password:
         raise HTTPException(status_code=400, detail="初始密码不能仅包含空格")
@@ -162,8 +264,28 @@ async def add_user(
         ok, msg = check_password_complexity(clean_password)
         if not ok:
             raise HTTPException(status_code=400, detail=msg or "密码不符合复杂度要求")
+    tier0_roles: List[str] = []
     try:
-        _, org_name = get_org_credentials(org_id)
+        creds, org_name = get_org_credentials(org_id)
+        clean_req_roles = [r.strip() for r in (payload.role_definition_ids or []) if r and r.strip()]
+        if clean_req_roles:
+            if not await _ensure_org_can_manage_roles(org_id, creds):
+                raise GraphAPIError(
+                    "当前组织处于最小权限安全模式（未授予 RoleManagement.ReadWrite.Directory），可在角色面板点击「在线设备码开启角色管理权限」或前往微软 Entra 管理中心调整",
+                    status_code=403,
+                )
+            tier0_roles = await resolve_tier0_roles_in_list(org_id, clean_req_roles)
+            if tier0_roles:
+                _verify_tier0_role_step_up(
+                    admin=admin,
+                    ip=ip,
+                    password=payload.admin_password,
+                    totp_code=payload.totp_code,
+                    org_id=org_id,
+                    org_name=org_name,
+                    target_label=f"{payload.local_part.strip()}@{payload.domain.strip()}",
+                    role_labels=tier0_roles,
+                )
         result = await create_user(
             org_id,
             display_name=payload.display_name,
@@ -183,21 +305,26 @@ async def add_user(
             sku_ids=payload.sku_ids,
             role_definition_ids=payload.role_definition_ids,
         )
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except GraphAPIError as exc:
         raise HTTPException(status_code=400, detail=exc.message)
 
+    detail_msg = f"账号已创建，许可={result['license_status']}，角色={result['role_status']}"
+    if tier0_roles:
+        detail_msg += f"，已通过密码+2FA授权最高特权角色: {'、'.join(tier0_roles)}"
     record_audit(
         "user",
-        "创建用户",
+        "创建用户（含最高特权角色）" if tier0_roles else "创建用户",
         actor=admin,
         org_id=org_id,
         org_name=org_name,
         target=result["user_principal_name"],
-        status="warning" if result["warnings"] else "success",
-        detail=f"账号已创建，许可={result['license_status']}，角色={result['role_status']}",
-        ip_address=get_client_ip(request),
+        status="warning" if (result["warnings"] or tier0_roles) else "success",
+        detail=detail_msg,
+        ip_address=ip,
     )
     return result
 
@@ -745,25 +872,57 @@ async def put_user_roles(
     request: Request,
     admin: str = Depends(get_current_admin),
 ) -> Dict[str, Any]:
+    ip = get_client_ip(request)
+    raw_target_upn = (payload.target_upn or "").strip()
+    audit_target = raw_target_upn[:256] if raw_target_upn else user_id
+    eff_password = payload.admin_password if payload.admin_password is not None else payload.password
     try:
         _, org_name = get_org_credentials(org_id)
-        res = await update_user_roles(org_id, user_id, payload.role_definition_ids, payload.original_role_ids)
+        res = await update_user_roles(
+            org_id,
+            user_id,
+            payload.role_definition_ids,
+            payload.original_role_ids,
+            on_tier0_verification=lambda tier0_labels: _verify_tier0_role_step_up(
+                admin=admin,
+                ip=ip,
+                password=eff_password,
+                totp_code=payload.totp_code,
+                org_id=org_id,
+                org_name=org_name,
+                target_label=audit_target,
+                role_labels=tier0_labels,
+            ),
+        )
+    except HTTPException:
+        raise
     except DirectoryConflict as exc:
         raise HTTPException(409, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except GraphAPIError as exc:
         raise HTTPException(status_code=400, detail=exc.message)
 
+    tier0_verified = bool(res.get("tier0_verified"))
+    tier0_roles = res.get("tier0_roles") or []
+    detail_parts = [f"+{len(res['added'])} / -{len(res['removed'])}"]
+    if tier0_roles:
+        detail_parts.append(f"tier0={'、'.join(tier0_roles)}")
+    if audit_target != user_id:
+        detail_parts.append(f"user_id={user_id}")
+
     record_audit(
         "user",
-        "变更用户目录角色",
+        "变更用户最高特权目录角色（已通过密码+2FA验证）" if tier0_verified else "变更用户目录角色",
+        status="warning" if tier0_verified else "success",
         actor=admin,
         org_id=org_id,
         org_name=org_name,
-        target=user_id,
-        detail=f"+{len(res['added'])} / -{len(res['removed'])}",
-        ip_address=get_client_ip(request),
+        target=audit_target,
+        detail=", ".join(detail_parts),
+        ip_address=ip,
     )
     return res
 
