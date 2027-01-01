@@ -13,6 +13,7 @@ import type {
   GeneratedCertificateBundle,
   GlobalUserSearchHit,
   IssuedAppCredentialResult,
+  IssuedTapResult,
   OrgAppCredentialsInventory,
   OrgAuthType,
   OrgDeviceCodeAuthPollResult,
@@ -42,8 +43,11 @@ import type {
   TestCredentialsResult,
   TotpSetupData,
   TurnstileSettings,
+  UserAuthMethodsResponse,
   UserDetail,
+  UserOneDriveResponse,
   UserRow,
+  UserSignInsResponse,
 } from './types'
 
 let inflightCount = 0
@@ -334,13 +338,28 @@ export const api = {
     request<OrgAppCredentialsInventory>(
       `/api/orgs/${enc(orgId)}/app-credentials${refresh ? '?refresh=true' : ''}`,
     ),
-  startOrgDeviceCodeAuth: (orgId: string, opts?: { include_role_write?: boolean }) =>
+  startOrgDeviceCodeAuth: (
+    orgId: string,
+    opts?: {
+      include_role_write?: boolean
+      include_auth_methods?: boolean
+      include_onedrive_read?: boolean
+      include_audit_read?: boolean
+    },
+  ) =>
     request<OrgDeviceCodeAuthStartResult>(
       `/api/orgs/${enc(orgId)}/app-credentials/device-auth/start`,
       {
         method: 'POST',
-        ...(opts?.include_role_write !== undefined
-          ? { body: JSON.stringify({ include_role_write: Boolean(opts.include_role_write) }) }
+        ...(opts
+          ? {
+              body: JSON.stringify({
+                include_role_write: Boolean(opts.include_role_write),
+                include_auth_methods: Boolean(opts.include_auth_methods),
+                include_onedrive_read: Boolean(opts.include_onedrive_read),
+                include_audit_read: Boolean(opts.include_audit_read),
+              }),
+            }
           : {}),
       },
     ),
@@ -582,6 +601,8 @@ export const api = {
       job_title?: string
       office_location?: string
       mobile_phone?: string
+      user_principal_name?: string
+      other_mails?: string[]
       password_never_expires?: boolean
       account_enabled?: boolean
       new_password?: string
@@ -589,21 +610,49 @@ export const api = {
       revoke_sessions?: boolean
       allow_privileged?: boolean
       target_upn?: string
-      original?: Record<string, string | boolean>
+      original?: Record<string, any>
+      admin_password?: string
+      totp_code?: string
     },
   ) =>
-    request<{ updated: boolean; fields?: string[]; sessions_revoked?: boolean; revoke_warning?: string }>(
+    request<{
+      updated: boolean
+      fields?: string[]
+      user_principal_name?: string
+      other_mails?: string[]
+      sessions_revoked?: boolean
+      revoke_warning?: string
+    }>(
       `/api/orgs/${enc(orgId)}/users/${enc(userId)}`,
       {
         method: 'PATCH',
         body: JSON.stringify(body),
       },
     ),
-  updateUserLicenses: (orgId: string, userId: string, target_sku_ids: string[], original_sku_ids?: string[]) =>
-    request<{ added: string[]; removed: string[] }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/licenses`, {
-      method: 'PUT',
-      body: JSON.stringify({ target_sku_ids, original_sku_ids }),
-    }),
+  updateUserLicenses: (
+    orgId: string,
+    userId: string,
+    target_sku_ids: string[],
+    original_sku_ids?: string[],
+    opts?: {
+      disabled_plans_by_sku?: Record<string, string[]>
+      original_disabled_plans_by_sku?: Record<string, string[]>
+    },
+  ) =>
+    request<{ added: string[]; removed: string[]; updated_plans?: string[] }>(
+      `/api/orgs/${enc(orgId)}/users/${enc(userId)}/licenses`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          target_sku_ids,
+          original_sku_ids,
+          ...(opts?.disabled_plans_by_sku ? { disabled_plans_by_sku: opts.disabled_plans_by_sku } : {}),
+          ...(opts?.original_disabled_plans_by_sku
+            ? { original_disabled_plans_by_sku: opts.original_disabled_plans_by_sku }
+            : {}),
+        }),
+      },
+    ),
   updateUserRoles: (
     orgId: string,
     userId: string,
@@ -624,6 +673,69 @@ export const api = {
         }),
       },
     ),
+  getUserAuthMethods: (orgId: string, userId: string, signal?: AbortSignal) =>
+    request<UserAuthMethodsResponse>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/authentication`, { signal }),
+  deleteUserAuthMethod: (
+    orgId: string,
+    userId: string,
+    methodSegment: string,
+    methodId: string,
+    extra?: { target_upn?: string; admin_password?: string; totp_code?: string },
+  ) =>
+    request<{
+      deleted: boolean
+      segment: string
+      type_label: string
+      method_id: string
+      tier0_verified?: boolean
+      tier0_roles?: string[]
+    }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/authentication/${enc(methodSegment)}/${enc(methodId)}`, {
+      method: 'DELETE',
+      ...(extra ? { body: JSON.stringify(extra) } : {}),
+    }),
+  resetUserMfa: (
+    orgId: string,
+    userId: string,
+    body?: {
+      include_tap?: boolean
+      revoke_sessions?: boolean
+      target_upn?: string
+      admin_password?: string
+      totp_code?: string
+    },
+  ) =>
+    request<{
+      deleted_count: number
+      failed_count: number
+      deleted_labels: string[]
+      errors: string[]
+      sessions_revoked: boolean
+      revoke_warning?: string | null
+      tier0_verified?: boolean
+      tier0_roles?: string[]
+    }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/authentication/reset-mfa`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  issueUserTap: (
+    orgId: string,
+    userId: string,
+    body: {
+      lifetime_in_minutes: number
+      is_usable_once: boolean
+      target_upn?: string
+      admin_password?: string
+      totp_code?: string
+    },
+  ) =>
+    request<IssuedTapResult>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/authentication/tap`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getUserOneDrive: (orgId: string, userId: string, signal?: AbortSignal) =>
+    request<UserOneDriveResponse>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/onedrive`, { signal }),
+  getUserSignIns: (orgId: string, userId: string, top = 15, signal?: AbortSignal) =>
+    request<UserSignInsResponse>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/sign-ins?top=${top}`, { signal }),
   revokeUserSessions: (orgId: string, userId: string) =>
     request<{ revoked: boolean }>(`/api/orgs/${enc(orgId)}/users/${enc(userId)}/revoke-sessions`, { method: 'POST' }),
   deleteUser: (orgId: string, userId: string) =>
@@ -634,11 +746,21 @@ export const api = {
       user_ids: string[]
       action: string
       sku_ids?: string[]
+      target_domain?: string
       revoke_sessions?: boolean
       allow_privileged?: boolean
+      admin_password?: string
+      totp_code?: string
     },
   ) =>
-    request<{ total: number; success: number; fail: number; pending: number; results: any[] }>(
+    request<{
+      total: number
+      success: number
+      fail: number
+      pending: number
+      results: any[]
+      switched_upns?: Record<string, string>
+    }>(
       `/api/orgs/${enc(orgId)}/users/quick-batch`,
       { method: 'POST', body: JSON.stringify(body) },
     ),

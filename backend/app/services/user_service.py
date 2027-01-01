@@ -7,7 +7,13 @@ from urllib.parse import unquote
 
 from sqlalchemy import select
 
-from app.core.security import encode_graph_ref, generate_strong_password, odata_quote, validate_graph_ref
+from app.core.security import (
+    encode_graph_ref,
+    generate_strong_password,
+    odata_quote,
+    validate_graph_object_id,
+    validate_graph_ref,
+)
 from app.db.database import db_session
 from app.db.models import Organization
 from app.services.cache import (
@@ -142,23 +148,104 @@ def _is_retryable_license_error(
     return False
 
 
+_EMAIL_ALIAS_RE = re.compile(r"^[A-Za-z0-9_!#%^+~.'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+
+
+async def validate_new_upn(org_id: str, raw_upn: str) -> str:
+    """Validate local_part@domain syntax and verify domain belongs to organization's verified domains."""
+    candidate = (raw_upn or "").strip()
+    if not candidate or candidate.count("@") != 1:
+        raise ValueError("登录名 (UPN) 格式无效，需为「用户名@已验证域名」格式")
+    local_part, raw_dom = candidate.split("@", 1)
+    local_part = local_part.strip()
+    raw_dom = raw_dom.strip()
+    if (
+        not local_part
+        or "@" in local_part
+        or len(local_part) > 64
+        or local_part.startswith(".")
+        or local_part.endswith(".")
+        or ".." in local_part
+        or not re.fullmatch(r"[A-Za-z0-9_!#%^+~.'-]+", local_part)
+    ):
+        raise ValueError("登录名用户名部分格式无效（请勿以圆点开头或结尾、包含空格、连续圆点或非法特殊字符）")
+    validate_graph_ref(local_part, "用户名")
+
+    verified_map = {
+        str(d["id"]).lower(): str(d["id"])
+        for d in (await get_org_domains(org_id)).get("domains", [])
+        if isinstance(d, dict) and d.get("id") and d.get("is_verified")
+    }
+    canonical_dom = verified_map.get(raw_dom.lower())
+    if not canonical_dom:
+        raise ValueError("所选主域名后缀未通过当前组织验证，请刷新域名列表后重新选择")
+    full_upn = f"{local_part}@{canonical_dom}"
+    if len(full_upn) > 113:
+        raise ValueError("登录名 (UPN) 总长度不能超过 113 个字符")
+    return full_upn
+
+
+def normalize_other_mails(raw_list: List[str]) -> List[str]:
+    """Validate and case-insensitively deduplicate user alternate email aliases (otherMails)."""
+    cleaned: List[str] = []
+    seen_low: Set[str] = set()
+    for item in raw_list or []:
+        addr = str(item or "").strip()
+        if not addr:
+            continue
+        if len(addr) > 254 or ".." in addr or not _EMAIL_ALIAS_RE.fullmatch(addr):
+            raise ValueError(f"备用邮箱 / 别名格式无效：{addr[:80]}")
+        local_p, dom_p = addr.split("@", 1)
+        if (
+            local_p.startswith(".")
+            or local_p.endswith(".")
+            or any(lbl.startswith("-") or lbl.endswith("-") for lbl in dom_p.split("."))
+        ):
+            raise ValueError(f"备用邮箱 / 别名格式无效：{addr[:80]}")
+        low = addr.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            cleaned.append(addr)
+    if len(cleaned) > 25:
+        raise ValueError("单个用户最多支持配置 25 个备用邮箱地址")
+    return cleaned
+
+
 async def assign_licenses_with_retry(
     creds: GraphCredentials,
     user_ref: str,
     add_sku_ids: List[str],
     remove_sku_ids: Optional[List[str]] = None,
     *,
+    disabled_plans_by_sku: Optional[Dict[str, List[str]]] = None,
     newly_created: bool = False,
     usage_location_just_set: bool = False,
     stagger_newly_created: bool = False,
     cancel_event: Optional[asyncio.Event] = None,
     retry_delays: Optional[Tuple[float, ...]] = None,
 ) -> Any:
-    """Call /assignLicense with optional stagger and bounded retry for Entra ID eventual-consistency lags."""
+    """Call /assignLicense with optional stagger, per-SKU disabledPlans, and bounded retry for Entra eventual consistency."""
     delays = _LICENSE_RETRY_DELAYS if retry_delays is None else retry_delays
     safe_ref = encode_graph_ref(user_ref, "用户标识")
+    dp_lookup: Dict[str, List[str]] = {}
+    for raw_sid, raw_plans in (disabled_plans_by_sku or {}).items():
+        if not raw_sid:
+            continue
+        norm_plans: List[str] = []
+        seen_p: Set[str] = set()
+        for pid in raw_plans or []:
+            clean_pid = validate_graph_ref(str(pid).strip(), "子服务 Plan ID")
+            if clean_pid.lower() not in seen_p:
+                seen_p.add(clean_pid.lower())
+                norm_plans.append(clean_pid)
+        dp_lookup[str(raw_sid).strip().lower()] = norm_plans
+
     body = {
-        "addLicenses": [{"skuId": sid, "disabledPlans": []} for sid in add_sku_ids if sid],
+        "addLicenses": [
+            {"skuId": sid, "disabledPlans": dp_lookup.get(str(sid).strip().lower(), [])}
+            for sid in add_sku_ids
+            if sid
+        ],
         "removeLicenses": [sid for sid in (remove_sku_ids or []) if sid],
     }
 
@@ -315,6 +402,7 @@ async def resolve_tier0_roles_in_list(org_id: str, role_ids: List[str]) -> List[
     if not cleaned:
         return []
 
+    needs_live_lookup = any(raw_id.lower() not in _HIGH_PRIVILEGE_ROLE_TEMPLATE_IDS for raw_id in cleaned)
     role_lookup: Dict[str, Dict[str, Any]] = {}
     try:
         defs = await list_directory_roles(org_id)
@@ -326,6 +414,8 @@ async def resolve_tier0_roles_in_list(org_id: str, role_ids: List[str]) -> List[
             if tid:
                 role_lookup[tid] = d
     except Exception:
+        if needs_live_lookup:
+            raise
         role_lookup = {}
 
     matched: List[str] = []
@@ -389,8 +479,10 @@ async def _get_role_assignment_map(
                         params={"$select": "id,userPrincipalName"},
                     )
                     return gid, members
-                except Exception:
-                    return gid, []
+                except GraphAPIError as exc:
+                    if exc.status_code == 404:
+                        return gid, []
+                    raise
 
             expanded = await asyncio.gather(*[_expand_grp(gid) for gid in group_roles])
             for gid, members in expanded:
@@ -554,9 +646,11 @@ _USER_LIST_FIELDS = (
 
 
 async def _read_by_id(creds: GraphCredentials, user_ids: List[str], fields: str) -> Dict[str, Any]:
-    result = {}
+    result: Dict[str, Any] = {}
+    seen_low: Set[str] = set()
     for start in range(0, len(user_ids), 15):
         chunk = user_ids[start:start + 15]
+        chunk_map = {str(uid).lower(): str(uid) for uid in chunk}
         values = ",".join(odata_quote(str(uid), "用户 ID") for uid in chunk)
         response = await graph_client.request(
             creds, "GET", "/users",
@@ -566,9 +660,13 @@ async def _read_by_id(creds: GraphCredentials, user_ids: List[str], fields: str)
         if not isinstance(rows, list) or response.get("@odata.nextLink"):
             raise GraphAPIError("目录结果不完整，请稍后刷新")
         for row in rows:
-            if not isinstance(row, dict) or row.get("id") not in chunk or row["id"] in result:
+            rid_raw = row.get("id") if isinstance(row, dict) else None
+            rid_low = str(rid_raw or "").strip().lower()
+            if not isinstance(row, dict) or not rid_low or rid_low not in chunk_map or rid_low in seen_low:
                 raise GraphAPIError("目录包含重复或未知记录，请稍后刷新")
-            result[row["id"]] = row
+            seen_low.add(rid_low)
+            caller_key = chunk_map[rid_low]
+            result[caller_key] = row
     return result
 
 
@@ -1056,7 +1154,7 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
     creds, _ = get_org_credentials(org_id)
     safe_uid = encode_graph_ref(user_id, "用户 ID")
     select_fields = (
-        "id,displayName,givenName,surname,userPrincipalName,mail,"
+        "id,displayName,givenName,surname,userPrincipalName,mail,otherMails,"
         "accountEnabled,usageLocation,createdDateTime,lastPasswordChangeDateTime,userType,"
         "assignedLicenses,licenseAssignmentStates,"
         "passwordPolicies,department,jobTitle,officeLocation,mobilePhone,onPremisesSyncEnabled"
@@ -1153,6 +1251,9 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
                 group_name_by_id.get(assigned_by_group_id)
                 or group_name_by_id_lower.get(assigned_by_group_id.lower())
             )
+        disabled_plans_list = sorted(
+            {str(pid).strip().lower() for pid in (lic.get("disabledPlans") or []) if str(pid).strip()}
+        )
         licenses.append(
             {
                 "sku_id": sid,
@@ -1162,9 +1263,17 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
                 "source_unknown": source == "unknown",
                 "assigned_by_group_id": assigned_by_group_id,
                 "assigned_by_group_name": assigned_by_group_name,
-                "disabled_plans_count": len(lic.get("disabledPlans") or []),
+                "disabled_plans": disabled_plans_list,
+                "disabled_plans_count": len(disabled_plans_list),
             }
         )
+
+    raw_other_mails = user.get("otherMails")
+    other_mails = (
+        [str(m).strip() for m in raw_other_mails if isinstance(m, str) and str(m).strip()]
+        if isinstance(raw_other_mails, list)
+        else []
+    )
 
     return {
         "roles_unknown": roles_unknown,
@@ -1176,6 +1285,7 @@ async def get_user_detail(org_id: str, user_id: str) -> Dict[str, Any]:
         "surname": user.get("surname") or "",
         "user_principal_name": user.get("userPrincipalName") or "",
         "mail": user.get("mail") or "",
+        "other_mails": other_mails,
         "account_enabled": _account_state(user),
         "usage_location": user.get("usageLocation") or "",
         "user_type": user.get("userType") or "Member",
@@ -1350,16 +1460,61 @@ async def create_user(
     }
 
 
-async def _check_high_privilege_guard(creds: GraphCredentials, user_id: str) -> None:
-    """Best-effort guard preventing accidental lockout/password reset of confirmed Global/Privileged Admins."""
+async def _check_high_privilege_guard(
+    creds: GraphCredentials,
+    user_id: str,
+    *,
+    block_any_admin_role: bool = False,
+) -> None:
+    """Fail-closed guard preventing accidental lockout, password reset, or UPN takeover of Admins."""
+    used_empty_fallback = False
     cached = org_cache.get(f"{creds.org_id}:role_assignments")
     if not isinstance(cached, tuple) or len(cached) != 2 or not isinstance(cached[0], dict):
-        return
-    roles = cached[0].get(user_id) or cached[0].get(user_id.lower()) or []
+        try:
+            cached = await _get_role_assignment_map(creds)
+        except GraphAPIError as exc:
+            if exc.status_code is not None or exc.error_code is not None or exc.message != "未能取得完整目录，请重试":
+                raise
+            cached = ({}, {})
+            used_empty_fallback = True
+
+    roles = list(cached[0].get(user_id) or cached[0].get(user_id.lower()) or [])
     for r in roles:
-        rname = str(r.get("display_name") or "").strip().lower()
-        if rname in _HIGH_PRIVILEGE_ROLE_NAMES:
-            raise ValueError(f"目标账号拥有「{r.get('display_name')}」特权角色，请显式确认允许操作管理员后再提交")
+        rid = str(r.get("id") or "").strip()
+        rname = str(r.get("display_name") or "").strip()
+        if is_tier0_privileged_role(rid, rname) or rname.lower() in _HIGH_PRIVILEGE_ROLE_NAMES:
+            label = rname or _HIGH_PRIVILEGE_ROLE_TEMPLATE_IDS.get(rid.lower(), rid)
+            raise ValueError(f"目标账号拥有「{label}」特权角色，请显式确认允许操作管理员后再提交")
+    if block_any_admin_role and roles:
+        first_label = str(roles[0].get("display_name") or roles[0].get("id") or "管理员").strip()
+        raise ValueError(f"目标账号拥有「{first_label}」目录管理员角色，请显式确认允许操作管理员后再提交")
+
+    if not roles and (not cached[0] or used_empty_fallback or "@" in user_id):
+        safe_uid = encode_graph_ref(user_id, "用户 ID")
+        try:
+            member_items = await graph_client.get_all_pages(
+                creds,
+                f"/users/{safe_uid}/memberOf",
+                params={"$select": "id,displayName,roleTemplateId"},
+            )
+        except GraphAPIError as exc:
+            if exc.status_code is not None or exc.error_code is not None or exc.message != "未能取得完整目录，请重试":
+                raise
+            member_items = []
+        for item in member_items:
+            if not isinstance(item, dict):
+                continue
+            otype = str(item.get("@odata.type") or "").lower()
+            if otype and "directoryrole" not in otype:
+                continue
+            rid = str(item.get("id") or "").strip()
+            tid = str(item.get("roleTemplateId") or "").strip()
+            dname = str(item.get("displayName") or "").strip()
+            if is_tier0_privileged_role(rid, dname, tid):
+                label = dname or _HIGH_PRIVILEGE_ROLE_TEMPLATE_IDS.get(tid.lower(), rid)
+                raise ValueError(f"目标账号拥有「{label}」特权角色，请显式确认允许操作管理员后再提交")
+            if block_any_admin_role and (rid or tid or dname):
+                raise ValueError(f"目标账号拥有「{dname or rid or tid}」目录管理员角色，请显式确认允许操作管理员后再提交")
 
 
 async def update_user(
@@ -1380,12 +1535,22 @@ async def update_user(
     job_title: Optional[str] = None,
     office_location: Optional[str] = None,
     mobile_phone: Optional[str] = None,
+    user_principal_name: Optional[str] = None,
+    other_mails: Optional[List[str]] = None,
+    on_before_upn_write: Optional[Callable[[str, str], Any]] = None,
 ) -> Dict[str, Any]:
     creds, _ = get_org_credentials(org_id)
     clean_uid = validate_graph_ref(user_id, "用户 ID")
     safe_uid = encode_graph_ref(clean_uid, "用户 ID")
 
-    if not allow_privileged and (account_enabled is False or (new_password and new_password.strip())):
+    clean_new_upn: Optional[str] = None
+    if user_principal_name is not None:
+        clean_new_upn = await validate_new_upn(org_id, user_principal_name)
+
+    if not allow_privileged and clean_new_upn is None and (
+        account_enabled is False
+        or (new_password and new_password.strip())
+    ):
         await _check_high_privilege_guard(creds, clean_uid)
 
     patch: Dict[str, Any] = {}
@@ -1409,6 +1574,10 @@ async def update_user(
         patch["accountEnabled"] = bool(account_enabled)
     if password_never_expires is not None:
         patch["passwordPolicies"] = "DisablePasswordExpiration" if password_never_expires else "None"
+    if clean_new_upn is not None:
+        patch["userPrincipalName"] = clean_new_upn
+    if other_mails is not None:
+        patch["otherMails"] = normalize_other_mails(other_mails)
     if new_password and new_password.strip():
         patch["passwordProfile"] = {
             "forceChangePasswordNextSignIn": bool(force_change_password),
@@ -1418,12 +1587,25 @@ async def update_user(
     if not patch and not revoke_sessions:
         return {"updated": False}
 
+    observed_cur_upn = ""
     if original is not None and patch:
         fields = [k for k in patch if k != "passwordProfile"]
         if fields:
+            select_cols = list(fields)
+            if "userPrincipalName" in fields:
+                for extra_col in ("id", "onPremisesSyncEnabled"):
+                    if extra_col not in select_cols:
+                        select_cols.append(extra_col)
             current = await graph_client.request(
-                creds, "GET", f"/users/{safe_uid}", params={"$select": ",".join(fields)}
+                creds, "GET", f"/users/{safe_uid}", params={"$select": ",".join(select_cols)}
             )
+            if isinstance(current, dict) and current.get("id"):
+                clean_uid = validate_graph_object_id(str(current["id"]), "用户 ID")
+                safe_uid = encode_graph_ref(clean_uid, "用户 ID")
+            if "userPrincipalName" in fields:
+                observed_cur_upn = str((current or {}).get("userPrincipalName") or "").strip() if isinstance(current, dict) else ""
+                if isinstance(current, dict) and bool(current.get("onPremisesSyncEnabled")):
+                    raise ValueError("该账号由本地 Active Directory 同步管理 (AD 同步)，无法在云端直接修改登录名 (UPN)，请在本地 AD 域控中修改")
             for key in fields:
                 if key == "accountEnabled":
                     if _account_state(current) is None or _account_state(current) is not _account_state(original):
@@ -1444,19 +1626,70 @@ async def update_user(
                     patch["passwordPolicies"] = merge_password_policies(
                         current.get("passwordPolicies"), bool(password_never_expires)
                     )
+                elif key == "userPrincipalName":
+                    orig_upn = (
+                        original.get("userPrincipalName")
+                        if "userPrincipalName" in original
+                        else original.get("user_principal_name")
+                    )
+                    cur_upn = current.get("userPrincipalName")
+                    if (
+                        not orig_upn
+                        or not cur_upn
+                        or str(cur_upn).strip().lower() != str(orig_upn).strip().lower()
+                    ):
+                        raise DirectoryConflict("用户登录名 (UPN) 已变化，请刷新后核对。")
+                elif key == "otherMails":
+                    if "otherMails" not in original and "other_mails" not in original:
+                        raise DirectoryConflict("备用邮箱别名已变化，请刷新后核对。")
+                    orig_raw_om = original["otherMails"] if "otherMails" in original else original["other_mails"]
+                    if orig_raw_om is not None and not isinstance(orig_raw_om, list):
+                        raise DirectoryConflict("备用邮箱别名快照格式无效，请刷新后核对。")
+                    orig_om = {str(x).strip().lower() for x in (orig_raw_om or []) if str(x).strip()}
+                    cur_om = {str(x).strip().lower() for x in (current.get("otherMails") or []) if str(x).strip()}
+                    if orig_om != cur_om:
+                        raise DirectoryConflict("备用邮箱别名已变化，请刷新后核对。")
                 elif key not in original or key not in current or (current[key] or "") != (original[key] or ""):
                     raise DirectoryConflict("用户信息已变化，请刷新后核对。已保留其他管理员的更改。")
-    elif password_never_expires is not None:
-        try:
-            cur_pol_resp = await graph_client.request(
-                creds, "GET", f"/users/{safe_uid}", params={"$select": "passwordPolicies"}
+    else:
+        if "userPrincipalName" in patch or password_never_expires is not None:
+            extra_sel = []
+            if "userPrincipalName" in patch:
+                extra_sel.extend(["id", "userPrincipalName", "onPremisesSyncEnabled"])
+            if password_never_expires is not None:
+                extra_sel.append("passwordPolicies")
+            cur_meta = await graph_client.request(
+                creds, "GET", f"/users/{safe_uid}", params={"$select": ",".join(extra_sel)}
             )
-        except Exception:
-            cur_pol_resp = {}
-        patch["passwordPolicies"] = merge_password_policies(
-            (cur_pol_resp or {}).get("passwordPolicies") if isinstance(cur_pol_resp, dict) else None,
-            bool(password_never_expires),
-        )
+            if isinstance(cur_meta, dict) and cur_meta.get("id"):
+                clean_uid = validate_graph_object_id(str(cur_meta["id"]), "用户 ID")
+                safe_uid = encode_graph_ref(clean_uid, "用户 ID")
+            if "userPrincipalName" in patch and isinstance(cur_meta, dict):
+                observed_cur_upn = str(cur_meta.get("userPrincipalName") or "").strip()
+                if bool(cur_meta.get("onPremisesSyncEnabled")):
+                    raise ValueError("该账号由本地 Active Directory 同步管理 (AD 同步)，无法在云端直接修改登录名 (UPN)，请在本地 AD 域控中修改")
+            if password_never_expires is not None:
+                patch["passwordPolicies"] = merge_password_policies(
+                    (cur_meta or {}).get("passwordPolicies") if isinstance(cur_meta, dict) else None,
+                    bool(password_never_expires),
+                )
+
+    tier0_upn_verified = False
+    if "userPrincipalName" in patch:
+        if observed_cur_upn and observed_cur_upn.lower() == str(patch["userPrincipalName"]).lower():
+            patch.pop("userPrincipalName", None)
+            if not patch and not revoke_sessions:
+                return {"updated": False, "user_id": clean_uid}
+        else:
+            if on_before_upn_write is not None:
+                tier0_upn_verified = bool(await on_before_upn_write(clean_uid, observed_cur_upn))
+            if not tier0_upn_verified and not allow_privileged:
+                await _check_high_privilege_guard(creds, clean_uid, block_any_admin_role=True)
+
+    if clean_new_upn is not None and not tier0_upn_verified and not allow_privileged and (
+        patch.get("accountEnabled") is False or "passwordProfile" in patch
+    ):
+        await _check_high_privilege_guard(creds, clean_uid)
 
     if patch:
         await graph_client.request(creds, "PATCH", f"/users/{safe_uid}", json_body=patch)
@@ -1472,8 +1705,18 @@ async def update_user(
                 raise
             revoke_warning = exc.message
 
-    invalidate_org_user_cache(org_id)
-    result: Dict[str, Any] = {"updated": True, "fields": list(patch.keys()), "sessions_revoked": sessions_revoked}
+    invalidate_org_user_cache(org_id, include_roles=("userPrincipalName" in patch))
+    result: Dict[str, Any] = {
+        "updated": True,
+        "user_id": clean_uid,
+        "fields": list(patch.keys()),
+        "sessions_revoked": sessions_revoked,
+        "tier0_verified": tier0_upn_verified,
+    }
+    if "userPrincipalName" in patch:
+        result["user_principal_name"] = patch["userPrincipalName"]
+    if "otherMails" in patch:
+        result["other_mails"] = patch["otherMails"]
     if revoke_warning:
         result["revoke_warning"] = revoke_warning
     return result
@@ -1490,9 +1733,10 @@ def _license_source(user, sku_id):
     states = user.get("licenseAssignmentStates")
     if not isinstance(states, list):
         return "unknown"
+    target_low = str(sku_id or "").strip().lower()
     by_group = False
     for state in states:
-        if not isinstance(state, dict) or state.get("skuId") != sku_id:
+        if not isinstance(state, dict) or str(state.get("skuId") or "").strip().lower() != target_low:
             continue
         if "assignedByGroup" in state and state["assignedByGroup"] is None:
             return "direct"
@@ -1506,12 +1750,12 @@ def validate_removal(user, sku_ids):
         return
     if not isinstance(user, dict) or _read_licenses(user) is None:
         raise GraphAPIError("许可来源未核实，已停止回收")
-    current = {lic["skuId"] for lic in user["assignedLicenses"]}
+    current_low = {str(lic["skuId"]).strip().lower() for lic in user["assignedLicenses"] if lic.get("skuId")}
     for sid in sku_ids:
         source = _license_source(user, sid)
         if source == "group":
             raise GraphAPIError("组继承的许可请在所属组内调整")
-        if source != "direct" or sid not in current:
+        if source != "direct" or str(sid).strip().lower() not in current_low:
             raise GraphAPIError("未核实到直接分配的许可，已停止回收")
 
 
@@ -1541,12 +1785,37 @@ async def update_user_licenses(
     remove_sku_ids: Optional[List[str]] = None,
     ensure_usage_location: Optional[str] = None,
     original_sku_ids: Optional[List[str]] = None,
+    disabled_plans_by_sku: Optional[Dict[str, List[str]]] = None,
+    original_disabled_plans_by_sku: Optional[Dict[str, List[str]]] = None,
 ) -> Dict[str, Any]:
     creds, _ = get_org_credentials(org_id)
     safe_uid = encode_graph_ref(user_id, "用户 ID")
     user = None
+    current_id_by_low: Dict[str, str] = {}
     current_ids: Set[str] = set()
-    if target_sku_ids is not None or original_sku_ids is not None or remove_sku_ids:
+    current_dp_by_sku: Dict[str, Set[str]] = {}
+
+    dp_req_ci: Dict[str, List[str]] = {}
+    for raw_sid, raw_plans in (disabled_plans_by_sku or {}).items():
+        if not raw_sid:
+            continue
+        clean_sid = validate_graph_object_id(str(raw_sid).strip(), "许可证 SKU ID")
+        norm_plans: List[str] = []
+        seen_p: Set[str] = set()
+        for pid in raw_plans or []:
+            clean_pid = validate_graph_object_id(str(pid).strip(), "子服务 Plan ID")
+            if clean_pid.lower() not in seen_p:
+                seen_p.add(clean_pid.lower())
+                norm_plans.append(clean_pid)
+        dp_req_ci[clean_sid.lower()] = norm_plans
+
+    if (
+        target_sku_ids is not None
+        or original_sku_ids is not None
+        or remove_sku_ids
+        or disabled_plans_by_sku is not None
+        or original_disabled_plans_by_sku is not None
+    ):
         user = await graph_client.request(
             creds,
             "GET",
@@ -1556,25 +1825,142 @@ async def update_user_licenses(
         current_lics = _read_licenses(user)
         if not isinstance(current_lics, list):
             raise ValueError("无法读取现有许可，已停止保存")
-        current_ids = {lic.get("skuId") for lic in current_lics if lic.get("skuId")}
-    if target_sku_ids is not None:
-        target_ids = {s for s in target_sku_ids if s}
-        to_add = sorted(target_ids - current_ids)
-        to_remove = sorted(current_ids - target_ids)
-    else:
-        to_add = [s for s in (add_sku_ids or []) if s]
-        to_remove = [s for s in (remove_sku_ids or []) if s]
-    if user is not None:
-        _check_baseline("许可", original_sku_ids, current_ids, target_sku_ids is not None and to_remove)
-        validate_removal(user, to_remove)
+        for lic in current_lics:
+            raw_cur_sid = str(lic.get("skuId") or "").strip()
+            if raw_cur_sid:
+                current_id_by_low[raw_cur_sid.lower()] = raw_cur_sid
+                current_dp_by_sku[raw_cur_sid.lower()] = {
+                    str(pid).strip().lower() for pid in (lic.get("disabledPlans") or []) if str(pid).strip()
+                }
+        current_ids = set(current_id_by_low.values())
 
-    if set(to_add) & set(to_remove):
+    if target_sku_ids is not None:
+        target_by_low: Dict[str, str] = {}
+        for raw_s in target_sku_ids:
+            if not raw_s:
+                continue
+            clean_s = validate_graph_object_id(str(raw_s).strip(), "许可证 SKU ID")
+            s_low = clean_s.lower()
+            target_by_low[s_low] = current_id_by_low.get(s_low, clean_s)
+        to_add = sorted(target_by_low[k] for k in (set(target_by_low) - set(current_id_by_low)))
+        to_remove = sorted(current_id_by_low[k] for k in (set(current_id_by_low) - set(target_by_low)))
+        retained_ids = sorted(current_id_by_low[k] for k in (set(target_by_low) & set(current_id_by_low)))
+    else:
+        add_by_low: Dict[str, str] = {}
+        for raw_s in add_sku_ids or []:
+            if not raw_s:
+                continue
+            clean_s = validate_graph_object_id(str(raw_s).strip(), "许可证 SKU ID")
+            add_by_low[clean_s.lower()] = current_id_by_low.get(clean_s.lower(), clean_s)
+        rem_by_low: Dict[str, str] = {}
+        for raw_s in remove_sku_ids or []:
+            if not raw_s:
+                continue
+            clean_s = validate_graph_object_id(str(raw_s).strip(), "许可证 SKU ID")
+            rem_by_low[clean_s.lower()] = current_id_by_low.get(clean_s.lower(), clean_s)
+        if set(add_by_low) & set(rem_by_low):
+            raise ValueError("同一许可不能同时分配和回收")
+        to_add = [add_by_low[k] for k in add_by_low if k not in current_id_by_low]
+        to_remove = list(rem_by_low.values())
+        retained_lows = (set(current_id_by_low) - set(rem_by_low)) | (set(add_by_low) & set(current_id_by_low))
+        retained_ids = sorted(current_id_by_low[k] for k in retained_lows)
+
+    orig_dp_map: Optional[Dict[str, Set[str]]] = None
+    if user is not None:
+        norm_orig_skus = (
+            [current_id_by_low.get(str(s).strip().lower(), str(s).strip()) for s in original_sku_ids if s]
+            if original_sku_ids is not None
+            else None
+        )
+        _check_baseline("许可", norm_orig_skus, current_ids, target_sku_ids is not None and to_remove)
+        validate_removal(user, to_remove)
+        if original_disabled_plans_by_sku is not None:
+            orig_dp_map = {}
+            for raw_sid, orig_plans in original_disabled_plans_by_sku.items():
+                sid_low = str(raw_sid or "").strip().lower()
+                if not sid_low:
+                    continue
+                expected_dp = {str(p).strip().lower() for p in (orig_plans or []) if str(p).strip()}
+                orig_dp_map[sid_low] = expected_dp
+                if sid_low in current_dp_by_sku and current_dp_by_sku[sid_low] != expected_dp:
+                    raise DirectoryConflict("许可证子服务开关已被其他管理员修改，请刷新后重新核对。")
+
+    if {s.lower() for s in to_add} & {s.lower() for s in to_remove}:
         raise ValueError("同一许可不能同时分配和回收")
-    if not to_add and not to_remove:
-        return {"added": [], "removed": []}
+
+    updated_plan_skus: List[str] = []
+    if dp_req_ci and user is not None:
+        to_remove_low = {s.lower() for s in to_remove}
+        to_add_low = {s.lower() for s in to_add}
+        # Reject attempts to edit disabled_plans on a group-inherited SKU or an unheld SKU
+        for req_sid_low in dp_req_ci:
+            if req_sid_low in current_id_by_low and req_sid_low not in to_remove_low:
+                want_set = {p.lower() for p in dp_req_ci[req_sid_low]}
+                cur_set = current_dp_by_sku.get(req_sid_low, set())
+                if want_set != cur_set or target_sku_ids is None:
+                    src = _license_source(user, current_id_by_low[req_sid_low])
+                    if src == "group":
+                        raise GraphAPIError("组继承的许可证子服务请在所属安全组或 M365 组内统一调整")
+                    if src != "direct":
+                        raise GraphAPIError("未核实到直接分配的许可证来源，已停止修改子服务")
+            elif req_sid_low not in to_add_low and target_sku_ids is None:
+                # Caller attempted to edit disabledPlans on a SKU not held by the user
+                raise ValueError(f"用户当前未持有该许可证 ({req_sid_low})，无法单独调整其子服务")
+
+        for sid in retained_ids:
+            sid_low = sid.lower()
+            if sid_low not in dp_req_ci:
+                continue
+            want_set = {p.lower() for p in dp_req_ci[sid_low]}
+            cur_set = current_dp_by_sku.get(sid_low, set())
+            if want_set != cur_set:
+                if orig_dp_map is None or sid_low not in orig_dp_map:
+                    raise DirectoryConflict("缺少该许可证的子服务基线快照，请刷新后重新核对。")
+                updated_plan_skus.append(sid)
+
+    skus_for_graph_add = list(to_add) + updated_plan_skus
+
+    # Server-side validation of disabledPlans against tenant /subscribedSkus servicePlans (blocking Company-level or cross-SKU plan IDs)
+    if dp_req_ci and skus_for_graph_add:
+        subscribed_raw = await get_subscribed(creds)
+        sku_plan_meta: Dict[str, Dict[str, Tuple[str, str]]] = {}
+        for sku_obj in subscribed_raw if isinstance(subscribed_raw, list) else []:
+            if not isinstance(sku_obj, dict) or not sku_obj.get("skuId"):
+                continue
+            s_low = str(sku_obj["skuId"]).strip().lower()
+            pmap: Dict[str, Tuple[str, str]] = {}
+            for sp in sku_obj.get("servicePlans") or []:
+                if not isinstance(sp, dict) or not sp.get("servicePlanId"):
+                    continue
+                sp_low = str(sp["servicePlanId"]).strip().lower()
+                sp_name = str(sp.get("servicePlanName") or sp_low).strip()
+                applies = str(sp.get("appliesTo") or "User").strip().lower()
+                pmap[sp_low] = (sp_name, applies)
+            sku_plan_meta[s_low] = pmap
+
+        for sid in skus_for_graph_add:
+            s_low = sid.lower()
+            if s_low not in dp_req_ci or s_low not in sku_plan_meta:
+                continue
+            known_plans = sku_plan_meta[s_low]
+            if not known_plans:
+                continue
+            existing_disabled = current_dp_by_sku.get(s_low, set())
+            for req_pid in dp_req_ci[s_low]:
+                pid_low = req_pid.lower()
+                if pid_low in existing_disabled:
+                    continue
+                if pid_low not in known_plans:
+                    raise ValueError(f"子服务 ({req_pid}) 不属于当前许可证 ({sid})，请刷新订阅信息后重试")
+                sp_name, applies_low = known_plans[pid_low]
+                if applies_low != "user":
+                    raise ValueError(f"租户级全局子服务「{sp_name}」不支持针对单个用户停用")
+
+    if not skus_for_graph_add and not to_remove:
+        return {"added": [], "removed": [], "updated_plans": []}
 
     loc_patched = False
-    if to_add:
+    if skus_for_graph_add:
         user_info = (
             user
             if user is not None and isinstance(user, dict) and "usageLocation" in user
@@ -1588,12 +1974,13 @@ async def update_user_licenses(
     await assign_licenses_with_retry(
         creds,
         user_id,
-        add_sku_ids=to_add,
+        add_sku_ids=skus_for_graph_add,
         remove_sku_ids=to_remove,
+        disabled_plans_by_sku=dp_req_ci if dp_req_ci else None,
         usage_location_just_set=loc_patched,
     )
     invalidate_org_user_cache(org_id)
-    return {"added": to_add, "removed": to_remove}
+    return {"added": to_add, "removed": to_remove, "updated_plans": updated_plan_skus}
 
 
 async def _ensure_org_can_manage_roles(org_id: str, creds: GraphCredentials) -> bool:
@@ -1625,6 +2012,16 @@ async def update_user_roles(
             status_code=403,
         )
     clean_uid = validate_graph_ref(user_id, "用户 ID")
+    if "@" in clean_uid:
+        safe_lookup_uid = encode_graph_ref(clean_uid, "用户 ID")
+        u_obj = await graph_client.request(creds, "GET", f"/users/{safe_lookup_uid}", params={"$select": "id"})
+        resolved_uid = str((u_obj or {}).get("id") or "").strip() if isinstance(u_obj, dict) else ""
+        if not resolved_uid:
+            raise GraphAPIError("未能解析目标用户唯一对象 ID", status_code=404)
+        clean_uid = validate_graph_object_id(resolved_uid, "用户 ID")
+    else:
+        clean_uid = validate_graph_object_id(clean_uid, "用户 ID")
+
     safe_uid_lit = odata_quote(clean_uid, "用户 ID")
     current = await graph_client.get_all_pages(
         creds,
@@ -1639,7 +2036,7 @@ async def update_user_roles(
             raise DirectoryConflict("角色包含非全局范围或不完整的分配，请在目录中单独核实")
         current_map[rid] = aid
 
-    target_set = {validate_graph_ref(r, "角色 ID") for r in target_role_ids if r}
+    target_set = {validate_graph_object_id(r, "角色 ID") for r in target_role_ids if r}
     current_set = set(current_map.keys())
     to_add = sorted(target_set - current_set)
     to_remove = sorted(current_set - target_set)

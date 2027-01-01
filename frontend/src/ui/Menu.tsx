@@ -84,6 +84,8 @@ export function Menu({
       if (e.key === 'Tab') { close(); return }
       if (e.key === 'Escape') {
         e.preventDefault()
+        e.stopPropagation()
+        ;(window as any).__o365FloatingEscAt = Date.now()
         close()
         triggerRef.current?.focus()
         return
@@ -116,15 +118,22 @@ export function Menu({
       if (panelRef.current?.contains(e.target as Node)) return
       close()
     }
+    let lastWidth = window.innerWidth
+    const onResize = () => {
+      if (Math.abs(window.innerWidth - lastWidth) > 12) {
+        lastWidth = window.innerWidth
+        close()
+      }
+    }
     window.addEventListener('mousedown', onPointerDown)
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('scroll', onScroll, true)
-    window.addEventListener('resize', close)
+    window.addEventListener('resize', onResize)
     return () => {
       window.removeEventListener('mousedown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('scroll', onScroll, true)
-      window.removeEventListener('resize', close)
+      window.removeEventListener('resize', onResize)
     }
   }, [open, close, items, focusIdx])
 
@@ -168,7 +177,7 @@ export function Menu({
           trigger
             ? 'inline-flex items-center justify-center rounded-lg transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed'
             : cn(
-                'inline-flex items-center justify-center gap-1.5 font-medium bg-white text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 hover:border-slate-300 shadow-xs transition-colors whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed',
+                'inline-flex items-center justify-center gap-1.5 font-medium bg-white text-slate-700 border border-slate-200 rounded-lg hover:bg-surface-2 hover:border-slate-300 shadow-xs transition-colors whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed',
                 size === 'sm' ? 'h-8 px-3 text-xs' : 'h-9 px-3.5 text-sm',
               ),
           className,
@@ -190,6 +199,7 @@ export function Menu({
         createPortal(
           <div
             ref={panelRef}
+            data-floating-open="true"
             role="menu"
             style={{ top: coords.top, left: coords.left, opacity: coords.ready ? 1 : 0 }}
             onClick={(e) => e.stopPropagation()}

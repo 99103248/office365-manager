@@ -567,7 +567,7 @@ dialog.mobile-nav-dialog[open] {
 }
 button.primary-action:not(:disabled):hover { box-shadow: 0 3px 10px #244ac635; }
 button svg.lucide:not(.metric-icon) { min-width: 16px; min-height: 16px; }
-.ui-dialog button, .ui-drawer button { white-space: normal; }
+.ui-dialog button:not([role="tab"]), .ui-drawer button:not([role="tab"]) { white-space: normal; }
 input:not([type=checkbox]):not([type=radio]):not([type=file]), select.ui-select {
   min-width: 0;
   min-height: 36px;
@@ -579,6 +579,14 @@ input[type=checkbox], input[type=radio] { flex-shrink: 0; }
 .tbl td { overflow-wrap: anywhere; }
 .tbl td button, .tbl th { overflow-wrap: normal; }
 .tbl tbody tr.row-selected:hover { background: rgb(var(--blue-50)); }
+:root[data-theme='dark'] dialog.ui-dialog::backdrop,
+:root[data-theme='dark'] dialog.ui-drawer::backdrop { background: rgba(2, 6, 18, 0.64); }
+:root[data-theme='dark'] .tbl tbody tr.row-selected { background: rgb(var(--blue-100) / 0.72); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) dialog.ui-dialog::backdrop,
+  :root:not([data-theme]) dialog.ui-drawer::backdrop { background: rgba(2, 6, 18, 0.64); }
+  :root:not([data-theme]) .tbl tbody tr.row-selected { background: rgb(var(--blue-100) / 0.72); }
+}
 .tbl-wrap { max-height: max(320px, calc(100dvh - 340px)); }
 body:has([aria-label="批量操作"]) .tbl-wrap { max-height: max(250px, calc(100dvh - 410px)); }
 @media (max-height: 680px) {
@@ -635,7 +643,7 @@ button.metric:hover { border-color: rgb(var(--blue-300)); box-shadow: 0 4px 15px
 }
 @media (max-width: 767px) {
   :root { --topbar-h: 54px; }
-  input:not([type=checkbox]):not([type=radio]):not([type=file]), select.ui-select, textarea { font-size: 16px; }
+  input:not([type=checkbox]):not([type=radio]):not([type=file]), select.ui-select, textarea, .ui-dialog button[aria-haspopup="listbox"], .ui-drawer button[aria-haspopup="listbox"] { font-size: 16px; }
   .org-grid { gap: 14px; }
   .metric { padding: 14px; font-size: 14px; }
   .metric-icon { width: 32px; height: 32px; padding: 6px; border-radius: 10px; }

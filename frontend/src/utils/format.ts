@@ -268,3 +268,17 @@ export function localInputToIso(val: string): string | null {
   if (Number.isNaN(dt.getTime())) return null
   return dt.toISOString()
 }
+
+export function safeHttpsUrl(raw: string | null | undefined): string | null {
+  const cand = (raw || '').trim()
+  if (!cand) return null
+  try {
+    const parsed = new URL(cand)
+    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+      return null
+    }
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}

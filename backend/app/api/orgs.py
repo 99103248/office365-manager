@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, defer
 
 from app.core.security import (
+    LoginRateLimiter,
     build_content_disposition,
     cipher,
     consume_admin_totp_step,
@@ -117,6 +118,9 @@ class IssueAppCredentialRequest(BaseModel):
 
 class DeviceCodeStartRequest(BaseModel):
     include_role_write: bool = False
+    include_auth_methods: bool = False
+    include_onedrive_read: bool = False
+    include_audit_read: bool = False
 
 
 class DeviceCodePollRequest(BaseModel):
@@ -895,6 +899,18 @@ async def get_org_app_credentials(
         raise HTTPException(status_code=code, detail=exc.message)
 
 
+_device_auth_start_limiter = LoginRateLimiter(
+    max_attempts=15,
+    window_seconds=60,
+    error_detail="生成设备验证码过于频繁，请 1 分钟后再试",
+)
+_device_auth_acct_limiter = LoginRateLimiter(
+    max_attempts=20,
+    window_seconds=60,
+    error_detail="生成设备验证码过于频繁，请 1 分钟后再试",
+)
+
+
 @router.post("/{org_id}/app-credentials/device-auth/start")
 async def start_org_credential_device_auth(
     org_id: str,
@@ -906,12 +922,24 @@ async def start_org_credential_device_auth(
 ) -> Dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     ip = get_client_ip(request)
+    rate_key = f"dev_auth_start:{org_id}:{ip}:{admin.lower()}"
+    acct_key = f"dev_auth_acct:{admin.lower()}"
+    _device_auth_start_limiter.check(rate_key, error_detail="生成设备验证码过于频繁，请 1 分钟后再试")
+    _device_auth_acct_limiter.check(acct_key, error_detail="生成设备验证码过于频繁，请 1 分钟后再试")
+    _device_auth_start_limiter.record_failure(rate_key)
+    _device_auth_acct_limiter.record_failure(acct_key)
     want_role_write = bool(payload.include_role_write) if payload is not None else False
+    want_auth_methods = bool(payload.include_auth_methods) if payload is not None else False
+    want_onedrive_read = bool(payload.include_onedrive_read) if payload is not None else False
+    want_audit_read = bool(payload.include_audit_read) if payload is not None else False
     try:
         res = await start_org_device_code_auth(
             org_id=org_id,
             admin=admin,
             include_role_write=want_role_write,
+            include_auth_methods=want_auth_methods,
+            include_onedrive_read=want_onedrive_read,
+            include_audit_read=want_audit_read,
         )
     except ValueError as exc:
         code = 404 if "未找到指定组织" in str(exc) else 400
@@ -927,7 +955,8 @@ async def start_org_credential_device_auth(
         org_name=res.get("org_name") or org_id,
         detail=(
             f"cloud_env={res.get('cloud_env')}, user_code={res.get('user_code')}, "
-            f"include_role_write={want_role_write}"
+            f"include_role_write={want_role_write}, include_auth_methods={want_auth_methods}, "
+            f"include_onedrive_read={want_onedrive_read}, include_audit_read={want_audit_read}"
         ),
         ip_address=ip,
         db=db,

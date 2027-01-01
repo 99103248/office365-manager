@@ -232,6 +232,9 @@ export interface OrgDeviceCodeAuthStartResult {
   interval: number
   message: string
   include_role_write?: boolean
+  include_auth_methods?: boolean
+  include_onedrive_read?: boolean
+  include_audit_read?: boolean
   target_permissions: string[]
   target_directory_role: string
 }
@@ -248,7 +251,13 @@ export type OrgDeviceCodeAuthPollResult =
       org_name: string
       admin_upn?: string | null
       include_role_write?: boolean
+      include_auth_methods?: boolean
+      include_onedrive_read?: boolean
+      include_audit_read?: boolean
       can_manage_roles?: boolean
+      can_manage_auth_methods?: boolean
+      can_read_onedrive?: boolean
+      can_read_audit_logs?: boolean
       newly_granted_permissions: string[]
       already_granted_permissions: string[]
       owner_bound: boolean
@@ -270,6 +279,9 @@ export interface OrgPermissionCheckResult {
   privilege_mode?: PrivilegeMode
   can_manage_roles?: boolean
   can_manage_own_credentials?: boolean
+  can_manage_auth_methods?: boolean
+  can_read_onedrive?: boolean
+  can_read_audit_logs?: boolean
   fully_authorized: boolean
   latency_ms: number | null
   error: string | null
@@ -320,10 +332,12 @@ export interface DomainInfo {
 }
 
 export interface SkuServicePlan {
+  id?: string
   name: string
   label: string
   status: string
   applies_to: string
+  can_toggle?: boolean
 }
 
 export interface SkuInfo {
@@ -507,6 +521,7 @@ export interface UserGroupItem {
 
 export interface UserDetail extends UserRow {
   user_type: string
+  other_mails?: string[]
   last_password_change_at: string | null
   password_never_expires?: boolean
   password_policies?: string
@@ -523,11 +538,120 @@ export interface UserDetail extends UserRow {
     source_unknown?: boolean
     assigned_by_group_id?: string | null
     assigned_by_group_name?: string | null
+    disabled_plans?: string[]
     disabled_plans_count?: number
     sku_id: string
     sku_part_number: string
     product_name: string
   }[]
+}
+
+export interface UserAuthMethodItem {
+  id: string
+  kind:
+    | 'password'
+    | 'phone'
+    | 'authenticator'
+    | 'authenticator_passwordless'
+    | 'fido2'
+    | 'email'
+    | 'software_oath'
+    | 'tap'
+    | 'windows_hello'
+    | 'platform_credential'
+    | 'other'
+  segment: string
+  type_label: string
+  detail: string
+  sub_detail: string
+  created_at: string | null
+  deletable: boolean
+  extra?: Record<string, any>
+}
+
+export interface UserAuthMethodsResponse {
+  permission_missing: boolean
+  target_admin_restricted?: boolean
+  required_permission: string
+  error: string | null
+  methods: UserAuthMethodItem[]
+  mfa_registered_count: number
+  sspr_email_count?: number
+  removable_mfa_count: number
+  active_tap: UserAuthMethodItem | null
+}
+
+export interface IssuedTapResult {
+  id: string
+  temporary_access_pass: string
+  lifetime_in_minutes: number
+  is_usable_once: boolean
+  start_date_time: string | null
+  expires_at: string | null
+  tier0_verified?: boolean
+  tier0_roles?: string[]
+}
+
+export interface UserOneDriveQuota {
+  used: number
+  total: number
+  remaining: number
+  deleted: number
+  state: string
+  state_label: string
+  usage_percent: number
+}
+
+export interface UserOneDriveResponse {
+  provisioned: boolean
+  permission_missing: boolean
+  required_permission: string
+  error: string | null
+  message?: string
+  drive_id?: string
+  name?: string
+  drive_type?: string
+  web_url: string | null
+  last_modified_at?: string | null
+  quota: UserOneDriveQuota | null
+}
+
+export interface UserSignInEventItem {
+  id: string
+  created_at: string | null
+  ip_address: string
+  country: string
+  city: string
+  location_label: string
+  app_display_name: string
+  client_app_used: string
+  os: string
+  browser: string
+  is_interactive: boolean
+  status_ok: boolean
+  error_code: number
+  failure_reason: string
+  additional_details: string
+  risk_level: string
+  risk_level_label: string
+  risk_state: string
+  risk_state_label: string
+  conditional_access_status: string
+  conditional_access_label: string
+}
+
+export interface UserSignInsResponse {
+  permission_missing: boolean
+  license_unsupported: boolean
+  required_permission: string
+  error: string | null
+  warnings: string[]
+  summary: {
+    last_sign_in_at: string | null
+    last_non_interactive_sign_in_at: string | null
+    last_successful_sign_in_at: string | null
+  }
+  items: UserSignInEventItem[]
 }
 
 export interface PaginatedResponse<T> {

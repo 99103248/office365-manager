@@ -5,6 +5,7 @@ const DEFAULT_TTL_MS = 45_000
 
 export interface OptimisticPatch {
   account_enabled?: boolean
+  user_principal_name?: string
   display_name?: string
   given_name?: string
   surname?: string
@@ -159,6 +160,7 @@ export function markUsersPatched(
     for (const remId of patch.removeLicenseIds || []) addMap.delete(remId)
     state.patchedUsers.set(id, {
       account_enabled: patch.account_enabled ?? prev?.account_enabled,
+      user_principal_name: patch.user_principal_name ?? prev?.user_principal_name,
       display_name: patch.display_name ?? prev?.display_name,
       given_name: patch.given_name ?? prev?.given_name,
       surname: patch.surname ?? prev?.surname,
@@ -273,6 +275,12 @@ export function reconcileActiveUsers(
     if (!srv) continue
     let matches = true
     if (patch.account_enabled !== undefined && srv.account_enabled !== patch.account_enabled) matches = false
+    if (
+      patch.user_principal_name !== undefined &&
+      srv.user_principal_name.toLowerCase() !== patch.user_principal_name.toLowerCase()
+    ) {
+      matches = false
+    }
     for (const field of ['display_name', 'given_name', 'surname', 'usage_location'] as const) {
       if (patch[field] !== undefined && srv[field] !== patch[field]) matches = false
     }
@@ -364,6 +372,7 @@ export function applyPatchToUserRow(row: UserRow, patch: OptimisticPatch): UserR
   return {
     ...row,
     account_enabled: patch.account_enabled ?? row.account_enabled,
+    user_principal_name: patch.user_principal_name ?? row.user_principal_name,
     display_name: patch.display_name ?? row.display_name,
     given_name: patch.given_name ?? row.given_name,
     surname: patch.surname ?? row.surname,

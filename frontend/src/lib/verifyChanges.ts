@@ -9,7 +9,7 @@ type Page = PaginatedResponse<UserRow>
 /** Validate only writes acknowledged by Graph. An absent row is never grounds for another write. */
 export function useVerifyChanges(
   orgId: string, key: string, page: Page | undefined, changes: ReturnType<typeof useOrgOptimistic>,
-  skus: SkuInfo[], unfiltered: boolean, enabled: string, locked: boolean,
+  skus: SkuInfo[], unfiltered: boolean, enabled: string, locked: boolean, domainFilter = '',
 ) {
   const [warning, setWarning] = useState('')
   const attempted = useRef('')
@@ -58,17 +58,30 @@ export function useVerifyChanges(
             })),
           }
           const patch = patchedUsers.get(id)
+          let rowMismatch = false
           if (patch) {
             const have = new Set(row.licenses.map(l => l.sku_id))
-            if ((['account_enabled', 'display_name', 'given_name', 'surname', 'usage_location'] as const)
-              .some(field => patch[field] !== undefined && patch[field] !== row[field]) ||
+            if (
+              (patch.user_principal_name !== undefined &&
+                patch.user_principal_name.toLowerCase() !== row.user_principal_name.toLowerCase()) ||
+              (['account_enabled', 'display_name', 'given_name', 'surname', 'usage_location'] as const)
+                .some(field => patch[field] !== undefined && patch[field] !== row[field]) ||
               (['password_never_expires', 'department', 'job_title'] as const)
                 .some(field => patch[field] !== undefined && row[field] !== undefined && patch[field] !== row[field]) ||
               patch.addLicenses?.some(l => !have.has(l.sku_id)) ||
-              patch.removeLicenseIds?.some(sid => have.has(sid))) mismatch = true
+              patch.removeLicenseIds?.some(sid => have.has(sid))
+            ) {
+              rowMismatch = true
+              mismatch = true
+            }
           }
+          if (rowMismatch) continue
           if (old.has(id)) {
-            if (enabled && String(row.account_enabled) !== enabled) removed.add(id)
+            const outOfStatus = Boolean(enabled && String(row.account_enabled) !== enabled)
+            const outOfDomain = Boolean(
+              domainFilter && !row.user_principal_name.toLowerCase().endsWith('@' + domainFilter.toLowerCase()),
+            )
+            if (outOfStatus || outOfDomain) removed.add(id)
             else changed.set(id, row)
           } else if (page.page === 1 && unfiltered) inserted.push(row)
           checked.push(id)
@@ -95,7 +108,7 @@ export function useVerifyChanges(
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [orgId, key, page, version, isSyncing, unfiltered, enabled, locked, patchedUsers, createdUsers, deletedIds])
+  }, [orgId, key, page, version, isSyncing, unfiltered, enabled, domainFilter, locked, patchedUsers, createdUsers, deletedIds])
   useEffect(() => setWarning(''), [key, locked])
   return warning
 }

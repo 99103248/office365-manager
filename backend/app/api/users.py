@@ -4,13 +4,14 @@ import io
 import re
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from openpyxl import Workbook
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.core.security import (
+    LoginRateLimiter,
     check_password_complexity,
     consume_admin_totp_step,
     encode_graph_ref,
@@ -18,6 +19,7 @@ from app.core.security import (
     get_current_admin,
     login_rate_limiter,
     sanitize_spreadsheet_cell,
+    validate_graph_object_id,
     validate_graph_ref,
     verify_password,
 )
@@ -27,7 +29,16 @@ from app.services.audit_service import record_audit
 from app.services.cache import TTLCache, invalidate_org_user_cache
 from app.services.graph_gate import background_reads
 from app.services.graph_client import GraphAPIError, extract_batch_error_message, graph_client
-from app.services.org_service import get_org_credentials
+from app.services.org_service import get_org_credentials, get_org_domains
+from app.services.user_governance_service import (
+    delete_user_auth_method,
+    get_user_onedrive_info,
+    get_user_sign_in_activity,
+    get_user_tier0_roles,
+    issue_user_tap,
+    list_user_auth_methods,
+    reset_user_mfa_methods,
+)
 from app.services.user_service import (
     DirectoryConflict,
     _check_high_privilege_guard,
@@ -53,9 +64,23 @@ from app.services.user_service import (
     update_user,
     update_user_licenses,
     update_user_roles,
+    validate_new_upn,
 )
 
 router = APIRouter(prefix="/api/orgs/{org_id}", tags=["用户与回收站"])
+
+_tier0_account_limiter = LoginRateLimiter(max_attempts=12, window_seconds=300)
+_gov_mfa_write_limiter = LoginRateLimiter(
+    max_attempts=25,
+    window_seconds=60,
+    error_detail="治理写操作过于频繁，请 1 分钟后再试",
+)
+
+
+def _check_gov_mfa_rate_limit(org_id: str, admin: str) -> None:
+    key = f"gov_mfa:{org_id}:{admin.lower()}"
+    _gov_mfa_write_limiter.check(key, error_detail="治理写操作过于频繁，请 1 分钟后再试")
+    _gov_mfa_write_limiter.record_failure(key)
 
 
 def _verify_tier0_role_step_up(
@@ -68,10 +93,13 @@ def _verify_tier0_role_step_up(
     org_name: str,
     target_label: str,
     role_labels: List[str],
+    action_label: str = "特权目录角色变更",
 ) -> None:
-    """Enforce mandatory website-admin password + anti-replay 2FA TOTP verification before Tier-0 role mutations."""
+    """Enforce mandatory website-admin password + anti-replay 2FA TOTP verification before Tier-0 mutations."""
     rate_key = f"tier0_role:{ip}:{admin.lower()}"
+    acct_key = f"tier0_role_acct:{admin.lower()}"
     login_rate_limiter.check(rate_key)
+    _tier0_account_limiter.check(acct_key)
     roles_str = "、".join(role_labels)
     db = get_session()
     try:
@@ -81,7 +109,7 @@ def _verify_tier0_role_step_up(
         if not (account.totp_enabled and account.totp_secret_enc):
             record_audit(
                 "user",
-                "特权目录角色变更拦截（未开启2FA）",
+                f"{action_label}拦截（未开启2FA）",
                 status="failed",
                 actor=admin,
                 org_id=org_id,
@@ -93,15 +121,23 @@ def _verify_tier0_role_step_up(
             )
             raise HTTPException(
                 status_code=403,
-                detail="安全策略要求：分配或移除「全局管理员」等最高特权角色前，请先在「系统设置 → 安全设置」中为当前网站管理员开启两步验证（2FA 二次验证码）",
+                detail="安全策略要求：针对「全局管理员」等最高特权账号或角色执行敏感操作前，请先在「系统设置 → 安全设置」中为当前网站管理员开启两步验证（2FA 二次验证码）",
             )
 
         clean_pw = password or ""
+        clean_totp = (totp_code or "").strip()
+        if not clean_pw.strip() and not clean_totp:
+            raise HTTPException(
+                status_code=400,
+                detail=f"目标账号涉及最高特权角色（{roles_str}），执行{action_label}需要验证网站管理员密码与 2FA 二次验证码",
+            )
+
         if not clean_pw or not verify_password(clean_pw, account.password_hash):
             login_rate_limiter.record_failure(rate_key)
+            _tier0_account_limiter.record_failure(acct_key)
             record_audit(
                 "user",
-                "特权目录角色变更管理员密码校验失败",
+                f"{action_label}管理员密码校验失败",
                 status="failed",
                 actor=admin,
                 org_id=org_id,
@@ -111,9 +147,8 @@ def _verify_tier0_role_step_up(
                 ip_address=ip,
                 db=db,
             )
-            raise HTTPException(status_code=400, detail="网站管理员密码不正确，已拦截最高特权角色变更")
+            raise HTTPException(status_code=400, detail=f"网站管理员密码不正确，已拦截{action_label}")
 
-        clean_totp = (totp_code or "").strip()
         if not clean_totp:
             raise HTTPException(status_code=400, detail="请输入当前网站管理员的 6 位二次验证码 (2FA)")
 
@@ -126,9 +161,10 @@ def _verify_tier0_role_step_up(
 
         if not consume_admin_totp_step(db, account, clean_totp, commit=True):
             login_rate_limiter.record_failure(rate_key)
+            _tier0_account_limiter.record_failure(acct_key)
             record_audit(
                 "user",
-                "特权目录角色变更二次验证码校验失败",
+                f"{action_label}二次验证码校验失败",
                 status="failed",
                 actor=admin,
                 org_id=org_id,
@@ -141,6 +177,7 @@ def _verify_tier0_role_step_up(
             raise HTTPException(status_code=400, detail="二次验证码 (2FA) 错误、已过期或已使用，请等待下一个 30 秒周期后重试")
 
         login_rate_limiter.reset(rate_key)
+        _tier0_account_limiter.reset(acct_key)
     finally:
         db.close()
 
@@ -174,6 +211,8 @@ class UpdateUserRequest(BaseModel):
     job_title: Optional[str] = None
     office_location: Optional[str] = None
     mobile_phone: Optional[str] = None
+    user_principal_name: Optional[str] = Field(default=None, max_length=256)
+    other_mails: Optional[List[str]] = None
     password_never_expires: Optional[bool] = None
     usage_location: Optional[str] = None
     account_enabled: Optional[bool] = None
@@ -183,6 +222,8 @@ class UpdateUserRequest(BaseModel):
     allow_privileged: bool = False
     target_upn: Optional[str] = None
     original: Optional[Dict[str, Any]] = None
+    admin_password: Optional[str] = Field(default=None, max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
 
 
 class UpdateLicensesRequest(BaseModel):
@@ -191,6 +232,8 @@ class UpdateLicensesRequest(BaseModel):
     add_sku_ids: Optional[List[str]] = None
     remove_sku_ids: Optional[List[str]] = None
     ensure_usage_location: Optional[str] = None
+    disabled_plans_by_sku: Optional[Dict[str, List[str]]] = None
+    original_disabled_plans_by_sku: Optional[Dict[str, List[str]]] = None
 
 
 class UpdateRolesRequest(BaseModel):
@@ -202,12 +245,37 @@ class UpdateRolesRequest(BaseModel):
     totp_code: Optional[str] = Field(default=None, max_length=16)
 
 
+class AuthMethodDeleteRequest(BaseModel):
+    target_upn: Optional[str] = Field(default=None, max_length=256)
+    admin_password: Optional[str] = Field(default=None, max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
+
+
+class ResetMfaRequest(BaseModel):
+    include_tap: bool = False
+    revoke_sessions: bool = True
+    target_upn: Optional[str] = Field(default=None, max_length=256)
+    admin_password: Optional[str] = Field(default=None, max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
+
+
+class IssueTapRequest(BaseModel):
+    lifetime_in_minutes: int = Field(default=60, ge=10, le=43200)
+    is_usable_once: bool = True
+    target_upn: Optional[str] = Field(default=None, max_length=256)
+    admin_password: Optional[str] = Field(default=None, max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
+
+
 class QuickBatchUsersRequest(BaseModel):
     user_ids: List[str]
-    action: str  # enable | disable | delete | assign_licenses | remove_licenses | revoke_sessions | disable_password_expiration | enable_password_expiration
+    action: str  # enable | disable | delete | assign_licenses | remove_licenses | revoke_sessions | disable_password_expiration | enable_password_expiration | switch_upn_domain
     sku_ids: List[str] = []
+    target_domain: Optional[str] = Field(default=None, max_length=255)
     revoke_sessions: bool = False
     allow_privileged: bool = False
+    admin_password: Optional[str] = Field(default=None, max_length=256)
+    totp_code: Optional[str] = Field(default=None, max_length=16)
 
 
 class DeletedBatchRequest(BaseModel):
@@ -347,11 +415,15 @@ async def quick_batch_users(
         "revoke_sessions",
         "disable_password_expiration",
         "enable_password_expiration",
+        "switch_upn_domain",
     }
     if payload.action not in valid_actions:
         raise HTTPException(status_code=400, detail="不支持的批量操作")
     if payload.action in ("assign_licenses", "remove_licenses") and not payload.sku_ids:
         raise HTTPException(status_code=400, detail="请选择至少一个许可证")
+    raw_target_dom = (payload.target_domain or "").strip().lstrip("@")
+    if payload.action == "switch_upn_domain" and not raw_target_dom:
+        raise HTTPException(status_code=400, detail="请选择要切换的目标主域名后缀")
 
     try:
         creds, org_name = get_org_credentials(org_id)
@@ -366,6 +438,20 @@ async def quick_batch_users(
     if len(set(u.lower() for u in clean_user_ids)) != len(clean_user_ids):
         raise HTTPException(400, "请勿重复选择同一账号")
 
+    canonical_target_dom: Optional[str] = None
+    if payload.action == "switch_upn_domain":
+        try:
+            verified_map = {
+                str(d["id"]).lower(): str(d["id"])
+                for d in (await get_org_domains(org_id)).get("domains", [])
+                if isinstance(d, dict) and d.get("id") and d.get("is_verified")
+            }
+        except GraphAPIError as exc:
+            raise HTTPException(status_code=502, detail=exc.message)
+        canonical_target_dom = verified_map.get(raw_target_dom.lower())
+        if not canonical_target_dom:
+            raise HTTPException(status_code=400, detail="所选目标域名未通过当前组织验证，请刷新后重新选择")
+
     if payload.action == "delete":
         try:
             checked = await list_protected_admin_principals(creds)
@@ -374,14 +460,155 @@ async def quick_batch_users(
         if any(is_ref_in_protected(uid, checked[0], checked[1]) for uid in clean_user_ids):
             raise HTTPException(409, "所选用户包含管理员，请取消勾选后重试")
     elif payload.action == "disable" and not payload.allow_privileged:
+        priv_sem = asyncio.Semaphore(6)
+
+        async def _guard_disable(target_uid: str) -> None:
+            async with priv_sem:
+                await _check_high_privilege_guard(creds, target_uid)
+
         try:
-            for uid in clean_user_ids:
-                await _check_high_privilege_guard(creds, uid)
+            await asyncio.gather(*(_guard_disable(uid) for uid in clean_user_ids))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        except GraphAPIError as exc:
+            raise HTTPException(status_code=502, detail="核实管理员特权角色失败：" + exc.message)
+    elif payload.action == "switch_upn_domain":
+        ip = get_client_ip(request)
+        batch_tier0_roles: List[str] = []
+        priv_sem = asyncio.Semaphore(6)
+
+        async def _guard_upn_switch(target_uid: str) -> List[str]:
+            async with priv_sem:
+                t0 = await get_user_tier0_roles(org_id, creds, target_uid)
+                if not payload.allow_privileged and not t0:
+                    await _check_high_privilege_guard(creds, target_uid, block_any_admin_role=True)
+                return t0
+
+        try:
+            per_user_t0 = await asyncio.gather(*(_guard_upn_switch(uid) for uid in clean_user_ids))
+            for t0 in per_user_t0:
+                for lbl in t0:
+                    if lbl not in batch_tier0_roles:
+                        batch_tier0_roles.append(lbl)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except GraphAPIError as exc:
+            raise HTTPException(status_code=502, detail="核实管理员特权角色失败：" + exc.message)
+
+        if batch_tier0_roles:
+            _verify_tier0_role_step_up(
+                admin=admin,
+                ip=ip,
+                password=payload.admin_password,
+                totp_code=payload.totp_code,
+                org_id=org_id,
+                org_name=org_name,
+                target_label=f"batch({len(clean_user_ids)} users -> @{canonical_target_dom})",
+                role_labels=batch_tier0_roles,
+                action_label="批量切换特权管理员主域名 (UPN)",
+            )
 
     results: List[Dict[str, Any]] = []
-    if payload.action in (
+    switched_upns: Dict[str, str] = {}
+    if payload.action == "switch_upn_domain":
+        assert canonical_target_dom is not None
+        id_only_uids = [uid for uid in clean_user_ids if "@" not in uid]
+        try:
+            live_rows = await _read_by_id(creds, id_only_uids, "id,userPrincipalName,onPremisesSyncEnabled") if id_only_uids else {}
+        except GraphAPIError as exc:
+            raise HTTPException(status_code=502, detail="读取所选用户当前登录名失败：" + exc.message)
+
+        by_idx_upn: Dict[int, Dict[str, Any]] = {}
+        planned_upn: Dict[int, str] = {}
+        seen_planned_low: Dict[str, str] = {}
+        upn_specs: List[Dict[str, Any]] = []
+        for idx, uid in enumerate(clean_user_ids):
+            row = live_rows.get(uid)
+            if "@" in uid:
+                try:
+                    row = await graph_client.request(
+                        creds,
+                        "GET",
+                        f"/users/{encoded_ids[idx]}",
+                        params={"$select": "id,userPrincipalName,onPremisesSyncEnabled"},
+                    )
+                except GraphAPIError as exc:
+                    by_idx_upn[idx] = {"id": uid, "success": False, "message": exc.message}
+                    continue
+            if not isinstance(row, dict) or not row.get("userPrincipalName"):
+                by_idx_upn[idx] = {"id": uid, "success": False, "message": "未能核实当前登录名"}
+                continue
+            if bool(row.get("onPremisesSyncEnabled")):
+                by_idx_upn[idx] = {"id": uid, "success": False, "message": "本地 AD 同步账号不支持云端切换主域名"}
+                continue
+            cur_upn = str(row["userPrincipalName"]).strip()
+            if "@" not in cur_upn:
+                by_idx_upn[idx] = {"id": uid, "success": False, "message": "当前登录名格式异常"}
+                continue
+            local_part, cur_dom = cur_upn.split("@", 1)
+            if cur_dom.lower() == canonical_target_dom.lower():
+                by_idx_upn[idx] = {"id": uid, "success": True, "message": "已是目标主域名", "user_principal_name": cur_upn}
+                switched_upns[uid] = cur_upn
+                seen_planned_low[cur_upn.lower()] = uid
+                continue
+            candidate_upn = f"{local_part}@{canonical_target_dom}"
+            try:
+                candidate_upn = await validate_new_upn(org_id, candidate_upn)
+            except ValueError as exc:
+                by_idx_upn[idx] = {"id": uid, "success": False, "message": str(exc)}
+                continue
+            cand_low = candidate_upn.lower()
+            if cand_low in seen_planned_low:
+                by_idx_upn[idx] = {
+                    "id": uid,
+                    "success": False,
+                    "message": f"与同批次另一账号的目标登录名 ({candidate_upn}) 冲突，请先单独修改用户名",
+                }
+                continue
+            seen_planned_low[cand_low] = uid
+            planned_upn[idx] = candidate_upn
+            patch_ref = encoded_ids[idx]
+            if row.get("id"):
+                try:
+                    canonical_obj_id = validate_graph_object_id(str(row["id"]), "用户 ID")
+                    patch_ref = encode_graph_ref(canonical_obj_id, "用户 ID")
+                except ValueError as exc:
+                    by_idx_upn[idx] = {"id": uid, "success": False, "message": str(exc)}
+                    continue
+            upn_specs.append(
+                {
+                    "id": str(idx),
+                    "method": "PATCH",
+                    "url": f"/users/{patch_ref}",
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"userPrincipalName": candidate_upn},
+                }
+            )
+
+        upn_batch_res = (
+            await graph_client.batch_request(creds, upn_specs, chunk_size=20, max_concurrency=3)
+            if upn_specs
+            else {}
+        )
+        for idx, uid in enumerate(clean_user_ids):
+            if idx in by_idx_upn:
+                results.append(by_idx_upn[idx])
+                continue
+            sc, b_obj = upn_batch_res.get(str(idx), (500, None))
+            if 200 <= sc < 300:
+                new_val = planned_upn[idx]
+                switched_upns[uid] = new_val
+                results.append({"id": uid, "success": True, "message": "成功", "user_principal_name": new_val})
+            else:
+                results.append(
+                    {
+                        "id": uid,
+                        "success": False,
+                        "pending": sc >= 500,
+                        "message": extract_batch_error_message(sc, b_obj),
+                    }
+                )
+    elif payload.action in (
         "delete",
         "enable",
         "disable",
@@ -391,12 +618,22 @@ async def quick_batch_users(
     ):
         existing_rows: Dict[str, Any] = {}
         if payload.action in ("disable_password_expiration", "enable_password_expiration"):
-            id_only_uids = [uid for uid in clean_user_ids if "@" not in uid]
-            if id_only_uids:
-                try:
-                    existing_rows = await _read_by_id(creds, id_only_uids, "id,passwordPolicies")
-                except Exception:
-                    existing_rows = {}
+            pol_sem = asyncio.Semaphore(5)
+
+            async def _fetch_user_policy(idx: int, uid: str) -> None:
+                async with pol_sem:
+                    row = await graph_client.request(
+                        creds,
+                        "GET",
+                        f"/users/{encoded_ids[idx]}",
+                        params={"$select": "id,passwordPolicies"},
+                    )
+                    existing_rows[uid] = row if isinstance(row, dict) else {}
+
+            try:
+                await asyncio.gather(*[_fetch_user_policy(idx, uid) for idx, uid in enumerate(clean_user_ids)])
+            except GraphAPIError as exc:
+                raise HTTPException(status_code=502, detail="读取所选用户当前密码策略失败：" + exc.message)
 
         specs: List[Dict[str, Any]] = []
         for idx, safe_uid in enumerate(encoded_ids):
@@ -574,7 +811,11 @@ async def quick_batch_users(
     ok_count = sum(1 for r in results if r["success"])
     fail_count = len(results) - ok_count
     pending = sum(1 for r in results if r.get("pending"))
-    invalidate_org_user_cache(org_id)
+    invalidate_org_user_cache(org_id, include_roles=bool(switched_upns))
+
+    batch_detail = f"共 {len(results)} 个，成功 {ok_count}，失败 {fail_count - pending}，待核实 {pending}"
+    if canonical_target_dom:
+        batch_detail += f", target_domain={canonical_target_dom}"
 
     record_audit(
         "user",
@@ -583,10 +824,19 @@ async def quick_batch_users(
         actor=admin,
         org_id=org_id,
         org_name=org_name,
-        detail=f"共 {len(results)} 个，成功 {ok_count}，失败 {fail_count - pending}，待核实 {pending}",
+        detail=batch_detail,
         ip_address=get_client_ip(request),
     )
-    return {"total": len(results), "success": ok_count, "fail": fail_count, "pending": pending, "results": results}
+    resp_payload: Dict[str, Any] = {
+        "total": len(results),
+        "success": ok_count,
+        "fail": fail_count,
+        "pending": pending,
+        "results": results,
+    }
+    if switched_upns:
+        resp_payload["switched_upns"] = switched_upns
+    return resp_payload
 
 
 @router.get("/users/export")
@@ -769,6 +1019,10 @@ async def patch_user(
     request: Request,
     admin: str = Depends(get_current_admin),
 ) -> Dict[str, Any]:
+    ip = get_client_ip(request)
+    raw_target_upn = (payload.target_upn or "").strip()
+    audit_target = raw_target_upn[:256] if raw_target_upn else user_id
+
     clean_new_password: Optional[str] = None
     if payload.new_password is not None:
         clean_new_password = payload.new_password.strip()
@@ -777,8 +1031,34 @@ async def patch_user(
         ok, msg = check_password_complexity(clean_new_password)
         if not ok:
             raise HTTPException(status_code=400, detail=msg or "密码不符合复杂度要求")
+
+    tier0_upn_verified = False
     try:
-        _, org_name = get_org_credentials(org_id)
+        creds, org_name = get_org_credentials(org_id)
+        before_upn_cb = None
+        if payload.user_principal_name is not None:
+            # Validate UPN syntax & verified domain first before reading Graph or checking Tier-0 step-up
+            await validate_new_upn(org_id, payload.user_principal_name)
+
+            async def _before_upn_write(resolved_uid: str, cur_upn: str) -> bool:
+                tier0_roles = await get_user_tier0_roles(org_id, creds, resolved_uid)
+                if not tier0_roles:
+                    return False
+                _verify_tier0_role_step_up(
+                    admin=admin,
+                    ip=ip,
+                    password=payload.admin_password,
+                    totp_code=payload.totp_code,
+                    org_id=org_id,
+                    org_name=org_name,
+                    target_label=cur_upn or audit_target,
+                    role_labels=tier0_roles,
+                    action_label="修改特权管理员登录名 (UPN)",
+                )
+                return True
+
+            before_upn_cb = _before_upn_write
+
         res = await update_user(
             org_id,
             user_id,
@@ -789,6 +1069,8 @@ async def patch_user(
             job_title=payload.job_title,
             office_location=payload.office_location,
             mobile_phone=payload.mobile_phone,
+            user_principal_name=payload.user_principal_name,
+            other_mails=payload.other_mails,
             password_never_expires=payload.password_never_expires,
             usage_location=payload.usage_location,
             account_enabled=payload.account_enabled,
@@ -797,7 +1079,10 @@ async def patch_user(
             revoke_sessions=payload.revoke_sessions,
             allow_privileged=payload.allow_privileged,
             original=payload.original,
+            on_before_upn_write=before_upn_cb,
         )
+    except HTTPException:
+        raise
     except DirectoryConflict as exc:
         raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
@@ -805,22 +1090,37 @@ async def patch_user(
     except GraphAPIError as exc:
         raise HTTPException(status_code=400, detail=exc.message)
 
+    if not res.get("updated"):
+        return res
+
+    tier0_upn_verified = bool(res.get("tier0_verified"))
+    real_uid = str(res.get("user_id") or user_id)
     fields = res.get("fields", [])
-    audit_action = "重置用户密码" if fields == ["passwordProfile"] else "更新用户信息"
-    raw_target_upn = (payload.target_upn or "").strip()
-    audit_target = raw_target_upn[:256] if raw_target_upn else user_id
+    if fields == ["passwordProfile"]:
+        audit_action = "重置用户密码"
+    elif "userPrincipalName" in fields:
+        audit_action = "修改特权用户登录名 (UPN)（已通过密码+2FA验证）" if tier0_upn_verified else "修改用户登录名 (UPN)"
+    else:
+        audit_action = "更新用户信息"
     detail_parts = [f"fields={','.join(fields)}", f"revoked={bool(res.get('sessions_revoked'))}"]
-    if audit_target != user_id:
-        detail_parts.append(f"user_id={user_id}")
+    if res.get("user_principal_name"):
+        detail_parts.append(f"new_upn={res['user_principal_name']}")
+    if "other_mails" in res:
+        detail_parts.append(f"other_mails_count={len(res.get('other_mails') or [])}")
+    if res.get("revoke_warning"):
+        detail_parts.append("revoke_failed=true")
+    if audit_target != real_uid:
+        detail_parts.append(f"user_id={real_uid}")
     record_audit(
         "user",
         audit_action,
+        status="warning" if (tier0_upn_verified or res.get("revoke_warning")) else "success",
         actor=admin,
         org_id=org_id,
         org_name=org_name,
         target=audit_target,
         detail=", ".join(detail_parts),
-        ip_address=get_client_ip(request),
+        ip_address=ip,
     )
     return res
 
@@ -843,6 +1143,8 @@ async def put_user_licenses(
             remove_sku_ids=payload.remove_sku_ids,
             ensure_usage_location=payload.ensure_usage_location,
             original_sku_ids=payload.original_sku_ids,
+            disabled_plans_by_sku=payload.disabled_plans_by_sku,
+            original_disabled_plans_by_sku=payload.original_disabled_plans_by_sku,
         )
     except DirectoryConflict as exc:
         raise HTTPException(409, str(exc)) from exc
@@ -851,14 +1153,21 @@ async def put_user_licenses(
     except GraphAPIError as exc:
         raise HTTPException(status_code=400, detail=exc.message)
 
+    upd_plans = res.get("updated_plans") or []
+    if not res.get("added") and not res.get("removed") and not upd_plans:
+        return res
+
+    detail_str = f"+{len(res['added'])} / -{len(res['removed'])}"
+    if upd_plans:
+        detail_str += f" / 子服务调整 {len(upd_plans)}"
     record_audit(
         "user",
-        "变更用户许可证",
+        "变更用户许可证与子服务" if upd_plans else "变更用户许可证",
         actor=admin,
         org_id=org_id,
         org_name=org_name,
         target=user_id,
-        detail=f"+{len(res['added'])} / -{len(res['removed'])}",
+        detail=detail_str,
         ip_address=get_client_ip(request),
     )
     return res
@@ -981,6 +1290,278 @@ async def remove_user(
         ip_address=get_client_ip(request),
     )
     return res
+
+
+# ---------------------------------------------------------------------------
+# User Authentication / MFA / TAP / OneDrive / Sign-In Risk Audit
+# ---------------------------------------------------------------------------
+
+@router.get("/users/{user_id}/authentication")
+async def get_user_authentication(
+    org_id: str,
+    user_id: str,
+    response: Response,
+    admin: str = Depends(get_current_admin),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await list_user_auth_methods(org_id, user_id)
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
+    except GraphAPIError as exc:
+        code = 404 if exc.status_code == 404 else 502
+        raise HTTPException(status_code=code, detail=exc.message)
+
+
+@router.delete("/users/{user_id}/authentication/{method_segment}/{method_id}")
+async def remove_user_authentication_method(
+    org_id: str,
+    user_id: str,
+    method_segment: str,
+    method_id: str,
+    request: Request,
+    response: Response,
+    payload: Optional[AuthMethodDeleteRequest] = Body(default=None),
+    admin: str = Depends(get_current_admin),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    _check_gov_mfa_rate_limit(org_id, admin)
+    ip = get_client_ip(request)
+    raw_upn = ((payload.target_upn if payload else None) or "").strip()
+    audit_target = raw_upn[:256] if raw_upn else user_id
+    try:
+        _, org_name = get_org_credentials(org_id)
+        res = await delete_user_auth_method(
+            org_id,
+            user_id,
+            method_segment,
+            method_id,
+            on_tier0_verification=lambda tier0_labels: _verify_tier0_role_step_up(
+                admin=admin,
+                ip=ip,
+                password=payload.admin_password if payload else None,
+                totp_code=payload.totp_code if payload else None,
+                org_id=org_id,
+                org_name=org_name,
+                target_label=audit_target,
+                role_labels=tier0_labels,
+                action_label="删除特权管理员 MFA 认证方式",
+            ),
+        )
+    except HTTPException:
+        raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
+    except GraphAPIError as exc:
+        code = 403 if exc.status_code == 403 else (404 if exc.status_code == 404 else 400)
+        raise HTTPException(status_code=code, detail=exc.message)
+
+    tier0_verified = bool(res.get("tier0_verified"))
+    real_uid = str(res.get("user_id") or user_id)
+    detail_parts = [
+        f"type={res.get('type_label')}",
+        f"segment={method_segment}",
+        f"method_id={res.get('method_id') or method_id}",
+    ]
+    if res.get("tier0_roles"):
+        detail_parts.append(f"tier0={'、'.join(res['tier0_roles'])}")
+    if audit_target != real_uid:
+        detail_parts.append(f"user_id={real_uid}")
+    record_audit(
+        "user",
+        "删除特权用户 MFA 认证方式（已通过密码+2FA验证）" if tier0_verified else "删除用户 MFA 认证方式",
+        status="warning" if tier0_verified else "success",
+        actor=admin,
+        org_id=org_id,
+        org_name=org_name,
+        target=audit_target,
+        detail=", ".join(detail_parts),
+        ip_address=ip,
+    )
+    return res
+
+
+@router.post("/users/{user_id}/authentication/reset-mfa")
+async def reset_user_mfa(
+    org_id: str,
+    user_id: str,
+    request: Request,
+    response: Response,
+    payload: Optional[ResetMfaRequest] = Body(default=None),
+    admin: str = Depends(get_current_admin),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    _check_gov_mfa_rate_limit(org_id, admin)
+    ip = get_client_ip(request)
+    eff = payload or ResetMfaRequest()
+    raw_upn = (eff.target_upn or "").strip()
+    audit_target = raw_upn[:256] if raw_upn else user_id
+    try:
+        _, org_name = get_org_credentials(org_id)
+        res = await reset_user_mfa_methods(
+            org_id,
+            user_id,
+            include_tap=bool(eff.include_tap),
+            revoke_sessions=bool(eff.revoke_sessions),
+            on_tier0_verification=lambda tier0_labels: _verify_tier0_role_step_up(
+                admin=admin,
+                ip=ip,
+                password=eff.admin_password,
+                totp_code=eff.totp_code,
+                org_id=org_id,
+                org_name=org_name,
+                target_label=audit_target,
+                role_labels=tier0_labels,
+                action_label="重置特权管理员 MFA 认证方式",
+            ),
+        )
+    except HTTPException:
+        raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
+    except GraphAPIError as exc:
+        code = 403 if exc.status_code == 403 else 400
+        raise HTTPException(status_code=code, detail=exc.message)
+
+    tier0_verified = bool(res.get("tier0_verified"))
+    real_uid = str(res.get("user_id") or user_id)
+    detail_parts = [
+        f"deleted={res['deleted_count']}",
+        f"failed={res['failed_count']}",
+        f"revoked={bool(res.get('sessions_revoked'))}",
+    ]
+    if res.get("revoke_warning"):
+        detail_parts.append("revoke_failed=true")
+    if res.get("tier0_roles"):
+        detail_parts.append(f"tier0={'、'.join(res['tier0_roles'])}")
+    if audit_target != real_uid:
+        detail_parts.append(f"user_id={real_uid}")
+    record_audit(
+        "user",
+        "重置特权用户全部 MFA 认证方式（已通过密码+2FA验证）" if tier0_verified else "重置用户全部 MFA 认证方式",
+        status="warning" if (tier0_verified or res["failed_count"] > 0 or res.get("revoke_warning")) else "success",
+        actor=admin,
+        org_id=org_id,
+        org_name=org_name,
+        target=audit_target,
+        detail=", ".join(detail_parts),
+        ip_address=ip,
+    )
+    return res
+
+
+@router.post("/users/{user_id}/authentication/tap")
+async def create_user_tap_endpoint(
+    org_id: str,
+    user_id: str,
+    payload: IssueTapRequest,
+    request: Request,
+    response: Response,
+    admin: str = Depends(get_current_admin),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    _check_gov_mfa_rate_limit(org_id, admin)
+    ip = get_client_ip(request)
+    raw_upn = (payload.target_upn or "").strip()
+    audit_target = raw_upn[:256] if raw_upn else user_id
+    try:
+        _, org_name = get_org_credentials(org_id)
+        res = await issue_user_tap(
+            org_id,
+            user_id,
+            lifetime_in_minutes=payload.lifetime_in_minutes,
+            is_usable_once=payload.is_usable_once,
+            on_tier0_verification=lambda tier0_labels: _verify_tier0_role_step_up(
+                admin=admin,
+                ip=ip,
+                password=payload.admin_password,
+                totp_code=payload.totp_code,
+                org_id=org_id,
+                org_name=org_name,
+                target_label=audit_target,
+                role_labels=tier0_labels,
+                action_label="签发特权管理员 TAP 临时通行证",
+            ),
+        )
+    except HTTPException:
+        raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
+    except GraphAPIError as exc:
+        code = 403 if exc.status_code == 403 else 400
+        raise HTTPException(status_code=code, detail=exc.message)
+
+    # Security invariant: NEVER write temporary_access_pass plaintext code into AuditLog!
+    tier0_verified = bool(res.get("tier0_verified"))
+    real_uid = str(res.get("user_id") or user_id)
+    detail_parts = [
+        f"lifetime_min={res['lifetime_in_minutes']}",
+        f"usable_once={res['is_usable_once']}",
+        f"expires={res.get('expires_at')}",
+    ]
+    if res.get("tier0_roles"):
+        detail_parts.append(f"tier0={'、'.join(res['tier0_roles'])}")
+    if audit_target != real_uid:
+        detail_parts.append(f"user_id={real_uid}")
+    record_audit(
+        "user",
+        "签发特权用户 TAP 临时访问通行证（已通过密码+2FA验证）" if tier0_verified else "签发用户 TAP 临时访问通行证",
+        status="warning",
+        actor=admin,
+        org_id=org_id,
+        org_name=org_name,
+        target=audit_target,
+        detail=", ".join(detail_parts),
+        ip_address=ip,
+    )
+    return res
+
+
+@router.get("/users/{user_id}/onedrive")
+async def get_user_onedrive(
+    org_id: str,
+    user_id: str,
+    response: Response,
+    admin: str = Depends(get_current_admin),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await get_user_onedrive_info(org_id, user_id)
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
+    except GraphAPIError as exc:
+        code = 404 if exc.status_code == 404 else 502
+        raise HTTPException(status_code=code, detail=exc.message)
+
+
+@router.get("/users/{user_id}/sign-ins")
+async def get_user_sign_ins(
+    org_id: str,
+    user_id: str,
+    response: Response,
+    top: int = Query(15, ge=1, le=30),
+    admin: str = Depends(get_current_admin),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await get_user_sign_in_activity(org_id, user_id, top=top)
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到指定组织" in msg else 400, detail=msg)
+    except GraphAPIError as exc:
+        code = 404 if exc.status_code == 404 else 502
+        raise HTTPException(status_code=code, detail=exc.message)
 
 
 # ---------------------------------------------------------------------------

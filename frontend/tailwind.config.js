@@ -22,6 +22,14 @@ const palette = {
     'fff1f2 ffe4e6 fecdd3 fda4af fb7185 f43f5e e11d48 be123c 9f1239 881337 4c0519',
     '2f151b 401b24 5e2634 863348 c24868 f43f5e f66680 f890a4 fbb8c5 fdcfd8 fee7ec',
   ],
+  indigo: [
+    'eef2ff e0e7ff c7d2fe a5b4fc 818cf8 6366f1 4f46e5 4338ca 3730a3 312e81 1e1b4b',
+    '171a36 20254d 2d356b 3e4ab0 6366f1 818cf8 93a0ff aeb8ff c7d2fe e0e7ff eef2ff',
+  ],
+  sky: [
+    'f0f9ff e0f2fe bae6fd 7dd3fc 38bdf8 0ea5e9 0284c7 0369a1 075985 0c4a6e 082f49',
+    '0c2233 113149 184668 21618f 0ea5e9 38bdf8 5ccbff 87dcff bae6fd e0f2fe f0f9ff',
+  ],
 }
 
 const shades = [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950]

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Building2, Plus, Upload } from 'lucide-react'
 import { api } from '../../api/client'
@@ -12,7 +12,7 @@ import { Button, Card, EmptyState, Notice, PageHeader, Tabs, TableSkeleton } fro
 import { CreateUserModal } from './CreateUserModal'
 import { DeletedUsers } from './DeletedUsers'
 import { ResetPasswordDialog } from './ResetPasswordDialog'
-import { UserDrawer } from './UserDrawer'
+import { UserDrawer, type UserDrawerTabKey } from './UserDrawer'
 import { UserList } from './UserList'
 
 export function UsersPage() {
@@ -30,7 +30,13 @@ function TenantUsers() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [orgFormOpen, setOrgFormOpen] = useState(false)
   const [orgImportOpen, setOrgImportOpen] = useState(false)
-  const [roleWriteAuthOpen, setRoleWriteAuthOpen] = useState(false)
+  const authorizedDuringModalRef = useRef(false)
+  const [deviceAuthPreset, setDeviceAuthPreset] = useState<null | {
+    roleWrite?: boolean
+    authMethods?: boolean
+    oneDriveRead?: boolean
+    auditRead?: boolean
+  }>(null)
 
   const activeTab: 'active' | 'deleted' = searchParams.get('tab') === 'deleted' ? 'deleted' : 'active'
   const setTab = (next: 'active' | 'deleted') => {
@@ -42,7 +48,7 @@ function TenantUsers() {
   const [createOpen, setCreateOpen] = useState(false)
   const [drawerUserId, setDrawerUserId] = useState<string | null>(null)
   const [drawerSeed, setDrawerSeed] = useState<UserRow | null>(null)
-  const [drawerInitialTab, setDrawerInitialTab] = useState<'overview' | 'licenses' | 'roles'>('overview')
+  const [drawerInitialTab, setDrawerInitialTab] = useState<UserDrawerTabKey>('overview')
   const [drawerRefreshNonce, setDrawerRefreshNonce] = useState(0)
   const [resetTarget, setResetTarget] = useState<{
     id: string
@@ -197,6 +203,12 @@ function TenantUsers() {
             setDrawerSeed(u)
             setDrawerUserId(u.id)
           }}
+          onOpenUserTab={(u, tab) => {
+            setDrawerInitialTab(tab)
+            setDrawerSeed(u)
+            setDrawerUserId(u.id)
+            if (tab === 'roles') void ensureAllRoles()
+          }}
           onManageRoles={(u) => {
             setDrawerInitialTab('roles')
             setDrawerSeed(u)
@@ -220,7 +232,7 @@ function TenantUsers() {
         allRoles={allRoles}
         canManageRoles={meta?.can_manage_roles !== false}
         ensureAllRoles={() => { void ensureAllRoles() }}
-        onRequestEnableRoleManagement={() => setRoleWriteAuthOpen(true)}
+        onRequestEnableRoleManagement={() => setDeviceAuthPreset({ roleWrite: true })}
         onClose={() => setCreateOpen(false)}
         onCreated={(created) => {
           if (created?.id) {
@@ -262,10 +274,12 @@ function TenantUsers() {
         initialUser={drawerSeed}
         initialTab={drawerInitialTab}
         skus={meta?.skus || []}
+        verifiedDomains={verifiedDomains}
         allRoles={allRoles}
         canManageRoles={meta?.can_manage_roles !== false}
         ensureAllRoles={() => { void ensureAllRoles() }}
-        onRequestEnableRoleManagement={() => setRoleWriteAuthOpen(true)}
+        onRequestEnableRoleManagement={() => setDeviceAuthPreset({ roleWrite: true })}
+        onRequestDevicePermissions={(preset) => setDeviceAuthPreset(preset)}
         onClose={() => {
           setDrawerUserId(null)
           setDrawerSeed(null)
@@ -297,16 +311,30 @@ function TenantUsers() {
       />}
 
       <OrgDeviceAuthModal
-        open={roleWriteAuthOpen}
+        open={Boolean(deviceAuthPreset)}
         initialOrg={activeOrg || null}
         queueOrgs={activeOrg ? [activeOrg] : undefined}
-        defaultIncludeRoleWrite
+        defaultIncludeRoleWrite={Boolean(deviceAuthPreset?.roleWrite)}
+        defaultIncludeAuthMethods={Boolean(deviceAuthPreset?.authMethods)}
+        defaultIncludeOneDriveRead={Boolean(deviceAuthPreset?.oneDriveRead)}
+        defaultIncludeAuditRead={Boolean(deviceAuthPreset?.auditRead)}
         onAuthorized={() => {
+          authorizedDuringModalRef.current = true
           invalidate(`meta:${activeOrgId}`)
           void refetchMeta(true)
           void ensureAllRoles(true)
+          setDrawerRefreshNonce((n) => n + 1)
         }}
-        onClose={() => setRoleWriteAuthOpen(false)}
+        onClose={() => {
+          setDeviceAuthPreset(null)
+          if (authorizedDuringModalRef.current) {
+            authorizedDuringModalRef.current = false
+            invalidate(`meta:${activeOrgId}`)
+            void refetchMeta(true)
+            void ensureAllRoles(true)
+            setDrawerRefreshNonce((n) => n + 1)
+          }
+        }}
       />
     </div>
   )

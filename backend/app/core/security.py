@@ -26,7 +26,7 @@ _MAX_PASSWORD_BYTES = 256
 _PASSWORD_SYMBOLS = "!@#$%^&*()-_=+[]{}.,?"
 _FORMULA_PREFIX_CHARS = ("=", "+", "-", "@")
 _TENANT_OR_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_SAFE_ODATA_ID_RE = re.compile(r"^[^\x00-\x1f\x7f/\\?#&]{1,256}$")
+_SAFE_ODATA_ID_RE = re.compile(r"^[^\x00-\x1f\x7f/\\?#&]{1,384}$")
 _SPREADSHEET_DANGEROUS_PREFIXES = ("=", "+", "-", "@", "|", "\t", "\r", "\n")
 
 
@@ -132,17 +132,29 @@ def validate_tenant_or_client_id(raw: str, field_name: str = "标识") -> str:
     return clean
 
 
+_GRAPH_OBJECT_ID_RE = re.compile(r"^[A-Za-z0-9_=-]{1,384}$")
+
+
 def validate_graph_ref(raw: str, field_name: str = "用户标识") -> str:
-    """Validate a Graph object ID or UPN before path construction, rejecting traversal/query delimiters."""
+    """Validate a Graph object ID or UPN before path construction, rejecting dot-segments and traversal/query delimiters."""
     clean = (raw or "").strip()
     if (
         not clean
-        or len(clean) > 256
+        or len(clean) > 384
+        or clean in (".", "..")
         or ".." in clean
         or any(ch in clean for ch in ("/", "\\", "?", "&", " ", "\t", "\r", "\n"))
         or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean)
     ):
         raise ValueError(f"{field_name} 包含非法字符")
+    return clean
+
+
+def validate_graph_object_id(raw: str, field_name: str = "对象标识") -> str:
+    """Strictly validate a non-UPN Graph directory/authentication object ID against path collapse or injection."""
+    clean = (raw or "").strip()
+    if not clean or not _GRAPH_OBJECT_ID_RE.fullmatch(clean):
+        raise ValueError(f"{field_name} 格式无效")
     return clean
 
 
@@ -514,7 +526,7 @@ class LoginRateLimiter:
             return deque()
         return q
 
-    def check(self, key: str) -> None:
+    def check(self, key: str, *, error_detail: Optional[str] = None) -> None:
         now = time.monotonic()
         if len(self._failures) >= self.max_keys and (now - self._last_cleanup) >= 5.0:
             self._cleanup_stale(now)
@@ -525,7 +537,7 @@ class LoginRateLimiter:
         if len(q) >= self.max_attempts:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=self.error_detail,
+                detail=error_detail or self.error_detail,
             )
 
     def record_failure(self, key: str) -> None:

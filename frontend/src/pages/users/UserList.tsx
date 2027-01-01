@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
+  AtSign,
   ChevronLeft,
   ChevronRight,
   CreditCard,
   Download,
   FileSpreadsheet,
   FileText,
+  HardDrive,
   KeyRound,
   LogOut,
   MoreHorizontal,
@@ -15,6 +17,7 @@ import {
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   ToggleLeft,
   Trash2,
   UserCheck,
@@ -29,7 +32,13 @@ import { useToast } from '../../components/Toast'
 import { useOrg } from '../../context/OrgContext'
 import { useDebouncedValue, useMedia } from '../../lib/hooks'
 import { TaskWizard } from '../tasks/TaskWizard'
-import { getRoleZhName } from './Tier0RoleAuthModal'
+import {
+  Tier0RoleAuthModal,
+  formatRoleBilingual,
+  getRoleZhName,
+  isTier0PrivilegedRole,
+} from './Tier0RoleAuthModal'
+import type { UserDrawerTabKey } from './UserDrawer'
 import {
   applyPatchToUserRow,
   markUsersDeleted,
@@ -47,6 +56,7 @@ import {
   ConfirmDialog,
   CopyButton,
   EmptyState,
+  Field,
   IconButton,
   InlineProgress,
   Input,
@@ -78,6 +88,7 @@ export function UserList({
   verifiedDomains = [],
   onMetaRefresh,
   onOpenUser,
+  onOpenUserTab,
   onManageRoles,
   onResetPassword,
   onOpenCreate,
@@ -93,6 +104,7 @@ export function UserList({
   verifiedDomains?: DomainInfo[]
   onMetaRefresh: () => void
   onOpenUser: (user: UserRow) => void
+  onOpenUserTab?: (user: UserRow, tab: UserDrawerTabKey) => void
   onManageRoles?: (user: UserRow) => void
   onResetPassword: (user: UserRow) => void
   onOpenCreate: () => void
@@ -134,6 +146,11 @@ export function UserList({
   // Modals
   const [batchLicMode, setBatchLicMode] = useState<'assign_licenses' | 'remove_licenses' | null>(null)
   const [batchSkuIds, setBatchSkuIds] = useState<string[]>([])
+  const [batchDomainOpen, setBatchDomainOpen] = useState(false)
+  const [batchTargetDomain, setBatchTargetDomain] = useState('')
+  const [batchDomainAdminCheck, setBatchDomainAdminCheck] = useState(false)
+  const [batchTier0Open, setBatchTier0Open] = useState(false)
+  const [batchTier0Error, setBatchTier0Error] = useState('')
   const [disableRevoke, setDisableRevoke] = useState(true)
   const [allowPrivilegedDisable, setAllowPrivilegedDisable] = useState(false)
   const [batchConfirm, setBatchConfirm] = useState<null | {
@@ -151,6 +168,8 @@ export function UserList({
     title: string
     action: string
     skuIds?: string[]
+    targetDomain?: string
+    allowPrivileged?: boolean
     revoke?: boolean
     items: ResultItem[]
   }>(null)
@@ -229,7 +248,7 @@ export function UserList({
     if (data) onTotalChange(Math.max(0, data.total - hiddenCount + prependedIds.size))
   }, [data, hiddenCount, prependedIds.size, onTotalChange])
 
-  const checkWarning = useVerifyChanges(orgId, queryKey, data, optimistic, skus, noFilters, statusFilter, locked)
+  const checkWarning = useVerifyChanges(orgId, queryKey, data, optimistic, skus, noFilters, statusFilter, locked, domainFilter)
 
   useEffect(() => {
     if (!batchRunning) {
@@ -249,6 +268,9 @@ export function UserList({
     setSelectedIds([])
     setBatchConfirm(null)
     setBatchLicMode(null)
+    setBatchDomainOpen(false)
+    setBatchTier0Open(false)
+    setBatchTier0Error('')
     setResultDialog(null)
   }, [queryKey, searchInput])
   useEffect(() => {
@@ -256,6 +278,9 @@ export function UserList({
       setSelectedIds([])
       setBatchConfirm(null)
       setBatchLicMode(null)
+      setBatchDomainOpen(false)
+      setBatchTier0Open(false)
+      setBatchTier0Error('')
     }
   }, [locked, batchRunning])
   const selectedUsers = locked ? [] : users.filter((u) => selection.includes(u.id))
@@ -325,23 +350,35 @@ export function UserList({
   const runQuickBatch = async (
     action: string,
     ids: string[],
-    opts: { skuIds?: string[]; revoke?: boolean; allowPrivileged?: boolean; title?: string } = {},
+    opts: {
+      skuIds?: string[]
+      targetDomain?: string
+      revoke?: boolean
+      allowPrivileged?: boolean
+      stepUpCreds?: { admin_password: string; totp_code: string }
+      title?: string
+    } = {},
   ) => {
     if (!ids.length || batchRunning || locked) return
     if (ids.some(id => !users.some(u => u.id === id))) {
       setBatchConfirm(null)
+      setBatchDomainOpen(false)
+      setBatchTier0Open(false)
       showToast('名单已变化，请刷新后重新选择。', 'warning')
       return
     }
     setBatchRunning(true)
+    if (opts.stepUpCreds) setBatchTier0Error('')
     const idToLabel = new Map(users.map((u) => [u.id, u.user_principal_name]))
     try {
       const res = await api.quickBatchUsers(orgId, {
         user_ids: ids,
         action,
         sku_ids: opts.skuIds || [],
+        ...(opts.targetDomain ? { target_domain: opts.targetDomain } : {}),
         revoke_sessions: Boolean(opts.revoke),
         allow_privileged: Boolean(opts.allowPrivileged),
+        ...(opts.stepUpCreds || {}),
       })
       const okIds = (res.results || []).filter((r: any) => r.success).map((r: any) => String(r.id))
       const disabledIds = res.results.filter(r => r.completed_step === 'disable').map(r => r.id)
@@ -363,10 +400,18 @@ export function UserList({
           markUsersPatched(orgId, okIds, { addLicenses })
         } else if (action === 'remove_licenses' && opts.skuIds?.length) {
           markUsersPatched(orgId, okIds, { removeLicenseIds: opts.skuIds })
+        } else if (action === 'switch_upn_domain' && res.switched_upns) {
+          for (const [uid, newUpn] of Object.entries(res.switched_upns)) {
+            if (uid && newUpn) markUsersPatched(orgId, [uid], { user_principal_name: newUpn })
+          }
         }
       }
 
       setBatchLicMode(null)
+      setBatchDomainOpen(false)
+      setBatchDomainAdminCheck(false)
+      setBatchTier0Open(false)
+      setBatchTier0Error('')
       setBatchConfirm(null)
       setAllowPrivilegedDisable(false)
       setBatchSkuIds([])
@@ -379,7 +424,12 @@ export function UserList({
         if (action === 'delete') {
           invalidate(`recycle:${orgId}`, false, true)
         }
-        if (action === 'delete' || action === 'assign_licenses' || action === 'remove_licenses') {
+        if (
+          action === 'delete' ||
+          action === 'assign_licenses' ||
+          action === 'remove_licenses' ||
+          action === 'switch_upn_domain'
+        ) {
           invalidate(`meta:${orgId}`, false, true)
           if (metaRefreshTimerRef.current !== null) window.clearTimeout(metaRefreshTimerRef.current)
           metaRefreshTimerRef.current = window.setTimeout(() => {
@@ -402,17 +452,39 @@ export function UserList({
           title: opts.title || '批量操作结果',
           action,
           skuIds: opts.skuIds,
+          targetDomain: opts.targetDomain,
+          allowPrivileged: opts.allowPrivileged,
           revoke: opts.revoke,
           items,
         })
       } else if (action === 'delete') {
         showToast(`已删除 ${res.success} 人`, 'success')
+      } else if (action === 'switch_upn_domain') {
+        showToast(`已将 ${res.success} 人的主域名切换为 @${opts.targetDomain}`, 'success')
       } else {
         showToast(`已完成 ${res.success} 人`, 'success')
       }
     } catch (err: any) {
+      const errMsg = String(err?.message || '')
+      if (
+        action === 'switch_upn_domain' &&
+        !opts.stepUpCreds &&
+        (err?.status === 400 || err?.status === 403) &&
+        (errMsg.includes('2FA') || errMsg.includes('二次验证码'))
+      ) {
+        setBatchTier0Error('')
+        setBatchTier0Open(true)
+        return
+      }
+      if (opts.stepUpCreds && err?.status !== 409 && !uncertainWrite(err)) {
+        setBatchTier0Error(err?.message || '双重安全验证未通过，请重试')
+        return
+      }
+      setBatchTier0Open(false)
       if (uncertainWrite(err)) {
         setBatchLicMode(null)
+        setBatchDomainOpen(false)
+        setBatchDomainAdminCheck(false)
         setBatchConfirm(null)
         setAllowPrivilegedDisable(false)
         setSelectedIds([])
@@ -428,7 +500,7 @@ export function UserList({
           })),
         })
       } else {
-        if (String(err?.message || '').includes('特权角色') || String(err?.message || '').includes('管理员')) {
+        if (errMsg.includes('特权角色') || errMsg.includes('管理员')) {
           setAllowPrivilegedDisable(true)
         }
         showToast(err.message || '操作失败', 'error')
@@ -596,7 +668,7 @@ export function UserList({
         ) : (
           <>
             {compact ? <div>
-              <div className="px-3 py-1.5 bg-surface-2/40 border-b border-slate-100 flex items-center justify-between text-[12.5px] text-slate-500">
+              <div className="px-3 py-1.5 bg-surface-2/40 border-b border-slate-200/70 flex items-center justify-between text-[12.5px] text-slate-500">
                 <Checkbox
                   checked={users.length > 0 && selectedIds.length === users.length}
                   indeterminate={selectedIds.length > 0 && selectedIds.length < users.length}
@@ -605,7 +677,7 @@ export function UserList({
                 />
                 <span className="tabular-nums">共 {total} 人</span>
               </div>
-              <div className="divide-y divide-slate-100">
+              <div className="divide-y divide-slate-200/70">
                 {users.map((u) => {
                   const isSelected = selectedIds.includes(u.id)
                   const isProtected = Boolean(u.roles_unknown || u.roles.length > 0)
@@ -617,7 +689,7 @@ export function UserList({
                       key={u.id}
                       onClick={() => onOpenUser(u)}
                       className={`px-3 py-2 flex items-start gap-2.5 cursor-pointer transition-colors ${
-                        isSelected ? 'bg-blue-50/55' : 'active:bg-slate-50'
+                        isSelected ? 'bg-blue-50/55' : 'active:bg-surface-2/55'
                       }`}
                     >
                       <label className="row-check shrink-0" onClick={(e) => e.stopPropagation()}>
@@ -674,6 +746,16 @@ export function UserList({
                           items={[
                             { label: '管理', icon: <Users className="w-4 h-4" />, onClick: () => onOpenUser(u) },
                             { label: '设置角色', icon: <ShieldCheck className="w-4 h-4" />, onClick: () => (onManageRoles || onOpenUser)(u) },
+                            {
+                              label: 'MFA 与通行证',
+                              icon: <Smartphone className="w-4 h-4" />,
+                              onClick: () => (onOpenUserTab ? onOpenUserTab(u, 'mfa') : onOpenUser(u)),
+                            },
+                            {
+                              label: '网盘与登录审计',
+                              icon: <HardDrive className="w-4 h-4" />,
+                              onClick: () => (onOpenUserTab ? onOpenUserTab(u, 'audit') : onOpenUser(u)),
+                            },
                             { label: '重置密码', icon: <KeyRound className="w-4 h-4" />, onClick: () => onResetPassword(u) },
                             u.password_never_expires
                               ? {
@@ -906,6 +988,16 @@ export function UserList({
                               items={[
                                 { label: '管理', icon: <Users className="w-4 h-4" />, onClick: () => onOpenUser(u) },
                                 { label: '设置角色', icon: <ShieldCheck className="w-4 h-4" />, onClick: () => (onManageRoles || onOpenUser)(u) },
+                                {
+                                  label: 'MFA 与通行证',
+                                  icon: <Smartphone className="w-4 h-4" />,
+                                  onClick: () => (onOpenUserTab ? onOpenUserTab(u, 'mfa') : onOpenUser(u)),
+                                },
+                                {
+                                  label: '网盘与登录审计',
+                                  icon: <HardDrive className="w-4 h-4" />,
+                                  onClick: () => (onOpenUserTab ? onOpenUserTab(u, 'audit') : onOpenUser(u)),
+                                },
                                 { label: '重置密码', icon: <KeyRound className="w-4 h-4" />, onClick: () => onResetPassword(u) },
                                 u.password_never_expires
                                   ? {
@@ -1107,6 +1199,20 @@ export function UserList({
           label="更多"
           items={[
             {
+              label: '切换主域名后缀 (UPN)…',
+              disabled: largeBatch || verifiedDomains.length === 0,
+              hint: largeBatch ? '单次快捷切换最多 20 人' : verifiedDomains.length === 0 ? '暂无已验证域名' : undefined,
+              icon: <AtSign className="w-4 h-4" />,
+              onClick: () => {
+                const preferred =
+                  verifiedDomains.find((d) => d.is_default)?.id || verifiedDomains[0]?.id || ''
+                setBatchTargetDomain(preferred)
+                setBatchDomainAdminCheck(false)
+                setAllowPrivilegedDisable(false)
+                setBatchDomainOpen(true)
+              },
+            },
+            {
               label: '设为密码永不过期',
               disabled: largeBatch,
               icon: <KeyRound className="w-4 h-4" />,
@@ -1172,6 +1278,188 @@ export function UserList({
         />
       </SelectionBar>
 
+      {/* Batch UPN Domain Switch Modal */}
+      {(() => {
+        const batchSwitchHasAdmins = Boolean(hasProtected || allowPrivilegedDisable)
+        const adSyncedCount = selectedUsers.filter((u) => u.on_premises_sync_enabled).length
+        const alreadyOnTargetCount = batchTargetDomain
+          ? selectedUsers.filter((u) =>
+              u.user_principal_name.toLowerCase().endsWith(`@${batchTargetDomain.toLowerCase()}`),
+            ).length
+          : 0
+        const actionableUsers = selectedUsers.filter(
+          (u) =>
+            !u.on_premises_sync_enabled &&
+            (!batchTargetDomain ||
+              !u.user_principal_name.toLowerCase().endsWith(`@${batchTargetDomain.toLowerCase()}`)),
+        )
+        const actionableCount = actionableUsers.length
+        const batchTier0Labels = Array.from(
+          new Set(
+            actionableUsers.flatMap((u) =>
+              (u.roles || []).filter((r) => isTier0PrivilegedRole(r)).map((r) => formatRoleBilingual(r)),
+            ),
+          ),
+        )
+        return (
+          <>
+            <Modal
+              open={batchDomainOpen && (!locked || batchRunning)}
+              title="批量切换主域名后缀 (UPN)"
+              subtitle={`${orgName} · ${selectedIds.length} 人`}
+              busy={batchRunning}
+              onClose={() => {
+                setBatchDomainOpen(false)
+                setBatchDomainAdminCheck(false)
+                setAllowPrivilegedDisable(false)
+              }}
+              size="md"
+              footer={
+                <>
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      setBatchDomainOpen(false)
+                      setBatchDomainAdminCheck(false)
+                      setAllowPrivilegedDisable(false)
+                    }}
+                    disabled={batchRunning}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    variant={batchTier0Labels.length > 0 ? 'danger' : 'primary'}
+                    loading={batchRunning}
+                    disabled={
+                      !selectedIds.length ||
+                      !batchTargetDomain ||
+                      actionableCount === 0 ||
+                      (batchSwitchHasAdmins && !batchDomainAdminCheck)
+                    }
+                    onClick={() => {
+                      if (batchTier0Labels.length > 0) {
+                        setBatchTier0Error('')
+                        setBatchTier0Open(true)
+                        return
+                      }
+                      void runQuickBatch('switch_upn_domain', selectedIds, {
+                        targetDomain: batchTargetDomain,
+                        allowPrivileged: batchSwitchHasAdmins,
+                        title: '批量切换主域名后缀',
+                      })
+                    }}
+                  >
+                    {batchTier0Labels.length > 0 ? '安全验证并切换主域名' : '确认切换主域名'}
+                  </Button>
+                </>
+              }
+            >
+              <div className="space-y-3.5">
+                <Field
+                  label="目标主域名后缀"
+                  required
+                  hint="保留每个账号 @ 前的用户名不变，仅将其主登录名 (UPN) 切换至所选已验证域名"
+                >
+                  <Select
+                    value={batchTargetDomain}
+                    onChange={(e) => setBatchTargetDomain(e.target.value)}
+                    disabled={batchRunning}
+                  >
+                    {verifiedDomains.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        @{d.id}
+                        {d.is_default ? '（默认域名）' : ''}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+
+                {adSyncedCount > 0 && (
+                  <Notice tone="warning">
+                    所选账号中包含 {adSyncedCount} 个本地 AD 同步账号，微软 Entra ID 不支持在云端直接修改其主登录名，批处理将自动跳过并保留明细提示。
+                  </Notice>
+                )}
+
+                {alreadyOnTargetCount > 0 && (
+                  <div className="text-xs text-slate-500">
+                    其中 {alreadyOnTargetCount} 个账号当前已是 <code className="font-mono">@{batchTargetDomain}</code>，将自动保持不变。
+                  </div>
+                )}
+
+                {actionableCount === 0 && selectedIds.length > 0 && (
+                  <Notice tone="warning">
+                    当前所选账号均已是 <code className="font-mono">@{batchTargetDomain}</code> 或属于 AD 同步账号，无需执行切换。请选择其他目标域名后缀。
+                  </Notice>
+                )}
+
+                <CollapsibleSection title={`预览切换前后登录名（${selectedIds.length}）`} defaultOpen={selectedIds.length <= 6}>
+                  <div className="text-xs font-mono max-h-36 overflow-y-auto space-y-1 break-all scrollbar-thin">
+                    {selectedUsers.map((u) => {
+                      const atIdx = u.user_principal_name.indexOf('@')
+                      const local = atIdx >= 0 ? u.user_principal_name.slice(0, atIdx) : u.user_principal_name
+                      const nextUpn = batchTargetDomain ? `${local}@${batchTargetDomain}` : u.user_principal_name
+                      return (
+                        <div key={u.id} className="flex flex-wrap items-center gap-1.5 text-slate-600">
+                          <span>{u.user_principal_name}</span>
+                          <span className="text-slate-400">→</span>
+                          <span className="font-semibold text-slate-900">{nextUpn}</span>
+                          {u.on_premises_sync_enabled && <Badge tone="neutral">AD 同步跳过</Badge>}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </CollapsibleSection>
+
+                <Notice tone="info">
+                  主登录名 (UPN) 变更后，员工下次登录 Microsoft 365 / Teams / Copilot 需使用新域名账号；Exchange Online 通常会自动保留原地址作为收件别名。
+                </Notice>
+
+                {batchSwitchHasAdmins && (
+                  <Checkbox
+                    checked={batchDomainAdminCheck}
+                    onChange={(e) => setBatchDomainAdminCheck(e.target.checked)}
+                    label={
+                      batchTier0Labels.length > 0
+                        ? '所选账号包含最高特权管理员（需额外验证网站管理员密码 + 2FA），我确认切换其主登录名后缀'
+                        : '所选账号包含目录角色成员，我确认切换其主登录名后缀'
+                    }
+                  />
+                )}
+              </div>
+            </Modal>
+
+            <Tier0RoleAuthModal
+              open={batchTier0Open}
+              orgName={orgName}
+              targetUpn={`${actionableCount || selectedIds.length} 个账号 → @${batchTargetDomain}`}
+              tier0RoleLabels={
+                batchTier0Labels.length > 0
+                  ? batchTier0Labels
+                  : ['最高特权角色（含群组继承或 PIM 激活）']
+              }
+              customTitle="批量切换最高特权账号主域名 (UPN) 双重安全验证"
+              customActionSummary={`批量将包含最高特权管理员在内的 ${actionableCount || selectedIds.length} 个账号主域名切换至 @${batchTargetDomain}`}
+              customConfirmText="验证并执行域名切换"
+              loading={batchRunning}
+              error={batchTier0Error}
+              onConfirm={(creds) =>
+                void runQuickBatch('switch_upn_domain', selectedIds, {
+                  targetDomain: batchTargetDomain,
+                  allowPrivileged: true,
+                  stepUpCreds: creds,
+                  title: '批量切换主域名后缀',
+                })
+              }
+              onCancel={() => {
+                if (batchRunning) return
+                setBatchTier0Open(false)
+                setBatchTier0Error('')
+              }}
+            />
+          </>
+        )
+      })()}
+
       {/* Batch License Modal */}
       <Modal
         open={!!batchLicMode && (!locked || batchRunning)}
@@ -1212,7 +1500,7 @@ export function UserList({
           const coreSkus = skus.filter((s) => !isFreeOrViralSku(s))
           const freeSkus = skus.filter((s) => isFreeOrViralSku(s))
           const renderSku = (s: SkuInfo) => (
-            <label key={s.sku_id} className="flex items-center justify-between px-3 py-2.5 text-sm hover:bg-slate-50 cursor-pointer gap-2">
+            <label key={s.sku_id} className="flex items-center justify-between px-3 py-2.5 text-sm hover:bg-surface-2/60 cursor-pointer gap-2">
               <span className="flex items-center gap-2 min-w-0">
                 <Checkbox
                   checked={batchSkuIds.includes(s.sku_id)}
@@ -1236,19 +1524,19 @@ export function UserList({
           return (
             <div className="space-y-3">
               {coreSkus.length > 0 && (
-                <div className="max-h-52 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100 scrollbar-thin">
+                <div className="max-h-52 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-200/70 scrollbar-thin">
                   {coreSkus.map(renderSku)}
                 </div>
               )}
               {freeSkus.length > 0 && (
                 <CollapsibleSection title={`免费与自助试用附带订阅 (${freeSkus.length})`} defaultOpen={coreSkus.length === 0}>
-                  <div className="-mx-3.5 -my-3 divide-y divide-slate-100 max-h-44 overflow-y-auto scrollbar-thin">
+                  <div className="-mx-3.5 -my-3 divide-y divide-slate-200/70 max-h-44 overflow-y-auto scrollbar-thin">
                     {freeSkus.map(renderSku)}
                   </div>
                 </CollapsibleSection>
               )}
               {batchRunning && batchElapsed >= 1 && (
-                <div className="flex items-center gap-2 rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-600">
+                <div className="flex items-center gap-2 rounded-lg bg-surface-2/60 border border-slate-200 px-3 py-2 text-xs text-slate-600">
                   <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse shrink-0" />
                   <span>
                     正在批量更新许可证，请稍候…
@@ -1331,7 +1619,7 @@ export function UserList({
                   <strong className="break-all">{orgName}</strong>
                   <span>共 {batchConfirm?.ids.length} 人</span>
                 </div>
-                <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 text-xs font-mono text-slate-700 space-y-0.5 scrollbar-thin">
+                <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 bg-surface-2/55 p-2 text-xs font-mono text-slate-700 space-y-0.5 scrollbar-thin">
                   {batchConfirm?.labels.map((label) => (
                     <div key={label} className="break-all">
                       {label}
@@ -1408,7 +1696,7 @@ export function UserList({
         onClose={() => setResultDialog(null)}
         onRetryFailed={(failedIds) => {
           if (!resultDialog || locked) return
-          const { action, skuIds, revoke, title } = resultDialog
+          const { action, skuIds, targetDomain, allowPrivileged, revoke, title } = resultDialog
           setResultDialog(null)
           if (
             action === 'delete' ||
@@ -1424,7 +1712,7 @@ export function UserList({
               labels: resultDialog.items.filter((i) => failedIds.includes(i.id)).map((i) => i.label),
             })
           } else {
-            void runQuickBatch(action, failedIds, { skuIds, revoke, title })
+            void runQuickBatch(action, failedIds, { skuIds, targetDomain, allowPrivileged, revoke, title })
           }
         }}
       />

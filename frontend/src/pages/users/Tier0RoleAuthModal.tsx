@@ -96,9 +96,12 @@ export function Tier0RoleAuthModal({
   open,
   orgName,
   targetUpn,
-  addingRoles,
+  addingRoles = [],
   removingRoles = [],
   tier0RoleLabels,
+  customTitle,
+  customActionSummary,
+  customConfirmText,
   loading = false,
   error = '',
   onConfirm,
@@ -107,9 +110,12 @@ export function Tier0RoleAuthModal({
   open: boolean
   orgName: string
   targetUpn: string
-  addingRoles: string[]
+  addingRoles?: string[]
   removingRoles?: string[]
   tier0RoleLabels: string[]
+  customTitle?: string
+  customActionSummary?: string
+  customConfirmText?: string
   loading?: boolean
   error?: string
   onConfirm: (creds: { admin_password: string; totp_code: string }) => void
@@ -124,7 +130,11 @@ export function Tier0RoleAuthModal({
   const [refreshingAuth, setRefreshingAuth] = useState(false)
 
   useEffect(() => {
-    if (open) {
+    setAdminPassword('')
+    setTotpCode('')
+    setAcknowledged(false)
+    setShowPassword(false)
+    return () => {
       setAdminPassword('')
       setTotpCode('')
       setAcknowledged(false)
@@ -148,7 +158,7 @@ export function Tier0RoleAuthModal({
   return (
     <Modal
       open={open}
-      title="最高特权目录角色双重安全验证"
+      title={customTitle || '最高特权目录角色双重安全验证'}
       subtitle={orgName ? `${orgName} · 敏感权限变更审计保护` : '敏感权限变更审计保护'}
       size="md"
       busy={loading}
@@ -169,7 +179,7 @@ export function Tier0RoleAuthModal({
               type="submit"
               form="tier0-role-stepup-form"
             >
-              验证并执行角色变更
+              {customConfirmText || '验证并执行角色变更'}
             </Button>
           </div>
         ) : (
@@ -207,20 +217,26 @@ export function Tier0RoleAuthModal({
         <div className="rounded-xl border border-rose-200 bg-rose-50/75 p-3.5 space-y-2 text-rose-950">
           <div className="flex items-center gap-2 font-semibold text-sm text-rose-900">
             <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
-            <span>正在操作租户最高特权角色（Tier-0）</span>
+            <span>正在操作租户最高特权账号或角色（Tier-0）</span>
           </div>
           <div className="space-y-1 text-xs leading-relaxed">
             <div>
               目标账号：<strong className="font-mono break-all">{targetUpn}</strong>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <span>涉及特权角色：</span>
+              <span>持有/涉及特权角色：</span>
               {tier0RoleLabels.map((lbl) => (
                 <Badge key={lbl} tone="danger">
                   {lbl}
                 </Badge>
               ))}
             </div>
+            {customActionSummary && (
+              <div className="text-rose-900 pt-0.5">
+                <strong>敏感操作：</strong>
+                {customActionSummary}
+              </div>
+            )}
             {addingRoles.length > 0 && (
               <div className="text-emerald-900 pt-0.5">
                 <strong>新增角色：</strong>

@@ -55,6 +55,7 @@ import {
   DetailSkeleton,
   EmptyState,
   Field,
+  IconButton,
   InlineProgress,
   Input,
   Modal,
@@ -74,6 +75,7 @@ import {
   formatSeatSummary,
   isFreeOrViralSku,
   isUpcomingRenewalAlert,
+  safeHttpsUrl,
 } from '../utils/format'
 import { CollapsibleSection } from './CollapsibleSection'
 import { useToast } from './Toast'
@@ -608,13 +610,13 @@ export function OrgFormModal({
               </p>
             </div>
           ) : (
-            <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-3">
+            <div className="rounded-xl border border-slate-200 bg-surface-2/60 p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                   <Select
                     value={form.cert_preset}
                     onChange={(e) => setForm({ ...form, cert_preset: e.target.value as CredentialLifetimePreset })}
-                    className="w-44 h-8 text-xs"
+                    className="w-full sm:w-44 h-8 text-xs"
                   >
                     <option value="2099">至 2099-12-31（超长效）</option>
                     <option value="2299">至 2299-12-31（极长效）</option>
@@ -647,7 +649,7 @@ export function OrgFormModal({
               </div>
 
               {(form.cert_thumbprint || editingOrg?.cert_thumbprint) && (
-                <div className="bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs space-y-1">
+                <div className="bg-surface border border-slate-200 rounded-lg px-3 py-2 text-xs space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-500">SHA-1 证书指纹：</span>
                     <CopyButton
@@ -2183,6 +2185,9 @@ export function OrgDeviceAuthModal({
   initialOrg,
   queueOrgs,
   defaultIncludeRoleWrite = false,
+  defaultIncludeAuthMethods = false,
+  defaultIncludeOneDriveRead = false,
+  defaultIncludeAuditRead = false,
   onAuthorized,
   onClose,
 }: {
@@ -2190,6 +2195,9 @@ export function OrgDeviceAuthModal({
   initialOrg: Organization | null
   queueOrgs?: Organization[]
   defaultIncludeRoleWrite?: boolean
+  defaultIncludeAuthMethods?: boolean
+  defaultIncludeOneDriveRead?: boolean
+  defaultIncludeAuditRead?: boolean
   onAuthorized?: (res: CompletedDeviceCodeAuth) => void
   onClose: () => void
 }) {
@@ -2204,6 +2212,9 @@ export function OrgDeviceAuthModal({
 
   const [activeOrgId, setActiveOrgId] = useState('')
   const [includeRoleWrite, setIncludeRoleWrite] = useState(Boolean(defaultIncludeRoleWrite))
+  const [includeAuthMethods, setIncludeAuthMethods] = useState(Boolean(defaultIncludeAuthMethods))
+  const [includeOneDriveRead, setIncludeOneDriveRead] = useState(Boolean(defaultIncludeOneDriveRead))
+  const [includeAuditRead, setIncludeAuditRead] = useState(Boolean(defaultIncludeAuditRead))
   const [session, setSession] = useState<OrgDeviceCodeAuthStartResult | null>(null)
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState<string | null>(null)
@@ -2212,6 +2223,7 @@ export function OrgDeviceAuthModal({
   const [completedByOrg, setCompletedByOrg] = useState<Record<string, CompletedDeviceCodeAuth>>({})
 
   const wasOpenRef = useRef(false)
+  const startSeqRef = useRef(0)
   const onAuthorizedRef = useRef(onAuthorized)
   onAuthorizedRef.current = onAuthorized
 
@@ -2225,26 +2237,45 @@ export function OrgDeviceAuthModal({
     [orgQueue, activeOrg?.id, completedByOrg],
   )
 
-  const startDeviceSession = async (targetOrgId: string, wantRoleWrite = includeRoleWrite) => {
+  const startDeviceSession = async (
+    targetOrgId: string,
+    opts?: {
+      roleWrite?: boolean
+      authMethods?: boolean
+      oneDriveRead?: boolean
+      auditRead?: boolean
+    },
+  ) => {
+    const seq = ++startSeqRef.current
+    const effRole = opts?.roleWrite ?? includeRoleWrite
+    const effAuth = opts?.authMethods ?? includeAuthMethods
+    const effDrive = opts?.oneDriveRead ?? includeOneDriveRead
+    const effAudit = opts?.auditRead ?? includeAuditRead
     setStarting(true)
     setStartError(null)
     setPollError(null)
     setSession(null)
     try {
       const res = await api.startOrgDeviceCodeAuth(targetOrgId, {
-        include_role_write: wantRoleWrite,
+        include_role_write: effRole,
+        include_auth_methods: effAuth,
+        include_onedrive_read: effDrive,
+        include_audit_read: effAudit,
       })
+      if (seq !== startSeqRef.current) return
       setSession(res)
       setSecondsLeft(res.expires_in)
     } catch (err: any) {
+      if (seq !== startSeqRef.current) return
       setStartError(err.message || '生成微软设备验证码失败')
     } finally {
-      setStarting(false)
+      if (seq === startSeqRef.current) setStarting(false)
     }
   }
 
   useEffect(() => {
     if (!open) {
+      ++startSeqRef.current
       wasOpenRef.current = false
       setSession(null)
       setStartError(null)
@@ -2255,24 +2286,44 @@ export function OrgDeviceAuthModal({
     if (!wasOpenRef.current) {
       wasOpenRef.current = true
       const initRoleWrite = Boolean(defaultIncludeRoleWrite)
+      const initAuthMethods = Boolean(defaultIncludeAuthMethods)
+      const initOneDrive = Boolean(defaultIncludeOneDriveRead)
+      const initAudit = Boolean(defaultIncludeAuditRead)
       setIncludeRoleWrite(initRoleWrite)
+      setIncludeAuthMethods(initAuthMethods)
+      setIncludeOneDriveRead(initOneDrive)
+      setIncludeAuditRead(initAudit)
       setCompletedByOrg({})
       const targetId = initialOrg?.id || orgQueue[0]?.id || ''
       setActiveOrgId(targetId)
       if (targetId) {
-        void startDeviceSession(targetId, initRoleWrite)
+        void startDeviceSession(targetId, {
+          roleWrite: initRoleWrite,
+          authMethods: initAuthMethods,
+          oneDriveRead: initOneDrive,
+          auditRead: initAudit,
+        })
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialOrg?.id, orgQueue, defaultIncludeRoleWrite])
+  }, [
+    open,
+    initialOrg?.id,
+    orgQueue,
+    defaultIncludeRoleWrite,
+    defaultIncludeAuthMethods,
+    defaultIncludeOneDriveRead,
+    defaultIncludeAuditRead,
+  ])
 
   const selectQueueOrg = (targetOrg: Organization) => {
+    ++startSeqRef.current
     setActiveOrgId(targetOrg.id)
     setStartError(null)
     setPollError(null)
     setSession(null)
     if (!completedByOrg[targetOrg.id]) {
-      void startDeviceSession(targetOrg.id, includeRoleWrite)
+      void startDeviceSession(targetOrg.id)
     }
   }
 
@@ -2342,6 +2393,9 @@ export function OrgDeviceAuthModal({
     }
   }, [open, activeOrg?.id, session?.session_id, Boolean(activeCompleted), pollError])
 
+  const safeVerifyUrl = safeHttpsUrl(session?.verification_uri)
+  const safeCompleteVerifyUrl = safeHttpsUrl(session?.verification_uri_complete) || safeVerifyUrl
+
   const handleCopyAndOpenMicrosoft = async () => {
     if (!session) return
     const copied = await copyToClipboard(session.user_code)
@@ -2351,7 +2405,9 @@ export function OrgDeviceAuthModal({
         : `请在打开的微软页面输入验证码 ${session.user_code}`,
       'info',
     )
-    window.open(session.verification_uri_complete || session.verification_uri, '_blank', 'noopener,noreferrer')
+    if (safeCompleteVerifyUrl) {
+      window.open(safeCompleteVerifyUrl, '_blank', 'noopener,noreferrer')
+    }
   }
 
   const completedCount = Object.keys(completedByOrg).length
@@ -2396,7 +2452,7 @@ export function OrgDeviceAuthModal({
     >
       <div className="space-y-4">
         {orgQueue.length > 1 && (
-          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+          <div className="rounded-xl border border-slate-200 bg-surface-2/60 p-3 space-y-2">
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-slate-800">
                 多组织连续授权队列（同一弹窗即可一次性授权全部分租户）
@@ -2461,33 +2517,105 @@ export function OrgDeviceAuthModal({
               <span className="font-medium text-slate-800"> ③ User Administrator 目录角色</span>
               {includeRoleWrite && (
                 <>
-                  、<span className="font-semibold text-amber-800"> ④ RoleManagement.ReadWrite.Directory 目录角色写权</span>
+                  、<span className="font-semibold text-amber-800"> RoleManagement.ReadWrite.Directory</span>
+                </>
+              )}
+              {includeAuthMethods && (
+                <>
+                  、<span className="font-semibold text-blue-800"> UserAuthenticationMethod.ReadWrite.All</span>
+                </>
+              )}
+              {includeOneDriveRead && (
+                <>
+                  、<span className="font-semibold text-blue-800"> Files.Read.All</span>
+                </>
+              )}
+              {includeAuditRead && (
+                <>
+                  、<span className="font-semibold text-blue-800"> AuditLog.Read.All</span>
                 </>
               )}
               。
             </div>
 
             {!activeCompleted && (
-              <label className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/60 p-3 cursor-pointer hover:border-amber-300 transition-colors">
-                <Checkbox
-                  className="mt-0.5"
-                  checked={includeRoleWrite}
-                  disabled={starting}
-                  onChange={(e) => {
-                    const next = e.target.checked
-                    setIncludeRoleWrite(next)
-                    void startDeviceSession(activeOrg.id, next)
-                  }}
-                />
-                <div className="space-y-0.5 leading-relaxed">
-                  <div className="font-semibold text-slate-900">
-                    同时授予面板内用户目录角色任免权限（<code className="font-mono">RoleManagement.ReadWrite.Directory</code>）
+              <div className="space-y-2">
+                <label className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/60 p-3 cursor-pointer hover:border-amber-300 transition-colors">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={includeRoleWrite}
+                    disabled={starting}
+                    onChange={(e) => {
+                      const next = e.target.checked
+                      setIncludeRoleWrite(next)
+                      void startDeviceSession(activeOrg.id, { roleWrite: next })
+                    }}
+                  />
+                  <div className="space-y-0.5 leading-relaxed">
+                    <div className="font-semibold text-slate-900">
+                      同时授予面板内用户目录角色任免权限（<code className="font-mono">RoleManagement.ReadWrite.Directory</code>）
+                    </div>
+                    <div className="text-slate-600">
+                      勾选后可直接在面板内为用户分配或撤销目录角色（含<strong>全局管理员</strong>，受密码+2FA双重验证保护）。
+                    </div>
                   </div>
-                  <div className="text-slate-600">
-                    勾选后可直接在面板内为用户分配或撤销目录角色（包括<strong>全局管理员 Global Administrator</strong>）；面板已内置最高特权保护，涉及全局管理员等角色变更时强制校验<strong>网站管理员密码 + 6 位 2FA 二次验证码</strong>。不勾选则维持只读最小权限隔离。
-                  </div>
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <label className="flex items-start gap-2 rounded-xl border border-slate-200 bg-surface-2/60 p-2.5 cursor-pointer hover:border-slate-300 transition-colors">
+                    <Checkbox
+                      className="mt-0.5"
+                      checked={includeAuthMethods}
+                      disabled={starting}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                        setIncludeAuthMethods(next)
+                        void startDeviceSession(activeOrg.id, { authMethods: next })
+                      }}
+                    />
+                    <div className="min-w-0 leading-snug space-y-0.5">
+                      <div className="font-semibold text-slate-800">MFA 与 TAP 通行证管理</div>
+                      <div className="font-mono text-[10.5px] text-slate-500 break-all">
+                        UserAuthenticationMethod.ReadWrite.All
+                      </div>
+                    </div>
+                  </label>
+
+                  <label className="flex items-start gap-2 rounded-xl border border-slate-200 bg-surface-2/60 p-2.5 cursor-pointer hover:border-slate-300 transition-colors">
+                    <Checkbox
+                      className="mt-0.5"
+                      checked={includeOneDriveRead}
+                      disabled={starting}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                        setIncludeOneDriveRead(next)
+                        void startDeviceSession(activeOrg.id, { oneDriveRead: next })
+                      }}
+                    />
+                    <div className="min-w-0 leading-snug space-y-0.5">
+                      <div className="font-semibold text-slate-800">OneDrive 容量交接只读</div>
+                      <div className="font-mono text-[10.5px] text-slate-500 break-all">Files.Read.All</div>
+                    </div>
+                  </label>
+
+                  <label className="flex items-start gap-2 rounded-xl border border-slate-200 bg-surface-2/60 p-2.5 cursor-pointer hover:border-slate-300 transition-colors">
+                    <Checkbox
+                      className="mt-0.5"
+                      checked={includeAuditRead}
+                      disabled={starting}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                        setIncludeAuditRead(next)
+                        void startDeviceSession(activeOrg.id, { auditRead: next })
+                      }}
+                    />
+                    <div className="min-w-0 leading-snug space-y-0.5">
+                      <div className="font-semibold text-slate-800">最近登录 IP 与风险只读</div>
+                      <div className="font-mono text-[10.5px] text-slate-500 break-all">AuditLog.Read.All</div>
+                    </div>
+                  </label>
                 </div>
-              </label>
+              </div>
             )}
           </div>
         )}
@@ -2503,7 +2631,7 @@ export function OrgDeviceAuthModal({
                 size="xs"
                 variant="secondary"
                 icon={<RefreshCw className="w-3.5 h-3.5" />}
-                onClick={() => activeOrg && void startDeviceSession(activeOrg.id, includeRoleWrite)}
+                onClick={() => activeOrg && void startDeviceSession(activeOrg.id)}
               >
                 重新生成设备码核验
               </Button>
@@ -2608,10 +2736,10 @@ export function OrgDeviceAuthModal({
             </div>
 
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 rounded-xl border border-slate-200 bg-surface p-3.5">
-              <div className="space-y-1">
+              <div className="space-y-1 min-w-0">
                 <div className="text-[11px] text-slate-500">微软官方一次性设备验证码（点击右侧按钮自动复制并跳转）</div>
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-2xl font-bold tracking-[0.18em] text-slate-900 select-all">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-mono text-2xl font-bold tracking-[0.18em] text-slate-900 select-all break-all">
                     {session.user_code}
                   </span>
                   <CopyButton value={session.user_code} label="复制设备验证码" />
@@ -2621,6 +2749,7 @@ export function OrgDeviceAuthModal({
                 <Button
                   size="sm"
                   variant="primary"
+                  disabled={!safeCompleteVerifyUrl}
                   icon={<ExternalLink className="w-4 h-4" />}
                   onClick={() => void handleCopyAndOpenMicrosoft()}
                 >
@@ -2639,19 +2768,24 @@ export function OrgDeviceAuthModal({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-              <div className="flex items-center gap-2">
-                <span className="inline-block w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
-                <span>
-                  正在等待微软浏览器页面确认授权…（授权页地址：
-                  <a
-                    href={session.verification_uri}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="font-mono text-blue-600 hover:underline ml-1"
-                  >
-                    {session.verification_uri}
-                  </a>
-                  ）
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="inline-block w-2 h-2 rounded-full bg-blue-600 animate-pulse shrink-0" />
+                <span className="break-all">
+                  正在等待微软浏览器页面确认授权…
+                  {safeVerifyUrl && (
+                    <>
+                      （授权页地址：
+                      <a
+                        href={safeVerifyUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-blue-600 hover:underline ml-1"
+                      >
+                        {safeVerifyUrl}
+                      </a>
+                      ）
+                    </>
+                  )}
                 </span>
               </div>
               <span className="font-mono text-[11px] text-slate-500 tabular-nums">
@@ -3179,8 +3313,8 @@ export function OrgCredentialModal({
 
               {/* Live Entra Credentials Inventory */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
-                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-700">
+                <div className="border border-slate-200 rounded-xl overflow-hidden bg-surface">
+                  <div className="px-3 py-2 bg-surface-2/60 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-700">
                     <span>X.509 公钥证书 ({inventory.certificates.length})</span>
                     {org && inventory.current_auth_type === 'certificate' && org.has_certificate && (
                       <button
@@ -3199,7 +3333,7 @@ export function OrgCredentialModal({
                   {inventory.certificates.length === 0 ? (
                     <div className="py-6 text-center text-xs text-slate-400">云端暂无 X.509 公钥证书</div>
                   ) : (
-                    <div className="divide-y divide-slate-100 text-xs">
+                    <div className="divide-y divide-slate-200/70 text-xs">
                       {inventory.certificates.map((c) => (
                         <div key={c.key_id} className="p-2.5 flex items-start justify-between gap-2">
                           <div className="min-w-0 space-y-0.5">
@@ -3218,11 +3352,11 @@ export function OrgCredentialModal({
                             </div>
                           </div>
                           {inventory.can_manage_credentials && !c.is_active_in_panel && (
-                            <Button
-                              size="xs"
-                              variant="ghost"
+                            <IconButton
+                              size="sm"
+                              variant="danger-soft"
                               disabled={issuing || deleting}
-                              title="从 Entra 移除此旧证书"
+                              label={`从 Entra 移除旧证书 ${c.display_name}`}
                               onClick={() =>
                                 setDeletingTarget({
                                   type: 'certificate',
@@ -3231,8 +3365,8 @@ export function OrgCredentialModal({
                                 })
                               }
                             >
-                              <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-                            </Button>
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </IconButton>
                           )}
                         </div>
                       ))}
@@ -3240,15 +3374,15 @@ export function OrgCredentialModal({
                   )}
                 </div>
 
-                <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
-                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-700">
+                <div className="border border-slate-200 rounded-xl overflow-hidden bg-surface">
+                  <div className="px-3 py-2 bg-surface-2/60 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-700">
                     <span>客户端密钥 Client Secrets ({inventory.secrets.length})</span>
                     <span className="text-[11px] font-normal text-slate-400">仅显示掩码前缀</span>
                   </div>
                   {inventory.secrets.length === 0 ? (
                     <div className="py-6 text-center text-xs text-slate-400">云端暂无客户端密钥（纯证书零密钥更安全）</div>
                   ) : (
-                    <div className="divide-y divide-slate-100 text-xs">
+                    <div className="divide-y divide-slate-200/70 text-xs">
                       {inventory.secrets.map((s) => (
                         <div key={s.key_id} className="p-2.5 flex items-start justify-between gap-2">
                           <div className="min-w-0 space-y-0.5">
@@ -3265,11 +3399,11 @@ export function OrgCredentialModal({
                             </div>
                           </div>
                           {inventory.can_manage_credentials && !s.is_active_in_panel && (
-                            <Button
-                              size="xs"
-                              variant="ghost"
+                            <IconButton
+                              size="sm"
+                              variant="danger-soft"
                               disabled={issuing || deleting}
-                              title="从 Entra 移除此旧密钥"
+                              label={`从 Entra 移除旧密钥 ${s.display_name}`}
                               onClick={() =>
                                 setDeletingTarget({
                                   type: 'secret',
@@ -3278,8 +3412,8 @@ export function OrgCredentialModal({
                                 })
                               }
                             >
-                              <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-                            </Button>
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </IconButton>
                           )}
                         </div>
                       ))}

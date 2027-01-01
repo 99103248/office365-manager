@@ -1101,15 +1101,27 @@ export function SettingsPage() {
             </div>
           </div>
 
-          {auditError ? <Notice tone="danger" action={<Button onClick={() => reloadAudit()}>重试</Button>}>{auditError}</Notice>
-            : auditWaiting || (auditLoading && !auditData) ? (
+          {auditError ? (
+            <div className="p-3.5">
+              <Notice
+                tone="danger"
+                action={
+                  <Button size="xs" variant="secondary" onClick={() => reloadAudit()}>
+                    重试
+                  </Button>
+                }
+              >
+                {auditError}
+              </Notice>
+            </div>
+          ) : auditWaiting || (auditLoading && !auditData) ? (
             <TableSkeleton rows={6} cols={6} />
           ) : !auditData || auditData.items.length === 0 ? (
             <EmptyState icon={<Search className="w-5 h-5" />} title="暂无匹配的审计记录" />
           ) : (
             <>
               {compact ? (
-              <div className="divide-y divide-slate-100">
+              <div className="divide-y divide-slate-200/70">
                 {auditData.items.map((l) => (
                   <button
                     key={l.id}
@@ -1203,7 +1215,7 @@ export function SettingsPage() {
           )}
 
           {auditData && (
-            <div className="px-3 py-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+            <div className="px-3 py-2 border-t border-slate-200/70 flex items-center justify-between text-xs text-slate-500">
               <span className="tabular-nums">
                 {auditPage}/{Math.max(1, Math.ceil(auditData.total / 50))} 页 · 共 {auditData.total} 条
               </span>
@@ -1298,15 +1310,27 @@ export function SettingsPage() {
             </div>
           </div>
 
-          {skuError ? <Notice tone="danger" action={<Button onClick={() => refetchSkus()}>重试</Button>}>{skuError}</Notice>
-            : skuWaiting || (skuLoading && !skuData) ? (
+          {skuError ? (
+            <div className="p-3.5">
+              <Notice
+                tone="danger"
+                action={
+                  <Button size="xs" variant="secondary" onClick={() => refetchSkus()}>
+                    重试
+                  </Button>
+                }
+              >
+                {skuError}
+              </Notice>
+            </div>
+          ) : skuWaiting || (skuLoading && !skuData) ? (
             <TableSkeleton rows={6} cols={4} />
           ) : !skuData || skuData.items.length === 0 ? (
             <EmptyState icon={<Search className="w-5 h-5" />} title="未找到匹配的 SKU 映射" />
           ) : (
             <>
               {compact ? (
-              <div className="divide-y divide-slate-100">
+              <div className="divide-y divide-slate-200/70">
                 {skuData.items.map((it) => (
                   <div key={it.sku_part_number} className="px-3 py-2 flex items-center gap-2">
                     <div className="flex-1 min-w-0">

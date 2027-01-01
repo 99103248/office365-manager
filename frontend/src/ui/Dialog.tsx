@@ -72,6 +72,8 @@ export function Modal({
       className={cn('ui-dialog rounded-2xl', MODAL_WIDTHS[size])}
       onCancel={(e) => {
         e.preventDefault()
+        const escRecent = Date.now() - Number((window as any).__o365FloatingEscAt || 0) < 120
+        if (escRecent || ref.current?.querySelector('[data-floating-open="true"]')) return
         requestClose()
       }}
       onPointerDown={(e) => {
@@ -165,6 +167,8 @@ export function Drawer({
       className={cn('ui-drawer', DRAWER_WIDTHS[size])}
       onCancel={(e) => {
         e.preventDefault()
+        const escRecent = Date.now() - Number((window as any).__o365FloatingEscAt || 0) < 120
+        if (escRecent || ref.current?.querySelector('[data-floating-open="true"]')) return
         requestClose()
       }}
       onPointerDown={(e) => {

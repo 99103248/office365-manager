@@ -48,7 +48,7 @@ export function Field({
 }
 
 const inputBase =
-  'w-full px-2.5 py-1.5 text-sm bg-white text-slate-900 border rounded-lg transition-colors placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed'
+  'w-full px-2.5 py-1.5 text-sm bg-white text-slate-900 border rounded-lg transition-colors placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500 disabled:bg-surface-2 disabled:text-slate-400 disabled:cursor-not-allowed'
 
 export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> {
   invalid?: boolean
@@ -249,6 +249,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
         if (e.key === 'Escape') {
           e.preventDefault()
           e.stopPropagation()
+          ;(window as any).__o365FloatingEscAt = Date.now()
           close()
           triggerRef.current?.focus()
           return
@@ -279,15 +280,22 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
         if (panelRef.current?.contains(e.target as Node)) return
         close()
       }
+      let lastWidth = window.innerWidth
+      const onResize = () => {
+        if (Math.abs(window.innerWidth - lastWidth) > 12) {
+          lastWidth = window.innerWidth
+          close()
+        }
+      }
       window.addEventListener('mousedown', onPointerDown)
       window.addEventListener('keydown', onKeyDown)
       window.addEventListener('scroll', onScroll, true)
-      window.addEventListener('resize', close)
+      window.addEventListener('resize', onResize)
       return () => {
         window.removeEventListener('mousedown', onPointerDown)
         window.removeEventListener('keydown', onKeyDown)
         window.removeEventListener('scroll', onScroll, true)
-        window.removeEventListener('resize', close)
+        window.removeEventListener('resize', onResize)
       }
     }, [open, close, matches, focusIdx, commitValue, searchable])
 
@@ -326,7 +334,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
             }
           }}
           className={cn(
-            'inline-flex items-center justify-between gap-2 text-left min-w-0 max-w-full h-9 px-2.5 text-sm bg-white text-slate-900 border rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed cursor-pointer',
+            'inline-flex items-center justify-between gap-2 text-left min-w-0 max-w-full h-9 px-2.5 text-sm bg-white text-slate-900 border rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500 disabled:bg-surface-2 disabled:text-slate-400 disabled:cursor-not-allowed cursor-pointer',
             !hasWidth && 'w-full',
             invalid ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-500/20' : 'border-slate-200 hover:border-slate-300',
             className,
@@ -346,6 +354,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
           createPortal(
             <div
               ref={panelRef}
+              data-floating-open="true"
               onScroll={event => {
                 const node = event.currentTarget
                 if (node.scrollHeight - node.clientHeight - node.scrollTop < 60 && limit < matches.length) {
@@ -362,13 +371,25 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
               onClick={(e) => e.stopPropagation()}
               className="fixed z-[180] max-w-[min(360px,calc(100vw-1rem))] overflow-y-auto scrollbar-thin bg-white border border-slate-200 rounded-xl shadow-lg p-1"
             >
-              {searchable && <div className="sticky top-0 z-10 p-1 bg-white">
-                <input autoFocus type="search" role="combobox" aria-label="搜索选项" placeholder="搜索选项…"
-                  autoComplete="off" value={filter} aria-controls={listId} aria-expanded
-                  aria-activedescendant={focusIdx >= 0 ? `${listId}-${focusIdx}` : undefined}
-                  onChange={e => { e.stopPropagation(); setFilter(e.target.value) }}
-                  className="w-full px-2 rounded-lg text-sm border border-slate-200 bg-slate-50 text-slate-900" />
-              </div>}
+              {searchable && (
+                <div className="sticky top-0 z-10 p-1 bg-white">
+                  <input
+                    autoFocus
+                    type="search"
+                    aria-label="搜索选项"
+                    placeholder="搜索选项…"
+                    autoComplete="off"
+                    value={filter}
+                    aria-controls={listId}
+                    aria-activedescendant={focusIdx >= 0 ? `${listId}-${focusIdx}` : undefined}
+                    onChange={(e) => {
+                      e.stopPropagation()
+                      setFilter(e.target.value)
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg text-sm border border-slate-200 bg-surface-2 text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500"
+                  />
+                </div>
+              )}
               {!matches.length && <p role="status" className="p-3 text-sm text-slate-500">没有匹配的选项</p>}
               <div id={listId} role="listbox" aria-label={rest['aria-label'] || '可选项目'}>
               {matches.slice(0, limit).map((opt, idx) => {

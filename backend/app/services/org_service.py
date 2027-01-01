@@ -661,6 +661,24 @@ REQUIRED_GRAPH_APP_PERMISSIONS: List[Dict[str, Any]] = [
         "required": False,
         "satisfied_by": ("Application.ReadWrite.OwnedBy", "Application.ReadWrite.All", "Directory.ReadWrite.All"),
     },
+    {
+        "name": "UserAuthenticationMethod.ReadWrite.All",
+        "label": "用户 MFA 认证方式与 TAP 临时通行证管理（可选：支持查看/删除/重置 MFA 与签发一次性免密登录码）",
+        "required": False,
+        "satisfied_by": ("UserAuthenticationMethod.ReadWrite.All",),
+    },
+    {
+        "name": "Files.Read.All",
+        "label": "OneDrive 网盘站点与已用容量只读（可选：支持离职数据交接查询网盘链接与配额占用）",
+        "required": False,
+        "satisfied_by": ("Files.Read.All", "Files.ReadWrite.All", "Sites.Read.All", "Sites.ReadWrite.All"),
+    },
+    {
+        "name": "AuditLog.Read.All",
+        "label": "用户登录活动、IP/国家与风险审计只读（可选：支持查看最近登录时间、失败原因与风险状态）",
+        "required": False,
+        "satisfied_by": ("AuditLog.Read.All",),
+    },
 ]
 
 REQUIRED_DIRECTORY_ROLES: List[Dict[str, Any]] = [
@@ -707,6 +725,10 @@ def can_org_manage_roles(org_id: str, creds: Optional[GraphCredentials] = None) 
                 return "RoleManagement.ReadWrite.Directory" in role_set
     except Exception:
         pass
+
+    cached_flag = org_cache.get(f"{org_id}:can_manage_roles")
+    if isinstance(cached_flag, bool):
+        return cached_flag
 
     with db_session() as db:
         org = db.get(Organization, org_id)
@@ -938,14 +960,24 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
     status_key = "error" if api_status != "ok" else ("full" if fully_authorized else "partial")
 
     can_manage_roles = "RoleManagement.ReadWrite.Directory" in granted_app_set
+    org_cache.set(f"{org_id}:can_manage_roles", bool(can_manage_roles), ttl_seconds=600.0)
     can_manage_own_credentials = bool(
         granted_app_set & {"Application.ReadWrite.OwnedBy", "Application.ReadWrite.All", "Directory.ReadWrite.All"}
     )
+    can_manage_auth_methods = "UserAuthenticationMethod.ReadWrite.All" in granted_app_set
+    can_read_onedrive = bool(
+        granted_app_set & {"Files.Read.All", "Files.ReadWrite.All", "Sites.Read.All", "Sites.ReadWrite.All"}
+    )
+    can_read_audit_logs = "AuditLog.Read.All" in granted_app_set
     has_high_privilege = (
         ("RoleManagement.ReadWrite.Directory" in granted_app_set)
+        or ("UserAuthenticationMethod.ReadWrite.All" in granted_app_set)
         or ("Directory.ReadWrite.All" in granted_app_set)
         or ("Application.ReadWrite.All" in granted_app_set)
+        or ("Files.ReadWrite.All" in granted_app_set)
+        or ("Sites.ReadWrite.All" in granted_app_set)
         or ("Privileged Role Administrator" in granted_dir_set)
+        or ("Privileged Authentication Administrator" in granted_dir_set)
         or ("Global Administrator" in granted_dir_set)
     )
     if api_status != "ok":
@@ -993,6 +1025,9 @@ async def check_organization_permissions(org_id: str) -> Dict[str, Any]:
         "privilege_mode": privilege_mode,
         "can_manage_roles": bool(can_manage_roles),
         "can_manage_own_credentials": bool(can_manage_own_credentials),
+        "can_manage_auth_methods": bool(can_manage_auth_methods),
+        "can_read_onedrive": bool(can_read_onedrive),
+        "can_read_audit_logs": bool(can_read_audit_logs),
         "fully_authorized": fully_authorized,
         "latency_ms": latency_ms,
         "error": err_msg,
@@ -1132,6 +1167,9 @@ class _DeviceAuthSession:
     interval: int
     expires_at: float
     include_role_write: bool = False
+    include_auth_methods: bool = False
+    include_onedrive_read: bool = False
+    include_audit_read: bool = False
     next_poll_at: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -1170,11 +1208,16 @@ def _sanitize_verification_uri(raw_uri: Optional[str], cloud_env: str, *, allow_
     try:
         parsed = urlparse(candidate)
         host = (parsed.hostname or "").lower()
-        if parsed.scheme == "https" and (
-            host in _TRUSTED_DEVICE_AUTH_HOSTS
-            or host.endswith(".microsoftonline.com")
-            or host.endswith(".microsoftonline.cn")
-            or host.endswith(".microsoft.com")
+        if (
+            parsed.scheme == "https"
+            and not parsed.username
+            and not parsed.password
+            and (
+                host in _TRUSTED_DEVICE_AUTH_HOSTS
+                or host.endswith(".microsoftonline.com")
+                or host.endswith(".microsoftonline.cn")
+                or host.endswith(".microsoft.com")
+            )
         ):
             return candidate
     except Exception:
@@ -1399,10 +1442,18 @@ async def list_org_app_credentials(org_id: str, *, force_refresh: bool = False) 
     }
 
 
-async def start_org_device_code_auth(org_id: str, admin: str, *, include_role_write: bool = False) -> Dict[str, Any]:
+async def start_org_device_code_auth(
+    org_id: str,
+    admin: str,
+    *,
+    include_role_write: bool = False,
+    include_auth_methods: bool = False,
+    include_onedrive_read: bool = False,
+    include_audit_read: bool = False,
+) -> Dict[str, Any]:
     """Initiate an official Microsoft OAuth2 Device Code session scoped to the target organization's tenant
     to provision all missing least-privilege Graph permissions, OwnedBy + self-Owner, User Administrator,
-    and optionally RoleManagement.ReadWrite.Directory in one step.
+    and optionally RoleManagement.ReadWrite.Directory / UserAuthenticationMethod.ReadWrite.All / Files.Read.All / AuditLog.Read.All.
     """
     _purge_expired_device_auth_sessions()
     creds, org_name = get_org_credentials(org_id)
@@ -1472,6 +1523,12 @@ async def start_org_device_code_auth(org_id: str, admin: str, *, include_role_wr
     target_permissions = list(ONE_STOP_APP_PERMISSIONS)
     if include_role_write and "RoleManagement.ReadWrite.Directory" not in target_permissions:
         target_permissions.append("RoleManagement.ReadWrite.Directory")
+    if include_auth_methods and "UserAuthenticationMethod.ReadWrite.All" not in target_permissions:
+        target_permissions.append("UserAuthenticationMethod.ReadWrite.All")
+    if include_onedrive_read and "Files.Read.All" not in target_permissions:
+        target_permissions.append("Files.Read.All")
+    if include_audit_read and "AuditLog.Read.All" not in target_permissions:
+        target_permissions.append("AuditLog.Read.All")
 
     _DEVICE_AUTH_SESSIONS[session_id] = _DeviceAuthSession(
         session_id=session_id,
@@ -1488,6 +1545,9 @@ async def start_org_device_code_auth(org_id: str, admin: str, *, include_role_wr
         interval=interval,
         expires_at=time.monotonic() + expires_in,
         include_role_write=bool(include_role_write),
+        include_auth_methods=bool(include_auth_methods),
+        include_onedrive_read=bool(include_onedrive_read),
+        include_audit_read=bool(include_audit_read),
     )
 
     return {
@@ -1505,6 +1565,9 @@ async def start_org_device_code_auth(org_id: str, admin: str, *, include_role_wr
         "interval": interval,
         "message": message,
         "include_role_write": bool(include_role_write),
+        "include_auth_methods": bool(include_auth_methods),
+        "include_onedrive_read": bool(include_onedrive_read),
+        "include_audit_read": bool(include_audit_read),
         "target_permissions": target_permissions,
         "target_directory_role": "User Administrator",
     }
@@ -1515,9 +1578,12 @@ async def _provision_org_all_permissions_via_delegated_token(
     *,
     delegated_token: str,
     include_role_write: bool = False,
+    include_auth_methods: bool = False,
+    include_onedrive_read: bool = False,
+    include_audit_read: bool = False,
 ) -> Dict[str, Any]:
     """Use a transient, in-memory Global Admin delegated token to one-shot grant all 6+1 least-privilege
-    Graph application permissions, self-Owner binding for OwnedBy credential rotation, and User Administrator role.
+    Graph application permissions, optional governance permissions, self-Owner binding, and User Administrator role.
     """
     from urllib.parse import urlencode
 
@@ -1576,10 +1642,15 @@ async def _provision_org_all_permissions_via_delegated_token(
                     f"当前浏览器登录的账号所属租户「{t_display or actual_tid}」与面板目标组织「{org_name} ({creds.tenant_id})」不一致，"
                     f"请在无痕窗口中使用该组织对应的全局管理员账号登录。"
                 )
-        elif jwt_tid and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", configured_tid):
-            if jwt_tid != configured_tid:
+        elif configured_tid:
+            if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", configured_tid):
+                if not jwt_tid or jwt_tid != configured_tid:
+                    raise PermissionError(
+                        f"当前登录账号所属租户 ({jwt_tid or 'unknown'}) 与目标组织 Tenant ID ({creds.tenant_id}) 不一致，请切换为该组织的全局管理员账号。"
+                    )
+            else:
                 raise PermissionError(
-                    f"当前登录账号所属租户 ({jwt_tid}) 与目标组织 Tenant ID ({creds.tenant_id}) 不一致，请切换为该组织的全局管理员账号。"
+                    f"无法核验当前登录账号是否归属目标组织域名 ({creds.tenant_id})，请确认账号具备目录读取权限或使用全局管理员账号重试。"
                 )
 
         def _raise_403_or_error(step_label: str, sc: int, body_obj: Any, raw: str) -> None:
@@ -1633,6 +1704,12 @@ async def _provision_org_all_permissions_via_delegated_token(
         requested_perms = list(ONE_STOP_APP_PERMISSIONS)
         if include_role_write and "RoleManagement.ReadWrite.Directory" not in requested_perms:
             requested_perms.append("RoleManagement.ReadWrite.Directory")
+        if include_auth_methods and "UserAuthenticationMethod.ReadWrite.All" not in requested_perms:
+            requested_perms.append("UserAuthenticationMethod.ReadWrite.All")
+        if include_onedrive_read and "Files.Read.All" not in requested_perms:
+            requested_perms.append("Files.Read.All")
+        if include_audit_read and "AuditLog.Read.All" not in requested_perms:
+            requested_perms.append("AuditLog.Read.All")
         target_perms = [p for p in requested_perms if p in role_id_map]
         existing_rra = [
             dict(item) for item in (target_app.get("requiredResourceAccess") or []) if isinstance(item, dict)
@@ -1749,11 +1826,12 @@ async def _provision_org_all_permissions_via_delegated_token(
                     owner_bound = True
                     break
         if not owner_bound:
+            safe_owner_sp_id = encode_graph_ref(app_sp_id, "服务主体 ID")
             ref_code, ref_body, ref_raw = await _delegated_http_request(
                 "POST",
                 f"{graph_base}/applications/{safe_app_obj_id}/owners/$ref",
                 headers=headers,
-                json_body={"@odata.id": f"{graph_base}/directoryObjects/{app_sp_id}"},
+                json_body={"@odata.id": f"{graph_base}/directoryObjects/{safe_owner_sp_id}"},
             )
             if ref_code in (200, 201, 204):
                 owner_bound = True
@@ -1831,6 +1909,9 @@ async def _provision_org_all_permissions_via_delegated_token(
 
     sts_has_owned_by = False
     sts_has_role_write = not include_role_write
+    sts_has_auth_methods = not include_auth_methods
+    sts_has_onedrive = not include_onedrive_read
+    sts_has_audit = not include_audit_read
     max_attempts = 5 if newly_granted_permissions else 1
     for attempt in range(max_attempts):
         try:
@@ -1840,7 +1921,19 @@ async def _provision_org_all_permissions_via_delegated_token(
                 sts_has_owned_by = True
             if "RoleManagement.ReadWrite.Directory" in fresh_roles:
                 sts_has_role_write = True
-            if sts_has_owned_by and sts_has_role_write:
+            if "UserAuthenticationMethod.ReadWrite.All" in fresh_roles:
+                sts_has_auth_methods = True
+            if fresh_roles & {"Files.Read.All", "Files.ReadWrite.All", "Sites.Read.All", "Sites.ReadWrite.All"}:
+                sts_has_onedrive = True
+            if "AuditLog.Read.All" in fresh_roles:
+                sts_has_audit = True
+            if (
+                sts_has_owned_by
+                and sts_has_role_write
+                and sts_has_auth_methods
+                and sts_has_onedrive
+                and sts_has_audit
+            ):
                 break
         except Exception:
             pass
@@ -1863,10 +1956,8 @@ async def _provision_org_all_permissions_via_delegated_token(
         if inventory.get("write_permission_mode") in ("read_only", "missing_owner"):
             inventory["write_permission_mode"] = "owned_by"
 
-    role_write_in_dir = (
-        "RoleManagement.ReadWrite.Directory" in newly_granted_permissions
-        or "RoleManagement.ReadWrite.Directory" in already_granted_permissions
-    )
+    all_confirmed = set(newly_granted_permissions) | set(already_granted_permissions)
+    role_write_in_dir = "RoleManagement.ReadWrite.Directory" in all_confirmed
     if include_role_write and role_write_in_dir:
         if not sts_has_role_write:
             graph_client.invalidate_org_token(org_id)
@@ -1874,11 +1965,25 @@ async def _provision_org_all_permissions_via_delegated_token(
                 org_row = db.get(Organization, org_id)
                 if org_row and org_row.privilege_mode == "least_privilege":
                     org_row.privilege_mode = "full_admin"
+        org_cache.set(f"{org_id}:can_manage_roles", True, ttl_seconds=600.0)
         perm_check["can_manage_roles"] = True
         if perm_check.get("privilege_mode") == "least_privilege":
             perm_check["privilege_mode"] = "full_admin"
         if isinstance(perm_check.get("organization"), dict) and perm_check["organization"].get("privilege_mode") == "least_privilege":
             perm_check["organization"]["privilege_mode"] = "full_admin"
+
+    if include_auth_methods and "UserAuthenticationMethod.ReadWrite.All" in all_confirmed:
+        if not sts_has_auth_methods:
+            graph_client.invalidate_org_token(org_id)
+        perm_check["can_manage_auth_methods"] = True
+    if include_onedrive_read and "Files.Read.All" in all_confirmed:
+        if not sts_has_onedrive:
+            graph_client.invalidate_org_token(org_id)
+        perm_check["can_read_onedrive"] = True
+    if include_audit_read and "AuditLog.Read.All" in all_confirmed:
+        if not sts_has_audit:
+            graph_client.invalidate_org_token(org_id)
+        perm_check["can_read_audit_logs"] = True
 
     return {
         "status": "completed",
@@ -1886,7 +1991,13 @@ async def _provision_org_all_permissions_via_delegated_token(
         "org_name": org_name,
         "admin_upn": admin_upn or None,
         "include_role_write": bool(include_role_write),
+        "include_auth_methods": bool(include_auth_methods),
+        "include_onedrive_read": bool(include_onedrive_read),
+        "include_audit_read": bool(include_audit_read),
         "can_manage_roles": bool(perm_check.get("can_manage_roles")),
+        "can_manage_auth_methods": bool(perm_check.get("can_manage_auth_methods")),
+        "can_read_onedrive": bool(perm_check.get("can_read_onedrive")),
+        "can_read_audit_logs": bool(perm_check.get("can_read_audit_logs")),
         "newly_granted_permissions": newly_granted_permissions,
         "already_granted_permissions": already_granted_permissions,
         "owner_bound": owner_bound,
@@ -1959,6 +2070,9 @@ async def poll_org_device_code_auth(org_id: str, session_id: str, admin: str) ->
 
         access_token = str(tok_body.get("access_token") or "")
         include_rw = bool(sess.include_role_write)
+        include_am = bool(sess.include_auth_methods)
+        include_od = bool(sess.include_onedrive_read)
+        include_al = bool(sess.include_audit_read)
         tok_body.clear()
         popped = _DEVICE_AUTH_SESSIONS.pop(clean_sid, None)
         if popped is not None:
@@ -1969,6 +2083,9 @@ async def poll_org_device_code_auth(org_id: str, session_id: str, admin: str) ->
                 org_id,
                 delegated_token=access_token,
                 include_role_write=include_rw,
+                include_auth_methods=include_am,
+                include_onedrive_read=include_od,
+                include_audit_read=include_al,
             )
         finally:
             access_token = ""
@@ -2614,13 +2731,17 @@ def is_free_or_viral_sku(sku_part: str, product_name: str = "") -> bool:
 SERVICE_PLAN_LABELS: Dict[str, str] = {
     "EXCHANGE_S_ENTERPRISE": "Exchange Online (计划 2)",
     "EXCHANGE_S_STANDARD": "Exchange Online (计划 1)",
+    "EXCHANGE_S_DESKLESS": "Exchange Online Kiosk",
     "EXCHANGE_S_FOUNDATION": "Exchange Online 基础版",
     "OFFICESUBSCRIPTION": "Microsoft 365 桌面应用",
-    "SHAREPOINTENTERPRISE": "SharePoint Online (计划 2)",
-    "SHAREPOINTSTANDARD": "SharePoint Online (计划 1)",
+    "SHAREPOINTENTERPRISE": "SharePoint Online & OneDrive (计划 2)",
+    "SHAREPOINTSTANDARD": "SharePoint Online & OneDrive (计划 1)",
     "SHAREPOINTWAC": "Office 网页版 (Web Apps)",
     "TEAMS1": "Microsoft Teams",
     "MCOSTANDARD": "Teams 商务语音 / Skype",
+    "MCOMEETADV": "Teams 音频会议",
+    "MCOPSTN1": "Teams 国内通话计划",
+    "COPILOT_M365": "Microsoft 365 Copilot",
     "AAD_PREMIUM_P2": "Microsoft Entra ID P2",
     "AAD_PREMIUM": "Microsoft Entra ID P1",
     "INTUNE_A": "Microsoft Intune",
@@ -2629,27 +2750,46 @@ SERVICE_PLAN_LABELS: Dict[str, str] = {
     "DEFENDER_ENDPOINT_P1": "Defender for Endpoint P1",
     "POWER_BI_PRO": "Power BI Pro",
     "POWER_BI_STANDARD": "Power BI (免费版)",
-    "FLOW_O365_P2": "Power Automate",
-    "POWERAPPS_O365_P2": "Power Apps",
+    "FLOW_O365_P2": "Power Automate (O365 P2)",
+    "FLOW_O365_P3": "Power Automate (O365 P3)",
+    "POWERAPPS_O365_P2": "Power Apps (O365 P2)",
+    "POWERAPPS_O365_P3": "Power Apps (O365 P3)",
     "PROJECTWORKMANAGEMENT": "Microsoft Planner",
-    "FORMS_PLAN_E5": "Microsoft Forms",
+    "FORMS_PLAN_E5": "Microsoft Forms (E5)",
+    "FORMS_PLAN_E3": "Microsoft Forms (E3)",
+    "FORMS_PLAN_E1": "Microsoft Forms (E1)",
+    "WHITEBOARD_PLAN3": "Microsoft Whiteboard (计划 3)",
+    "WHITEBOARD_PLAN2": "Microsoft Whiteboard (计划 2)",
+    "WHITEBOARD_PLAN1": "Microsoft Whiteboard (计划 1)",
+    "BPOS_S_TODO_3": "Microsoft To Do (计划 3)",
+    "BPOS_S_TODO_2": "Microsoft To Do (计划 2)",
+    "BPOS_S_TODO_1": "Microsoft To Do (计划 1)",
+    "STREAM_O365_E5": "Microsoft Stream (E5)",
+    "STREAM_O365_E3": "Microsoft Stream (E3)",
+    "YAMMER_ENTERPRISE": "Viva Engage (Yammer 企业版)",
+    "YAMMER_EDU": "Viva Engage (教育版)",
+    "VIVA_LEARNING_SEEDED": "Microsoft Viva Learning",
+    "MYANALYTICS_P2": "Viva Insights (MyAnalytics)",
+    "MICROSOFT_LOOP": "Microsoft Loop",
     "SWAY": "Microsoft Sway",
 }
 
 _SERVICE_PLAN_PRIORITY: Dict[str, int] = {k: idx for idx, k in enumerate(SERVICE_PLAN_LABELS.keys())}
 
 
-def _extract_sku_service_plans(sku: Dict[str, Any]) -> List[Dict[str, str]]:
+def _extract_sku_service_plans(sku: Dict[str, Any]) -> List[Dict[str, Any]]:
     raw_plans = sku.get("servicePlans")
     if not isinstance(raw_plans, list) or not raw_plans:
         return []
-    candidates: List[Tuple[int, int, str, Dict[str, str]]] = []
+    candidates: List[Tuple[int, int, str, Dict[str, Any]]] = []
     for sp in raw_plans:
         if not isinstance(sp, dict):
             continue
         sp_name = str(sp.get("servicePlanName") or "").strip()
         if not sp_name:
             continue
+        sp_id = str(sp.get("servicePlanId") or "").strip()
+        applies_to = str(sp.get("appliesTo") or "User").strip() or "User"
         upper_name = sp_name.upper()
         mapped = SERVICE_PLAN_LABELS.get(upper_name)
         label = mapped or sp_name.replace("_", " ").title()
@@ -2661,15 +2801,17 @@ def _extract_sku_service_plans(sku: Dict[str, Any]) -> List[Dict[str, str]]:
                 prio,
                 sp_name,
                 {
+                    "id": sp_id,
                     "name": sp_name,
                     "label": label,
                     "status": str(sp.get("provisioningStatus") or "Success"),
-                    "applies_to": str(sp.get("appliesTo") or "User"),
+                    "applies_to": applies_to,
+                    "can_toggle": bool(sp_id) and applies_to.lower() == "user",
                 },
             )
         )
     candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [c[3] for c in candidates[:16]]
+    return [c[3] for c in candidates]
 
 
 def enrich_skus_with_alerts(
